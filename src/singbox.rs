@@ -261,6 +261,33 @@ fn dns_transport_for_profile(cfg: &XetunConfig, profile_id: &str) -> &'static st
     }
 }
 
+fn expand_process_names(pat: &str) -> Vec<String> {
+    match pat.to_ascii_lowercase().as_str() {
+        "google-chrome-stable" | "google-chrome" | "chrome" => vec![
+            "chrome".to_string(),
+            "google-chrome".to_string(),
+            "google-chrome-stable".to_string(),
+        ],
+        "firefox" | "firefox-esr" | "firefox-bin" => vec![
+            "firefox".to_string(),
+            "firefox-esr".to_string(),
+            "firefox-bin".to_string(),
+        ],
+        "brave-browser" | "brave" => {
+            vec!["brave".to_string(), "brave-browser".to_string()]
+        }
+        "microsoft-edge-stable" | "microsoft-edge" | "msedge" => vec![
+            "msedge".to_string(),
+            "microsoft-edge".to_string(),
+            "microsoft-edge-stable".to_string(),
+        ],
+        "chromium" | "chromium-browser" => {
+            vec!["chromium".to_string(), "chromium-browser".to_string()]
+        }
+        _ => vec![pat.to_string()],
+    }
+}
+
 pub fn generate_singbox_config(cfg: &XetunConfig) -> Result<Value, String> {
     let mut outbounds = vec![json!({ "type": "direct", "tag": "direct" })];
     for p in &cfg.profiles {
@@ -286,7 +313,7 @@ pub fn generate_singbox_config(cfg: &XetunConfig) -> Result<Value, String> {
             "type": "tun",
             "tag": "tun-in",
             "interface_name": "xetun0",
-            "address": ["172.19.0.1/30"],
+            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
             "auto_route": true,
             "strict_route": false,
             "stack": "gvisor"
@@ -402,7 +429,7 @@ pub fn generate_singbox_config(cfg: &XetunConfig) -> Result<Value, String> {
                 }
 
                 let mut rule_obj = match r.match_type {
-                    RuleMatchType::ProcessName => json!({ "process_name": [pat] }),
+                    RuleMatchType::ProcessName => json!({ "process_name": expand_process_names(pat) }),
                     RuleMatchType::ProcessPath => json!({ "process_path": [pat] }),
                     RuleMatchType::DomainSuffix => {
                         let cleaned = pat.trim_start_matches("*.").trim_start_matches('.');
@@ -503,7 +530,8 @@ pub fn generate_singbox_config(cfg: &XetunConfig) -> Result<Value, String> {
 
     let mut dns_block = json!({
         "servers": dns_servers,
-        "final": dns_final
+        "final": dns_final,
+        "strategy": "ipv4_only"
     });
     if !dns_rules.is_empty() {
         dns_block["rules"] = json!(dns_rules);
