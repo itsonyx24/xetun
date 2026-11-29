@@ -236,6 +236,31 @@ pub fn has_enabled_dedicated_ports(cfg: &XetunConfig) -> bool {
         .any(|p| p.local_port_enabled && p.local_port.is_some())
 }
 
+fn profile_supports_udp_reliable(cfg: &XetunConfig, profile_id: &str) -> bool {
+    cfg.profiles
+        .iter()
+        .find(|p| p.id == profile_id)
+        .map(|p| {
+            !matches!(
+                p.protocol,
+                Protocol::Socks4
+                    | Protocol::Socks5
+                    | Protocol::Http
+                    | Protocol::Https
+                    | Protocol::Ssh
+            )
+        })
+        .unwrap_or(true)
+}
+
+fn dns_transport_for_profile(cfg: &XetunConfig, profile_id: &str) -> &'static str {
+    if profile_supports_udp_reliable(cfg, profile_id) {
+        "udp"
+    } else {
+        "tcp"
+    }
+}
+
 pub fn generate_singbox_config(cfg: &XetunConfig) -> Result<Value, String> {
     let mut outbounds = vec![json!({ "type": "direct", "tag": "direct" })];
     for p in &cfg.profiles {
@@ -316,10 +341,11 @@ pub fn generate_singbox_config(cfg: &XetunConfig) -> Result<Value, String> {
     let mut dns_server_tags: HashSet<String> = HashSet::new();
 
     if let Some(detour) = remote_detour {
+        let dns_type = dns_transport_for_profile(cfg, &detour);
         dns_server_tags.insert(detour.clone());
         dns_servers.push(json!({
             "tag": "dns-remote",
-            "type": "udp",
+            "type": dns_type,
             "server": cfg.remote_dns.trim(),
             "detour": detour
         }));
@@ -355,6 +381,13 @@ pub fn generate_singbox_config(cfg: &XetunConfig) -> Result<Value, String> {
             if !cfg.active_proxy_id.is_empty()
                 && cfg.profiles.iter().any(|p| p.id == cfg.active_proxy_id)
             {
+                if !profile_supports_udp_reliable(cfg, &cfg.active_proxy_id) {
+                    route_rules.push(json!({
+                        "network": "udp",
+                        "port": [443],
+                        "action": "reject"
+                    }));
+                }
                 final_outbound = cfg.active_proxy_id.clone();
             }
         }
@@ -408,7 +441,7 @@ pub fn generate_singbox_config(cfg: &XetunConfig) -> Result<Value, String> {
                         dns_server_tags.insert(r.target.clone());
                         dns_servers.push(json!({
                             "tag": format!("dns-{}", r.target),
-                            "type": "udp",
+                            "type": dns_transport_for_profile(cfg, &r.target),
                             "server": cfg.remote_dns.trim(),
                             "detour": r.target
                         }));
@@ -440,6 +473,16 @@ pub fn generate_singbox_config(cfg: &XetunConfig) -> Result<Value, String> {
                 if r.target == "reject" {
                     rule_obj["action"] = json!("reject");
                 } else {
+                    if r.target != "direct"
+                        && r.match_type != RuleMatchType::Port
+                        && !profile_supports_udp_reliable(cfg, &r.target)
+                    {
+                        let mut quic_reject = rule_obj.clone();
+                        quic_reject["network"] = json!("udp");
+                        quic_reject["port"] = json!([443]);
+                        quic_reject["action"] = json!("reject");
+                        route_rules.push(quic_reject);
+                    }
                     rule_obj["outbound"] = json!(r.target);
                 }
                 route_rules.push(rule_obj);

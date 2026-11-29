@@ -123,7 +123,7 @@ function renderAll() {
     fixedSel.appendChild(opt);
   }
   if (activeProxy) fixedSel.value = activeProxy.id;
-  fixedSel.classList.toggle('hidden', config.mode !== 'fixed' || config.profiles.length === 0);
+  fixedSel.classList.toggle('invisible-slot', config.mode !== 'fixed' || config.profiles.length === 0);
 
   const dedicatedCount = config.profiles.filter((p) => p.local_port_enabled && p.local_port).length;
   $('footer-ports').textContent =

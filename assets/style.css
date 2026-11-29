@@ -65,17 +65,32 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   padding: 8px 14px;
+  min-height: 50px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
 .header-left, .header-right {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.fixed-proxy-slot {
+  width: 145px;
+  flex-shrink: 0;
+}
+
+.invisible-slot {
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .power-ring-btn {
