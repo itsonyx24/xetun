@@ -8,10 +8,12 @@ const PALETTE = [
 let appState = null;
 let logs = [];
 let coreLogs = [];
+let activePage = 'proxies'; // 'proxies' | 'autoswitch' | 'activity' | 'settings'
 let activeGroupTab = 'all'; // 'all' | 'manual' | sub.id
-let activeDockTab = 'logs'; // 'logs' | 'connections' | 'routing'
-let latencyMap = new Map(); // profileId -> { ok, delay_ms, error }
+let activeActivityTab = 'connections'; // 'connections' | 'logs'
+let latencyMap = new Map();
 let editingProxyId = null;
+let portModalProxyId = null;
 let pendingImportJson = null;
 let appsCache = null;
 
@@ -67,9 +69,9 @@ function renderAll() {
   const { config, last_error, tun_capable } = appState;
   applyTheme(config.theme);
 
+  $('cnt-proxies').textContent = String(config.profiles.length);
   $('cnt-subs').textContent = String((config.subscriptions || []).length);
   $('cnt-rules').textContent = String(config.rules.length);
-  $('cnt-rules-dock').textContent = String(config.rules.length);
   $('cnt-logs').textContent = String(logs.length);
 
   const errEl = $('error-banner');
@@ -80,7 +82,7 @@ function renderAll() {
     errEl.classList.add('hidden');
   }
 
-  // Dual-color preview matching tray icon
+  // Dual-color indicator
   const activeProxy = config.profiles.find((p) => p.id === config.active_proxy_id);
   let outerColor = '#3f3f46';
   let innerColor = '#52525b';
@@ -103,7 +105,6 @@ function renderAll() {
   $('footer-dot').style.background = outerColor;
   $('footer-status').textContent = statusText;
 
-  // Mode pills
   $('btn-mode-direct').classList.toggle('active', config.mode === 'direct');
   $('btn-mode-auto').classList.toggle('active', config.mode === 'auto_switch');
   $('btn-mode-fixed').classList.toggle('active', config.mode === 'fixed');
@@ -124,7 +125,6 @@ function renderAll() {
   if (activeProxy) fixedSel.value = activeProxy.id;
   fixedSel.classList.toggle('hidden', config.mode !== 'fixed' || config.profiles.length === 0);
 
-  // Footer ports & traffic
   const dedicatedCount = config.profiles.filter((p) => p.local_port_enabled && p.local_port).length;
   $('footer-ports').textContent =
     dedicatedCount > 0
@@ -135,9 +135,9 @@ function renderAll() {
   renderGroupTabs();
   renderSubStrip();
   renderProxyTable();
-  renderCoreLogs();
-  renderConnections();
   renderRules();
+  renderConnections();
+  renderCoreLogs();
   renderSubsModalList();
   renderSettings();
 }
@@ -271,7 +271,7 @@ function renderProxyTable() {
   const visible = getVisibleProxies();
   if (visible.length === 0) {
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td colspan="7" style="text-align:center; padding:26px; color:var(--text-muted)">No proxy profiles in this group. Click "Add Proxy", "Import URI", or "Subs" above.</td>`;
+    tr.innerHTML = `<td colspan="6" style="text-align:center; padding:32px; color:var(--text-muted)">No proxies here. Click "+ Add Proxy", "Import URI", or "Subscriptions".</td>`;
     tbody.appendChild(tr);
     return;
   }
@@ -284,25 +284,26 @@ function renderProxyTable() {
       tr.style.setProperty('--row-color', p.color);
     }
 
-    // # + color dot
     const tdIdx = document.createElement('td');
-    tdIdx.innerHTML = `<span class="dot" style="background:${p.color}; margin-right:5px"></span><span class="mono">${isTunnelActive ? '✓' : idx + 1}</span>`;
+    tdIdx.innerHTML = `<span class="dot" style="background:${p.color}; margin-right:6px"></span><span class="mono">${isTunnelActive ? '✓' : idx + 1}</span>`;
 
-    // Type
     const tdType = document.createElement('td');
-    const protoLabel = p.protocol === 'shadowsocks' ? 'Shadowsocks' : p.protocol.toUpperCase();
-    tdType.textContent = protoLabel;
+    tdType.textContent = p.protocol === 'shadowsocks' ? 'Shadowsocks' : p.protocol.toUpperCase();
 
-    // Address
     const tdAddr = document.createElement('td');
     tdAddr.className = 'mono';
     tdAddr.textContent = `${p.server}:${p.port}`;
+    if (p.local_port_enabled && p.local_port) {
+      const badge = document.createElement('span');
+      badge.className = 'port-pill';
+      badge.textContent = `:${p.local_port}`;
+      badge.title = `Dedicated proxy listening on 127.0.0.1:${p.local_port}`;
+      tdAddr.appendChild(badge);
+    }
 
-    // Name
     const tdName = document.createElement('td');
     tdName.textContent = p.name;
 
-    // Latency (clickable to test single node)
     const tdLat = document.createElement('td');
     tdLat.className = 'latency-cell mono';
     const lat = latencyMap.get(p.id);
@@ -322,56 +323,8 @@ function renderProxyTable() {
     }
     tdLat.onclick = () => testSingleProxy(p.id);
 
-    // Dedicated Port
-    const tdPort = document.createElement('td');
-    const portWrap = document.createElement('div');
-    portWrap.className = 'port-inline';
-
-    const pChk = document.createElement('input');
-    pChk.type = 'checkbox';
-    pChk.checked = Boolean(p.local_port_enabled);
-    pChk.title = 'Toggle dedicated local port';
-
-    const pInp = document.createElement('input');
-    pInp.type = 'number';
-    pInp.min = '1024';
-    pInp.max = '65535';
-    pInp.placeholder = '2080';
-    pInp.className = 'input mono';
-    pInp.value = p.local_port || '';
-
-    const pBtn = document.createElement('button');
-    pBtn.className = 'btn btn-xs';
-    pBtn.textContent = p.local_port_enabled ? 'On' : 'Set';
-    if (p.local_port_enabled) pBtn.style.color = '#10b981';
-
-    async function savePort(enabled) {
-      const val = Number(pInp.value);
-      if (enabled && (!val || val < 1024 || val > 65535)) {
-        showToast('Enter a valid port (1024-65535)');
-        pChk.checked = Boolean(p.local_port_enabled);
-        return;
-      }
-      try {
-        const res = await api(`/api/profiles/${p.id}/port`, {
-          method: 'POST',
-          body: { enabled, port: val || null }
-        });
-        if (res.error) showToast(res.error);
-        else showToast(enabled ? `Serving ${p.name} on 127.0.0.1:${val}` : 'Dedicated port off');
-      } catch (e) {
-        showToast(e.message);
-      }
-      await refreshState();
-    }
-    pChk.onchange = () => savePort(pChk.checked);
-    pBtn.onclick = () => savePort(true);
-    portWrap.append(pChk, pInp, pBtn);
-    tdPort.appendChild(portWrap);
-
-    // Actions
     const tdAct = document.createElement('td');
-    tdAct.style.cssText = 'display:flex; gap:4px; align-items:center;';
+    tdAct.style.cssText = 'display:flex; gap:5px; align-items:center;';
 
     const btnTun = document.createElement('button');
     btnTun.className = isTunnelActive ? 'btn btn-primary btn-xs' : 'btn btn-xs';
@@ -393,6 +346,12 @@ function renderProxyTable() {
       await refreshState();
     };
 
+    const btnPort = document.createElement('button');
+    btnPort.className = 'btn btn-xs';
+    btnPort.textContent = 'Port';
+    if (p.local_port_enabled) btnPort.style.color = '#10b981';
+    btnPort.onclick = () => openPortModal(p);
+
     const btnEdit = document.createElement('button');
     btnEdit.className = 'btn btn-xs';
     btnEdit.textContent = 'Edit';
@@ -406,8 +365,8 @@ function renderProxyTable() {
       await refreshState();
     };
 
-    tdAct.append(btnTun, btnEdit, btnDel);
-    tr.append(tdIdx, tdType, tdAddr, tdName, tdLat, tdPort, tdAct);
+    tdAct.append(btnTun, btnPort, btnEdit, btnDel);
+    tr.append(tdIdx, tdType, tdAddr, tdName, tdLat, tdAct);
     tbody.appendChild(tr);
   });
 }
@@ -424,112 +383,12 @@ async function testSingleProxy(id) {
   renderProxyTable();
 }
 
-function renderCoreLogs() {
-  const q = $('dock-filter').value.trim().toLowerCase();
-  const box = $('core-log-view');
-  box.innerHTML = '';
-
-  const filtered = q ? coreLogs.filter((l) => l.toLowerCase().includes(q)) : coreLogs;
-  if (filtered.length === 0) {
-    box.textContent = 'No core logs yet (core starts when Auto-Switch, Tunnel, or a Dedicated Port is active).';
-    return;
-  }
-
-  for (const line of filtered.slice(-180)) {
-    const div = document.createElement('div');
-    if (line.includes('ERROR') || line.includes('FATAL')) div.className = 'log-line-err';
-    else if (line.includes('WARN')) div.className = 'log-line-warn';
-    else div.className = 'log-line-info';
-    div.textContent = line;
-    box.appendChild(div);
-  }
-  box.scrollTop = box.scrollHeight;
-}
-
-function renderConnections() {
-  const q = $('dock-filter').value.trim().toLowerCase();
-  const tbody = $('logs-tbody');
-  tbody.innerHTML = '';
-
-  const filtered = q
-    ? logs.filter((l) =>
-        `${l.process_name} ${l.host} ${l.dst_ip} ${l.rule} ${l.outbound}`
-          .toLowerCase()
-          .includes(q)
-      )
-    : logs;
-
-  const profMap = new Map(appState.config.profiles.map((p) => [p.id, p]));
-
-  for (const item of filtered.slice(0, 200)) {
-    const tr = document.createElement('tr');
-    const outProf = profMap.get(item.outbound);
-    const outLabel = outProf ? outProf.name : item.outbound;
-    const outColor = outProf ? outProf.color : '#64748b';
-
-    const tdTime = document.createElement('td');
-    tdTime.className = 'mono';
-    tdTime.textContent = item.timestamp;
-
-    const tdApp = document.createElement('td');
-    tdApp.className = 'mono';
-    tdApp.textContent = item.process_name || '—';
-
-    const tdHost = document.createElement('td');
-    tdHost.className = 'mono';
-    tdHost.textContent = item.host
-      ? `${item.host}:${item.dst_port}`
-      : `${item.dst_ip}:${item.dst_port}`;
-
-    const tdRule = document.createElement('td');
-    tdRule.textContent = item.rule || 'final';
-
-    const tdOut = document.createElement('td');
-    tdOut.innerHTML = `<span class="mini-badge" style="border-color:${outColor}"><span class="dot" style="width:7px;height:7px;margin-right:4px;background:${outColor}"></span></span>`;
-    tdOut.firstChild.append(document.createTextNode(outLabel));
-
-    const tdQuick = document.createElement('td');
-    tdQuick.style.cssText = 'display:flex; gap:4px;';
-    if (item.process_name) {
-      const bApp = document.createElement('button');
-      bApp.className = 'btn btn-xs';
-      bApp.textContent = '+App';
-      bApp.onclick = () => quickRule('process_name', item.process_name);
-      tdQuick.appendChild(bApp);
-    }
-    if (item.host) {
-      const bDom = document.createElement('button');
-      bDom.className = 'btn btn-xs';
-      bDom.textContent = '+Dom';
-      bDom.onclick = () => quickRule('domain_suffix', item.host);
-      tdQuick.appendChild(bDom);
-    } else if (item.dst_ip) {
-      const bIp = document.createElement('button');
-      bIp.className = 'btn btn-xs';
-      bIp.textContent = '+IP';
-      bIp.onclick = () => quickRule('ip_cidr', item.dst_ip);
-      tdQuick.appendChild(bIp);
-    }
-
-    tr.append(tdTime, tdApp, tdHost, tdRule, tdOut, tdQuick);
-    tbody.appendChild(tr);
-  }
-}
-
-async function quickRule(matchType, pattern) {
-  const target = appState.config.profiles[0]?.id || 'direct';
-  await api('/api/rules/quick', {
-    method: 'POST',
-    body: {
-      enabled: true,
-      match_type: matchType,
-      pattern,
-      target,
-      note: 'From Live Log'
-    }
-  });
-  showToast(`Added ${matchType} rule for ${pattern}`);
-  await refreshState();
+function openPortModal(p) {
+  portModalProxyId = p.id;
+  $('ptm-title').textContent = `Dedicated Port · ${p.name}`;
+  $('ptm-enabled').checked = Boolean(p.local_port_enabled);
+  $('ptm-port').value = p.local_port || 2080;
+  $('port-modal').classList.remove('hidden');
 }
 
 function fillTargetSelect(selectEl) {
@@ -558,7 +417,7 @@ function renderRules() {
   fillTargetSelect($('nr-target'));
   if (prevTarget) $('nr-target').value = prevTarget;
 
-  const q = $('dock-filter').value.trim().toLowerCase();
+  const q = $('rules-filter').value.trim().toLowerCase();
   const listEl = $('rules-list');
   listEl.innerHTML = '';
 
@@ -579,7 +438,7 @@ function renderRules() {
 
   if (rows.length === 0) {
     const empty = document.createElement('div');
-    empty.style.cssText = 'text-align:center; padding:18px; color:var(--text-muted);';
+    empty.style.cssText = 'text-align:center; padding:28px; color:var(--text-muted);';
     empty.textContent = 'No Auto-Switch rules yet. Add rules above (unmatched traffic defaults to Direct).';
     listEl.appendChild(empty);
     return;
@@ -686,6 +545,114 @@ function moveRule(i, delta) {
   saveRules(next);
 }
 
+function renderConnections() {
+  const q = $('activity-filter').value.trim().toLowerCase();
+  const tbody = $('logs-tbody');
+  tbody.innerHTML = '';
+
+  const filtered = q
+    ? logs.filter((l) =>
+        `${l.process_name} ${l.host} ${l.dst_ip} ${l.rule} ${l.outbound}`
+          .toLowerCase()
+          .includes(q)
+      )
+    : logs;
+
+  const profMap = new Map(appState.config.profiles.map((p) => [p.id, p]));
+
+  for (const item of filtered.slice(0, 250)) {
+    const tr = document.createElement('tr');
+    const outProf = profMap.get(item.outbound);
+    const outLabel = outProf ? outProf.name : item.outbound;
+    const outColor = outProf ? outProf.color : '#64748b';
+
+    const tdTime = document.createElement('td');
+    tdTime.className = 'mono';
+    tdTime.textContent = item.timestamp;
+
+    const tdApp = document.createElement('td');
+    tdApp.className = 'mono';
+    tdApp.textContent = item.process_name || '—';
+
+    const tdHost = document.createElement('td');
+    tdHost.className = 'mono';
+    tdHost.textContent = item.host
+      ? `${item.host}:${item.dst_port}`
+      : `${item.dst_ip}:${item.dst_port}`;
+
+    const tdRule = document.createElement('td');
+    tdRule.textContent = item.rule || 'final';
+
+    const tdOut = document.createElement('td');
+    tdOut.innerHTML = `<span class="mini-badge" style="border-color:${outColor}"><span class="dot" style="width:7px;height:7px;margin-right:4px;background:${outColor}"></span></span>`;
+    tdOut.firstChild.append(document.createTextNode(outLabel));
+
+    const tdQuick = document.createElement('td');
+    tdQuick.style.cssText = 'display:flex; gap:4px;';
+    if (item.process_name) {
+      const bApp = document.createElement('button');
+      bApp.className = 'btn btn-xs';
+      bApp.textContent = '+App';
+      bApp.onclick = () => quickRule('process_name', item.process_name);
+      tdQuick.appendChild(bApp);
+    }
+    if (item.host) {
+      const bDom = document.createElement('button');
+      bDom.className = 'btn btn-xs';
+      bDom.textContent = '+Dom';
+      bDom.onclick = () => quickRule('domain_suffix', item.host);
+      tdQuick.appendChild(bDom);
+    } else if (item.dst_ip) {
+      const bIp = document.createElement('button');
+      bIp.className = 'btn btn-xs';
+      bIp.textContent = '+IP';
+      bIp.onclick = () => quickRule('ip_cidr', item.dst_ip);
+      tdQuick.appendChild(bIp);
+    }
+
+    tr.append(tdTime, tdApp, tdHost, tdRule, tdOut, tdQuick);
+    tbody.appendChild(tr);
+  }
+}
+
+function renderCoreLogs() {
+  const q = $('activity-filter').value.trim().toLowerCase();
+  const box = $('core-log-view');
+  box.innerHTML = '';
+
+  const filtered = q ? coreLogs.filter((l) => l.toLowerCase().includes(q)) : coreLogs;
+  if (filtered.length === 0) {
+    box.textContent = 'No core logs yet (core starts when Auto-Switch, Tunnel, or a Dedicated Port is active).';
+    return;
+  }
+
+  for (const line of filtered.slice(-200)) {
+    const div = document.createElement('div');
+    if (line.includes('ERROR') || line.includes('FATAL')) div.className = 'log-line-err';
+    else if (line.includes('WARN')) div.className = 'log-line-warn';
+    else div.className = 'log-line-info';
+    div.textContent = line;
+    box.appendChild(div);
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
+async function quickRule(matchType, pattern) {
+  const target = appState.config.profiles[0]?.id || 'direct';
+  await api('/api/rules/quick', {
+    method: 'POST',
+    body: {
+      enabled: true,
+      match_type: matchType,
+      pattern,
+      target,
+      note: 'From Activity'
+    }
+  });
+  showToast(`Added ${matchType} rule for ${pattern}`);
+  await refreshState();
+}
+
 function renderSubsModalList() {
   const subs = appState.config.subscriptions || [];
   const profiles = appState.config.profiles || [];
@@ -742,7 +709,6 @@ function renderSettings() {
   $('set-bypass-lan').checked = c.bypass_lan;
 }
 
-// Modal: Proxy add/edit
 function updateModalProtoFields() {
   const proto = $('pm-proto').value;
   document.querySelectorAll('.proto-field').forEach((el) => {
@@ -812,33 +778,44 @@ function openProxyModal(p = null) {
   $('proxy-modal').classList.remove('hidden');
 }
 
-// Dock tab switcher
-function switchDockTab(tabName) {
-  activeDockTab = tabName;
-  document.querySelectorAll('.dock-tab').forEach((b) =>
-    b.classList.toggle('active', b.getAttribute('data-dock') === tabName)
+// 4-Page Navigation
+function switchPage(page) {
+  activePage = page;
+  document.querySelectorAll('.nav-tab').forEach((b) =>
+    b.classList.toggle('active', b.getAttribute('data-page') === page)
   );
-  ['logs', 'connections', 'routing'].forEach((t) =>
-    $(`dock-${t}`).classList.toggle('hidden', t !== tabName)
+  ['proxies', 'autoswitch', 'activity', 'settings'].forEach((p) =>
+    $(`page-${p}`).classList.toggle('hidden', p !== page)
   );
 }
 
-document.querySelectorAll('.dock-tab').forEach((btn) => {
-  btn.onclick = () => switchDockTab(btn.getAttribute('data-dock'));
+document.querySelectorAll('.nav-tab').forEach((btn) => {
+  btn.onclick = () => switchPage(btn.getAttribute('data-page'));
 });
 
-$('dock-filter').oninput = () => {
-  renderCoreLogs();
+// Activity Sub-tabs
+document.querySelectorAll('[data-act]').forEach((btn) => {
+  btn.onclick = () => {
+    activeActivityTab = btn.getAttribute('data-act');
+    document.querySelectorAll('[data-act]').forEach((b) =>
+      b.classList.toggle('active', b === btn)
+    );
+    $('act-connections').classList.toggle('hidden', activeActivityTab !== 'connections');
+    $('act-logs').classList.toggle('hidden', activeActivityTab !== 'logs');
+  };
+});
+
+$('activity-filter').oninput = () => {
   renderConnections();
-  renderRules();
+  renderCoreLogs();
 };
 
-$('btn-dock-clear').onclick = async () => {
-  if (activeDockTab === 'logs') {
+$('btn-activity-clear').onclick = async () => {
+  if (activeActivityTab === 'logs') {
     await api('/api/core-logs', { method: 'DELETE' });
     coreLogs = [];
     renderCoreLogs();
-  } else if (activeDockTab === 'connections') {
+  } else {
     await api('/api/logs', { method: 'DELETE' });
     logs = [];
     renderConnections();
@@ -847,19 +824,10 @@ $('btn-dock-clear').onclick = async () => {
   }
 };
 
-// Top Toolbar Events
+// Proxies Toolbar
 $('btn-add-proxy').onclick = () => openProxyModal(null);
 $('btn-open-uri').onclick = () => $('uri-modal').classList.remove('hidden');
 $('btn-open-subs').onclick = () => $('subs-modal').classList.remove('hidden');
-$('btn-open-tools').onclick = () => $('tools-modal').classList.remove('hidden');
-$('btn-focus-rules').onclick = () => switchDockTab('routing');
-
-$('btn-toggle-theme').onclick = async () => {
-  const next = appState.config.theme === 'light' ? 'dark' : 'light';
-  applyTheme(next);
-  appState.config.theme = next;
-  await api('/api/theme', { method: 'POST', body: { theme: next } });
-};
 
 $('btn-test-all').onclick = async () => {
   const visible = getVisibleProxies();
@@ -878,7 +846,14 @@ $('btn-test-all').onclick = async () => {
   );
 };
 
-// Mode Events
+$('btn-toggle-theme').onclick = async () => {
+  const next = appState.config.theme === 'light' ? 'dark' : 'light';
+  applyTheme(next);
+  appState.config.theme = next;
+  await api('/api/theme', { method: 'POST', body: { theme: next } });
+};
+
+// Mode Controls
 $('btn-power-toggle').onclick = async () => {
   const nextMode = appState.config.mode === 'direct' ? 'auto_switch' : 'direct';
   try {
@@ -948,12 +923,13 @@ $('chk-auto-tun').onchange = async () => {
 };
 
 $('proxy-filter').oninput = renderProxyTable;
+$('rules-filter').oninput = renderRules;
 
-// Modal close bindings
+// Modals
 [$('pm-close'), $('pm-cancel')].forEach((b) => (b.onclick = () => $('proxy-modal').classList.add('hidden')));
+[$('ptm-close'), $('ptm-cancel')].forEach((b) => (b.onclick = () => $('port-modal').classList.add('hidden')));
 [$('um-close'), $('um-cancel')].forEach((b) => (b.onclick = () => $('uri-modal').classList.add('hidden')));
 $('sm-close').onclick = () => $('subs-modal').classList.add('hidden');
-$('tm-close').onclick = () => $('tools-modal').classList.add('hidden');
 $('am-close').onclick = () => $('app-modal').classList.add('hidden');
 
 $('pm-proto').onchange = updateModalProtoFields;
@@ -991,6 +967,29 @@ $('pm-save').onclick = async () => {
   } catch (e) {
     showToast(e.message);
   }
+};
+
+$('ptm-save').onclick = async () => {
+  const enabled = $('ptm-enabled').checked;
+  const port = Number($('ptm-port').value);
+  if (enabled && (!port || port < 1024 || port > 65535)) {
+    showToast('Enter a valid port between 1024 and 65535');
+    return;
+  }
+  try {
+    const res = await api(`/api/profiles/${portModalProxyId}/port`, {
+      method: 'POST',
+      body: { enabled, port: port || null }
+    });
+    if (res.error) showToast(res.error);
+    else {
+      $('port-modal').classList.add('hidden');
+      showToast(enabled ? `Serving on 127.0.0.1:${port}` : 'Dedicated port disabled');
+    }
+  } catch (e) {
+    showToast(e.message);
+  }
+  await refreshState();
 };
 
 $('btn-import-uri').onclick = async () => {
@@ -1036,7 +1035,6 @@ $('btn-add-sub').onclick = async () => {
   await refreshState();
 };
 
-// Rule builder
 $('btn-add-rule').onclick = async () => {
   let pat = $('nr-pattern').value.trim();
   const mtype = $('nr-type').value;
@@ -1164,11 +1162,11 @@ function connectWs() {
         if (logs.length > 1000) logs.length = 1000;
         $('cnt-logs').textContent = String(logs.length);
         renderFooterTraffic();
-        if (activeDockTab === 'connections') renderConnections();
+        if (activePage === 'activity' && activeActivityTab === 'connections') renderConnections();
       } else if (msg.type === 'core_log' && msg.line) {
         coreLogs.push(msg.line);
         if (coreLogs.length > 250) coreLogs.shift();
-        if (activeDockTab === 'logs') renderCoreLogs();
+        if (activePage === 'activity' && activeActivityTab === 'logs') renderCoreLogs();
       } else if (msg.type === 'state_changed') {
         refreshState();
       }
