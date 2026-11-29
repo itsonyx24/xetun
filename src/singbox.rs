@@ -313,7 +313,7 @@ pub fn generate_singbox_config(cfg: &XetunConfig) -> Result<Value, String> {
             "type": "tun",
             "tag": "tun-in",
             "interface_name": "xetun0",
-            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+            "address": ["172.19.0.1/30"],
             "auto_route": true,
             "strict_route": false,
             "stack": "gvisor"
@@ -398,6 +398,11 @@ pub fn generate_singbox_config(cfg: &XetunConfig) -> Result<Value, String> {
             "outbound": "direct"
         }),
         json!({ "ip_cidr": ["127.0.0.0/8", "::1/128"], "outbound": "direct" }),
+        json!({
+            "ip_cidr": ["10.10.34.0/24", "2001:4188:2:600::/48"],
+            "action": "resolve",
+            "strategy": "ipv4_only"
+        }),
     ];
     route_rules.extend(dedicated_route_rules);
 
