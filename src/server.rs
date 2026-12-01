@@ -19,10 +19,11 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, RwLock};
 
 use crate::config::{
-    next_available_color, normalize_config, save_config, validate_dedicated_port,
-    validate_unique_profile_color, OperatingMode, ProxyProfile, RoutingRule, Subscription,
-    XetunConfig,
+    detect_os_prefers_dark, next_available_color, normalize_config, save_config,
+    validate_dedicated_port, validate_unique_profile_color, OperatingMode, ProxyProfile,
+    RoutingRule, Subscription, TestTarget, XetunConfig, LOAD_BALANCE_TARGET,
 };
+use crate::desktop_shortcut::{create_desktop_shortcut, desktop_shortcut_exists};
 use crate::ring_log::{discover_linux_apps, RingLogStore};
 use crate::singbox::{
     ensure_singbox_binary, generate_singbox_config, has_enabled_dedicated_ports,
@@ -31,8 +32,10 @@ use crate::singbox::{
 use crate::sysproxy::apply_system_proxy;
 use crate::tray_icon::{TrayController, TraySnapshot};
 use crate::uri_parser::{
-    parse_import_json, parse_proxy_uri, parse_subscription_body, parse_subscription_userinfo,
+    export_profile_uri, parse_bulk_text_configs, parse_import_json, parse_subscription_body,
+    parse_subscription_userinfo,
 };
+use crate::whitedns::{import_from_whitedns_desktop, whitedns_desktop_state_path};
 
 #[derive(RustEmbed)]
 #[folder = "assets/"]
@@ -45,12 +48,23 @@ pub struct AppState {
     pub singbox: Arc<Mutex<SingBoxProcess>>,
     pub clash_port: Arc<RwLock<Option<u16>>>,
     pub logs: Arc<RingLogStore>,
+    pub latencies: Arc<RwLock<HashMap<String, u64>>>,
     pub tray: Arc<Mutex<Option<TrayController>>>,
     pub state_tx: broadcast::Sender<Value>,
     pub ui_pid: Arc<Mutex<Option<u32>>>,
 }
 
 impl AppState {
+    pub async fn refresh_tray(&self) {
+        let cfg = self.config.read().await.clone();
+        let last_err = self.singbox.lock().await.last_error.clone();
+        let tel = self.logs.telemetry_snapshot().await;
+        let lats = self.latencies.read().await.clone();
+        if let Some(tray) = self.tray.lock().await.as_ref() {
+            tray.update(TraySnapshot::from_runtime(&cfg, last_err, tel, &lats));
+        }
+    }
+
     pub async fn apply_runtime(&self) -> Result<(), String> {
         let cfg = self.config.read().await.clone();
         let uses_tun = cfg.mode == OperatingMode::Fixed
@@ -58,7 +72,8 @@ impl AppState {
         let sb_needed = cfg.mode != OperatingMode::Direct || has_enabled_dedicated_ports(&cfg);
 
         let apply_res = if uses_tun && !check_tun_capability() {
-            Err("TUN permission is not authorized yet. Authorize once to use Tunnel / TUN mode.".to_string())
+            Err("TUN permission is not authorized yet. Authorize once to use Tunnel / TUN mode."
+                .to_string())
         } else {
             let mut sb = self.singbox.lock().await;
             sb.apply_config(&cfg)
@@ -81,8 +96,15 @@ impl AppState {
             }
         }
 
+        let tel = self.logs.telemetry_snapshot().await;
+        let lats = self.latencies.read().await.clone();
         if let Some(tray) = self.tray.lock().await.as_ref() {
-            tray.update(TraySnapshot::from_config(&cfg, last_err.clone()));
+            tray.update(TraySnapshot::from_runtime(
+                &cfg,
+                last_err.clone(),
+                tel,
+                &lats,
+            ));
         }
 
         let _ = self.state_tx.send(json!({
@@ -123,15 +145,22 @@ pub async fn ensure_tun_authorized() -> Result<(), String> {
 }
 
 pub fn check_tun_capability() -> bool {
-    if nix::unistd::Uid::effective().is_root() {
-        return true;
+    #[cfg(unix)]
+    {
+        if nix::unistd::Uid::effective().is_root() {
+            return true;
+        }
+        let bin = singbox_binary_path();
+        if let Ok(out) = Command::new("getcap").arg(&bin).output() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            return s.contains("cap_net_admin");
+        }
+        false
     }
-    let bin = singbox_binary_path();
-    if let Ok(out) = Command::new("getcap").arg(&bin).output() {
-        let s = String::from_utf8_lossy(&out.stdout);
-        return s.contains("cap_net_admin");
+    #[cfg(not(unix))]
+    {
+        true
     }
-    false
 }
 
 async fn auth_middleware(
@@ -140,7 +169,6 @@ async fn auth_middleware(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    // Allow static UI assets and ping without blocking, require token on /api & /ws
     if !path.starts_with("/api/") && !path.starts_with("/ws/") {
         return next.run(req).await;
     }
@@ -152,10 +180,10 @@ async fn auth_middleware(
         .headers()
         .get("x-xetun-token")
         .and_then(|v| v.to_str().ok());
-    let query_tok = req.uri().query().and_then(|q| {
-        q.split('&')
-            .find_map(|pair| pair.strip_prefix("token="))
-    });
+    let query_tok = req
+        .uri()
+        .query()
+        .and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("token=")));
 
     if header_tok == Some(state.token.as_str()) || query_tok == Some(state.token.as_str()) {
         next.run(req).await
@@ -171,8 +199,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/ping", get(api_ping))
         .route("/api/state", get(api_get_state))
         .route("/api/mode", post(api_set_mode))
+        .route("/api/load-balance", post(api_set_load_balance))
+        .route("/api/test-targets", post(api_save_test_targets))
         .route("/api/profiles", post(api_upsert_profile))
         .route("/api/profiles/import-uri", post(api_import_uri))
+        .route("/api/profiles/import-whitedns", post(api_import_whitedns))
+        .route("/api/profiles/:id/uri", get(api_get_profile_uri))
         .route("/api/profiles/:id", delete(api_delete_profile))
         .route("/api/profiles/:id/port", post(api_set_profile_port))
         .route("/api/profiles/:id/test", post(api_test_profile))
@@ -183,7 +215,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/rules/quick", post(api_add_quick_rule))
         .route("/api/settings", post(api_save_settings))
         .route("/api/tun/authorize", post(api_authorize_tun))
-        .route("/api/theme", post(api_set_theme))
+        .route("/api/theme", post(api_set_appearance))
+        .route("/api/appearance", post(api_set_appearance))
+        .route("/api/desktop-shortcut", post(api_create_desktop_shortcut))
         .route("/api/apps", get(api_get_apps))
         .route("/api/logs", get(api_get_logs).delete(api_clear_logs))
         .route("/api/core-logs", get(api_get_core_logs).delete(api_clear_core_logs))
@@ -223,16 +257,23 @@ async fn api_get_state(State(state): State<AppState>) -> impl IntoResponse {
     let cfg = state.config.read().await.clone();
     let (running, last_error) = {
         let mut sb = state.singbox.lock().await;
-        (sb.is_running(), sb.last_error.clone())
+        (sb.is_running() && !sb.probe_only_active, sb.last_error.clone())
     };
     let logs_count = state.logs.snapshot().await.len();
+    let telemetry = state.logs.telemetry_snapshot().await;
+    let latencies = state.latencies.read().await.clone();
     Json(json!({
         "config": cfg,
         "running": running,
         "last_error": last_error,
         "tun_capable": check_tun_capability(),
         "singbox_path": singbox_binary_path().to_string_lossy(),
-        "logs_count": logs_count
+        "logs_count": logs_count,
+        "telemetry": telemetry,
+        "latencies": latencies,
+        "system_prefers_dark": detect_os_prefers_dark(),
+        "desktop_shortcut_exists": desktop_shortcut_exists(),
+        "whitedns_desktop_available": whitedns_desktop_state_path().is_some()
     }))
 }
 
@@ -298,6 +339,86 @@ async fn api_set_mode(
     }
 }
 
+#[derive(Deserialize)]
+struct LoadBalanceReq {
+    enabled: Option<bool>,
+    ids: Option<Vec<String>>,
+    strategy: Option<String>,
+    activate_tunnel: Option<bool>,
+}
+
+async fn api_set_load_balance(
+    State(state): State<AppState>,
+    Json(body): Json<LoadBalanceReq>,
+) -> impl IntoResponse {
+    let want_tunnel = body.activate_tunnel.unwrap_or(false);
+    if want_tunnel && !check_tun_capability() {
+        if let Err(e) = ensure_tun_authorized().await {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response();
+        }
+    }
+
+    {
+        let mut cfg = state.config.write().await;
+        if let Some(ids) = body.ids {
+            cfg.load_balance_ids = ids;
+        }
+        if let Some(en) = body.enabled {
+            cfg.load_balance_enabled = en;
+            if en && cfg.load_balance_ids.is_empty() {
+                // Convenient default: if user toggles LB on with none selected yet, select up to first 3 profiles
+                cfg.load_balance_ids = cfg.profiles.iter().take(3).map(|p| p.id.clone()).collect();
+            }
+        }
+        if let Some(st) = body.strategy {
+            cfg.load_balance_strategy = st;
+        }
+        if want_tunnel && !cfg.load_balance_ids.is_empty() {
+            cfg.load_balance_enabled = true;
+            cfg.mode = OperatingMode::Fixed;
+            cfg.active_proxy_id = LOAD_BALANCE_TARGET.to_string();
+        }
+        normalize_config(&mut cfg);
+        if let Err(e) = save_config(&cfg) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response();
+        }
+    }
+
+    let res = state.apply_runtime().await;
+    let cfg = state.config.read().await.clone();
+    Json(json!({
+        "ok": res.is_ok(),
+        "error": res.err(),
+        "config": cfg
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct SaveTestTargetsReq {
+    test_targets: Option<Vec<TestTarget>>,
+    active_test_target_id: Option<String>,
+}
+
+async fn api_save_test_targets(
+    State(state): State<AppState>,
+    Json(body): Json<SaveTestTargetsReq>,
+) -> impl IntoResponse {
+    {
+        let mut cfg = state.config.write().await;
+        if let Some(targets) = body.test_targets {
+            cfg.test_targets = targets;
+        }
+        if let Some(active_id) = body.active_test_target_id {
+            cfg.active_test_target_id = active_id;
+        }
+        normalize_config(&mut cfg);
+        let _ = save_config(&cfg);
+    }
+    let cfg = state.config.read().await.clone();
+    Json(json!({ "ok": true, "config": cfg }))
+}
+
 async fn api_upsert_profile(
     State(state): State<AppState>,
     Json(mut profile): Json<ProxyProfile>,
@@ -358,29 +479,16 @@ async fn api_import_uri(
     State(state): State<AppState>,
     Json(body): Json<UriImportReq>,
 ) -> impl IntoResponse {
-    let mut added = Vec::new();
-    let mut errors = Vec::new();
-
-    {
+    let (added, errors) = {
         let mut cfg = state.config.write().await;
-        for line in body.uris.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            match parse_proxy_uri(trimmed, &cfg.profiles) {
-                Ok(prof) => {
-                    added.push(prof.clone());
-                    cfg.profiles.push(prof);
-                }
-                Err(e) => errors.push(format!("{trimmed}: {e}")),
-            }
-        }
-        if !added.is_empty() {
+        let (parsed, errs) = parse_bulk_text_configs(&body.uris, &cfg.profiles);
+        if !parsed.is_empty() {
+            cfg.profiles.extend(parsed.clone());
             normalize_config(&mut cfg);
             let _ = save_config(&cfg);
         }
-    }
+        (parsed, errs)
+    };
 
     if !added.is_empty() {
         let _ = state.apply_runtime().await;
@@ -392,6 +500,41 @@ async fn api_import_uri(
         "errors": errors,
         "config": cfg
     }))
+}
+
+async fn api_import_whitedns(State(state): State<AppState>) -> impl IntoResponse {
+    let imported_res = {
+        let cfg = state.config.read().await;
+        import_from_whitedns_desktop(&cfg.profiles)
+    };
+
+    let imported = match imported_res {
+        Ok(list) => list,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    };
+
+    let cnt = imported.len();
+    {
+        let mut cfg = state.config.write().await;
+        cfg.profiles.extend(imported);
+        normalize_config(&mut cfg);
+        let _ = save_config(&cfg);
+    }
+    let _ = state.apply_runtime().await;
+    let cfg = state.config.read().await.clone();
+    Json(json!({ "ok": true, "added_count": cnt, "config": cfg })).into_response()
+}
+
+async fn api_get_profile_uri(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let cfg = state.config.read().await;
+    if let Some(p) = cfg.profiles.iter().find(|x| x.id == id) {
+        Json(json!({ "ok": true, "uri": export_profile_uri(p) })).into_response()
+    } else {
+        (StatusCode::NOT_FOUND, Json(json!({ "error": "Profile not found" }))).into_response()
+    }
 }
 
 #[derive(Deserialize)]
@@ -418,7 +561,11 @@ async fn api_set_profile_port(
 
         if body.enabled {
             let Some(port) = target_port else {
-                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Enter a port number (1024-65535)" }))).into_response();
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Enter a port number (1024-65535)" })),
+                )
+                    .into_response();
             };
             let already_bound_by_us = prev_enabled && prev_port == Some(port);
             if let Err(e) = validate_dedicated_port(&cfg, port, &id, !already_bound_by_us) {
@@ -458,7 +605,7 @@ pub async fn refresh_subscription_by_id(state: &AppState, sub_id: &str) -> Resul
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
-        .user_agent("Xetun/1.0 (sing-box)")
+        .user_agent("Xetun/2.0 (sing-box)")
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
@@ -508,7 +655,6 @@ pub async fn refresh_subscription_by_id(state: &AppState, sub_id: &str) -> Resul
 
     let mut new_nodes = parse_subscription_body(&body_text, &other_profiles, sub_id)?;
 
-    // Preserve colors & dedicated ports of previously existing nodes from the same subscription when names match
     {
         let mut cfg = state.config.write().await;
         let old_sub_nodes: Vec<ProxyProfile> = cfg
@@ -565,7 +711,11 @@ async fn api_upsert_subscription(
     Json(body): Json<UpsertSubReq>,
 ) -> impl IntoResponse {
     if !body.url.trim().starts_with("http://") && !body.url.trim().starts_with("https://") {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Subscription URL must start with http:// or https://" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Subscription URL must start with http:// or https://" })),
+        )
+            .into_response();
     }
 
     let sub_id = {
@@ -640,20 +790,29 @@ async fn api_delete_profile(
         normalize_config(&mut cfg);
         let _ = save_config(&cfg);
     }
+    state.latencies.write().await.remove(&id);
     let _ = state.apply_runtime().await;
     let cfg = state.config.read().await.clone();
     Json(json!({ "ok": true, "config": cfg }))
 }
 
+#[derive(Deserialize, Default)]
+struct TestProfileReq {
+    target_id: Option<String>,
+    url: Option<String>,
+}
+
 async fn api_test_profile(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    body_opt: Option<Json<TestProfileReq>>,
 ) -> impl IntoResponse {
-    let (profile_opt, clash_port_opt) = {
+    let req_body = body_opt.map(|Json(b)| b).unwrap_or_default();
+
+    let (cfg_snap, profile_opt) = {
         let cfg = state.config.read().await;
         let prof = cfg.profiles.iter().find(|p| p.id == id).cloned();
-        let cp = *state.clash_port.read().await;
-        (prof, cp)
+        (cfg.clone(), prof)
     };
 
     let Some(profile) = profile_opt else {
@@ -664,26 +823,65 @@ async fn api_test_profile(
             .into_response();
     };
 
-    // If sing-box is running, use Clash API delay endpoint directly
-    if let Some(cp) = clash_port_opt {
-        let url = format!(
-            "http://127.0.0.1:{cp}/proxies/{id}/delay?timeout=5000&url=https://www.gstatic.com/generate_204"
+    let chosen_target = req_body
+        .target_id
+        .as_ref()
+        .and_then(|tid| cfg_snap.test_targets.iter().find(|t| &t.id == tid).cloned())
+        .unwrap_or_else(|| cfg_snap.active_test_target());
+
+    let test_url = req_body
+        .url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| chosen_target.url.clone());
+    let timeout_ms = chosen_target.timeout_ms.clamp(1500, 20000);
+
+    // Ensure sing-box Clash API is running (starts lightweight probe-only instance if in Direct mode)
+    let probe_port_res = {
+        let mut sb = state.singbox.lock().await;
+        sb.ensure_probe_running(&cfg_snap)
+    };
+
+    if let Ok(cp) = probe_port_res {
+        let encoded_url: String = url::form_urlencoded::byte_serialize(test_url.as_bytes()).collect();
+        let encoded_id: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
+        let api_url = format!(
+            "http://127.0.0.1:{cp}/proxies/{encoded_id}/delay?timeout={timeout_ms}&url={encoded_url}"
         );
-        if let Ok(resp) = reqwest::get(&url).await {
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(timeout_ms + 2500))
+            .build()
+            .unwrap_or_default();
+
+        if let Ok(resp) = client.get(&api_url).send().await {
             if resp.status().is_success() {
                 if let Ok(v) = resp.json::<Value>().await {
                     if let Some(delay) = v["delay"].as_u64() {
-                        return Json(json!({ "ok": true, "delay_ms": delay })).into_response();
+                        state.latencies.write().await.insert(id.clone(), delay);
+                        state.refresh_tray().await;
+                        return Json(json!({
+                            "ok": true,
+                            "delay_ms": delay,
+                            "target_name": chosen_target.name,
+                            "target_url": test_url
+                        }))
+                        .into_response();
                     }
                 }
             } else if let Ok(v) = resp.json::<Value>().await {
-                let msg = v["message"].as_str().unwrap_or("Delay check failed");
-                return Json(json!({ "ok": false, "error": msg })).into_response();
+                let msg = v["message"].as_str().unwrap_or("Target URL test failed");
+                state.latencies.write().await.remove(&id);
+                return Json(json!({
+                    "ok": false,
+                    "error": msg,
+                    "target_name": chosen_target.name
+                }))
+                .into_response();
             }
         }
     }
 
-    // Fallback: TCP connect latency check when in Direct mode
+    // Fallback: TCP connect check if sing-box probe couldn't start
     let addr = format!("{}:{}", profile.server, profile.port);
     let start = std::time::Instant::now();
     match tokio::time::timeout(
@@ -694,10 +892,12 @@ async fn api_test_profile(
     {
         Ok(Ok(_)) => {
             let ms = start.elapsed().as_millis() as u64;
+            state.latencies.write().await.insert(id, ms);
+            state.refresh_tray().await;
             Json(json!({ "ok": true, "delay_ms": ms, "note": "TCP handshake" })).into_response()
         }
         Ok(Err(e)) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
-        Err(_) => Json(json!({ "ok": false, "error": "TCP timeout (4s)" })).into_response(),
+        Err(_) => Json(json!({ "ok": false, "error": "Timeout" })).into_response(),
     }
 }
 
@@ -746,8 +946,10 @@ async fn api_add_quick_rule(
 }
 
 #[derive(Deserialize)]
-struct ThemeReq {
-    theme: String,
+struct AppearanceReq {
+    theme: Option<String>,
+    theme_mode: Option<String>,
+    ui_skin: Option<String>,
 }
 
 async fn api_authorize_tun(State(state): State<AppState>) -> impl IntoResponse {
@@ -771,18 +973,58 @@ async fn api_authorize_tun(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
-async fn api_set_theme(
+async fn api_set_appearance(
     State(state): State<AppState>,
-    Json(body): Json<ThemeReq>,
+    Json(body): Json<AppearanceReq>,
 ) -> impl IntoResponse {
+    let sys_dark = detect_os_prefers_dark();
     let mut cfg = state.config.write().await;
-    cfg.theme = if body.theme == "light" {
-        "light".to_string()
-    } else {
-        "dark".to_string()
+    if let Some(skin) = body.ui_skin {
+        cfg.ui_skin = skin;
+    }
+    if let Some(tmode) = body.theme_mode {
+        cfg.theme_mode = tmode;
+    } else if let Some(legacy) = &body.theme {
+        cfg.theme_mode = legacy.clone();
+    }
+
+    cfg.theme = match cfg.theme_mode.as_str() {
+        "light" => "light".to_string(),
+        "dark" => "dark".to_string(),
+        _ => {
+            if sys_dark {
+                "dark".to_string()
+            } else {
+                "light".to_string()
+            }
+        }
     };
+
+    normalize_config(&mut cfg);
     let _ = save_config(&cfg);
-    Json(json!({ "ok": true, "theme": cfg.theme }))
+    Json(json!({
+        "ok": true,
+        "theme": cfg.theme,
+        "theme_mode": cfg.theme_mode,
+        "ui_skin": cfg.ui_skin,
+        "system_prefers_dark": sys_dark
+    }))
+}
+
+async fn api_create_desktop_shortcut() -> impl IntoResponse {
+    let res = tokio::task::spawn_blocking(create_desktop_shortcut)
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+
+    match res {
+        Ok(path) => Json(json!({ "ok": true, "path": path, "desktop_shortcut_exists": true })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]

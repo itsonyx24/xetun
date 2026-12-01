@@ -1,9 +1,9 @@
 use flate2::read::GzDecoder;
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
-use std::os::unix::fs::PermissionsExt;
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -11,17 +11,26 @@ use tokio::sync::broadcast;
 
 use crate::config::{
     config_dir, singbox_runtime_config_path, OperatingMode, Protocol, ProxyProfile,
-    RuleMatchType, XetunConfig,
+    RuleMatchType, XetunConfig, LOAD_BALANCE_TARGET,
 };
+use crate::load_balancer::SmartLoadBalancer;
+use crate::whitedns::WhiteDnsManager;
 
 const EMBEDDED_SINGBOX_GZ: &[u8] = include_bytes!("../bundled/sing-box.gz");
 const SINGBOX_BUNDLED_VERSION: &str = "1.14.4";
+
+#[derive(Debug, Default, Clone)]
+pub struct SingBoxRuntimePorts {
+    pub whitedns_ports: HashMap<String, u16>,
+    pub lb_listen_port: Option<u16>,
+    pub lb_member_ports: Vec<(String, u16)>,
+    pub probe_only: bool,
+}
 
 pub fn singbox_binary_path() -> PathBuf {
     config_dir().join("bin").join("sing-box")
 }
 
-/// Ensure the embedded static sing-box binary is extracted and executable.
 pub fn ensure_singbox_binary() -> Result<PathBuf, String> {
     let bin_path = singbox_binary_path();
     let bin_dir = bin_path.parent().unwrap();
@@ -46,8 +55,12 @@ pub fn ensure_singbox_binary() -> Result<PathBuf, String> {
 
     fs::write(&tmp_path, &out_bytes)
         .map_err(|e| format!("Failed writing sing-box binary: {e}"))?;
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("Failed setting executable permission on sing-box: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("Failed setting executable permission on sing-box: {e}"))?;
+    }
     fs::rename(&tmp_path, &bin_path)
         .map_err(|e| format!("Failed finalizing sing-box binary: {e}"))?;
     let _ = fs::write(&ver_path, SINGBOX_BUNDLED_VERSION);
@@ -55,8 +68,15 @@ pub fn ensure_singbox_binary() -> Result<PathBuf, String> {
     Ok(bin_path)
 }
 
-fn build_tls_block(p: &ProxyProfile) -> Option<Value> {
-    if p.security == "none" || p.security.is_empty() {
+fn parse_alpn_vec(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn build_tls_block(p: &ProxyProfile, force_enabled: bool, allow_utls: bool) -> Option<Value> {
+    if !force_enabled && (p.security == "none" || p.security.is_empty()) {
         return None;
     }
 
@@ -74,7 +94,12 @@ fn build_tls_block(p: &ProxyProfile) -> Option<Value> {
         tls["server_name"] = json!(server_name);
     }
 
-    if !p.fingerprint.trim().is_empty() {
+    let alpn = parse_alpn_vec(&p.alpn);
+    if !alpn.is_empty() {
+        tls["alpn"] = json!(alpn);
+    }
+
+    if allow_utls && !p.fingerprint.trim().is_empty() {
         tls["utls"] = json!({
             "enabled": true,
             "fingerprint": p.fingerprint.trim()
@@ -106,14 +131,107 @@ fn build_transport_block(p: &ProxyProfile) -> Option<Value> {
         }
         "grpc" => Some(json!({
             "type": "grpc",
-            "service_name": p.grpc_service_name.trim()
+            "service_name": if !p.grpc_service_name.trim().is_empty() {
+                p.grpc_service_name.trim()
+            } else {
+                p.ws_path.trim().trim_start_matches('/')
+            }
         })),
+        "httpupgrade" => {
+            let mut hu = json!({
+                "type": "httpupgrade",
+                "path": if p.ws_path.is_empty() { "/" } else { &p.ws_path }
+            });
+            if !p.ws_host.trim().is_empty() {
+                hu["host"] = json!(p.ws_host.trim());
+            }
+            Some(hu)
+        }
+        "http" => {
+            let mut h2 = json!({
+                "type": "http",
+                "path": if p.ws_path.is_empty() { "/" } else { &p.ws_path }
+            });
+            if !p.ws_host.trim().is_empty() {
+                let hosts: Vec<String> = p
+                    .ws_host
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !hosts.is_empty() {
+                    h2["host"] = json!(hosts);
+                }
+            }
+            Some(h2)
+        }
         _ => None,
     }
 }
 
-pub fn profile_to_outbound(p: &ProxyProfile) -> Value {
+pub fn profile_to_wireguard_endpoint(p: &ProxyProfile) -> Value {
+    let mut addresses: Vec<String> = p
+        .wg_local_address
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|a| {
+            if a.contains('/') {
+                a
+            } else if a.contains(':') {
+                format!("{a}/128")
+            } else {
+                format!("{a}/32")
+            }
+        })
+        .collect();
+    if addresses.is_empty() {
+        addresses.push("172.16.0.2/32".to_string());
+    }
+
+    let mut peer = json!({
+        "address": p.server.trim(),
+        "port": if p.port == 0 { 51820 } else { p.port },
+        "public_key": p.wg_public_key.trim(),
+        "allowed_ips": ["0.0.0.0/0", "::/0"]
+    });
+
+    if !p.wg_pre_shared_key.trim().is_empty() {
+        peer["pre_shared_key"] = json!(p.wg_pre_shared_key.trim());
+    }
+
+    let res_bytes: Vec<u8> = p
+        .wg_reserved
+        .split(',')
+        .filter_map(|x| x.trim().parse::<u8>().ok())
+        .collect();
+    if res_bytes.len() == 3 {
+        peer["reserved"] = json!(res_bytes);
+    }
+
+    json!({
+        "type": "wireguard",
+        "tag": p.id,
+        "address": addresses,
+        "private_key": p.private_key.trim(),
+        "mtu": if p.mtu < 1200 { 1280 } else { p.mtu },
+        "peers": [peer]
+    })
+}
+
+pub fn profile_to_outbound(p: &ProxyProfile, wdns_ports: &HashMap<String, u16>) -> Option<Value> {
     match p.protocol {
+        Protocol::Wireguard => None, // Handled via endpoints[]
+        Protocol::WhiteDns => {
+            let local_port = wdns_ports.get(&p.id).copied().unwrap_or(18990);
+            Some(json!({
+                "type": "socks",
+                "tag": p.id,
+                "server": "127.0.0.1",
+                "server_port": local_port,
+                "version": "5"
+            }))
+        }
         Protocol::Vless => {
             let mut out = json!({
                 "type": "vless",
@@ -125,13 +243,13 @@ pub fn profile_to_outbound(p: &ProxyProfile) -> Value {
             if !p.flow.trim().is_empty() {
                 out["flow"] = json!(p.flow.trim());
             }
-            if let Some(tls) = build_tls_block(p) {
+            if let Some(tls) = build_tls_block(p, false, true) {
                 out["tls"] = tls;
             }
             if let Some(tr) = build_transport_block(p) {
                 out["transport"] = tr;
             }
-            out
+            Some(out)
         }
         Protocol::Vmess => {
             let mut out = json!({
@@ -143,13 +261,13 @@ pub fn profile_to_outbound(p: &ProxyProfile) -> Value {
                 "security": if p.vmess_cipher.is_empty() { "auto" } else { &p.vmess_cipher },
                 "alter_id": p.alter_id
             });
-            if let Some(tls) = build_tls_block(p) {
+            if let Some(tls) = build_tls_block(p, false, true) {
                 out["tls"] = tls;
             }
             if let Some(tr) = build_transport_block(p) {
                 out["transport"] = tr;
             }
-            out
+            Some(out)
         }
         Protocol::Trojan => {
             let mut out = json!({
@@ -159,23 +277,103 @@ pub fn profile_to_outbound(p: &ProxyProfile) -> Value {
                 "server_port": p.port,
                 "password": p.password
             });
-            if let Some(tls) = build_tls_block(p) {
+            if let Some(tls) = build_tls_block(p, false, true) {
                 out["tls"] = tls;
             }
             if let Some(tr) = build_transport_block(p) {
                 out["transport"] = tr;
             }
-            out
+            Some(out)
         }
-        Protocol::Shadowsocks => {
-            json!({
-                "type": "shadowsocks",
+        Protocol::Shadowsocks => Some(json!({
+            "type": "shadowsocks",
+            "tag": p.id,
+            "server": p.server.trim(),
+            "server_port": p.port,
+            "method": if p.ss_method.trim().is_empty() { "aes-256-gcm" } else { p.ss_method.trim() },
+            "password": p.password
+        })),
+        Protocol::Hysteria2 => {
+            let mut out = json!({
+                "type": "hysteria2",
                 "tag": p.id,
                 "server": p.server.trim(),
                 "server_port": p.port,
-                "method": if p.ss_method.trim().is_empty() { "aes-256-gcm" } else { p.ss_method.trim() },
                 "password": p.password
-            })
+            });
+            if !p.obfs.trim().is_empty() && p.obfs.trim() != "none" {
+                out["obfs"] = json!({
+                    "type": "salamander",
+                    "password": p.obfs_password
+                });
+            }
+            if p.up_mbps > 0 {
+                out["up_mbps"] = json!(p.up_mbps);
+            }
+            if p.down_mbps > 0 {
+                out["down_mbps"] = json!(p.down_mbps);
+            }
+            if let Some(mut tls) = build_tls_block(p, true, false) {
+                if tls.get("alpn").is_none() {
+                    tls["alpn"] = json!(["h3"]);
+                }
+                out["tls"] = tls;
+            }
+            Some(out)
+        }
+        Protocol::Hysteria => {
+            let mut out = json!({
+                "type": "hysteria",
+                "tag": p.id,
+                "server": p.server.trim(),
+                "server_port": p.port,
+                "auth_str": p.password,
+                "up_mbps": if p.up_mbps == 0 { 50 } else { p.up_mbps },
+                "down_mbps": if p.down_mbps == 0 { 100 } else { p.down_mbps }
+            });
+            if !p.obfs.trim().is_empty() {
+                out["obfs"] = json!(p.obfs.trim());
+            }
+            if let Some(mut tls) = build_tls_block(p, true, false) {
+                if tls.get("alpn").is_none() {
+                    tls["alpn"] = json!(["h3"]);
+                }
+                out["tls"] = tls;
+            }
+            Some(out)
+        }
+        Protocol::Tuic => {
+            let mut out = json!({
+                "type": "tuic",
+                "tag": p.id,
+                "server": p.server.trim(),
+                "server_port": p.port,
+                "uuid": p.uuid.trim(),
+                "password": p.password,
+                "congestion_control": if p.congestion_control.is_empty() { "bbr" } else { &p.congestion_control },
+                "udp_relay_mode": if p.udp_relay_mode.is_empty() { "native" } else { &p.udp_relay_mode },
+                "zero_rtt_handshake": p.zero_rtt
+            });
+            if let Some(mut tls) = build_tls_block(p, true, false) {
+                if tls.get("alpn").is_none() {
+                    tls["alpn"] = json!(["h3"]);
+                }
+                out["tls"] = tls;
+            }
+            Some(out)
+        }
+        Protocol::Anytls => {
+            let mut out = json!({
+                "type": "anytls",
+                "tag": p.id,
+                "server": p.server.trim(),
+                "server_port": p.port,
+                "password": p.password
+            });
+            if let Some(tls) = build_tls_block(p, true, true) {
+                out["tls"] = tls;
+            }
+            Some(out)
         }
         Protocol::Ssh => {
             let mut out = json!({
@@ -191,7 +389,7 @@ pub fn profile_to_outbound(p: &ProxyProfile) -> Value {
             if !p.private_key.trim().is_empty() {
                 out["private_key"] = json!(p.private_key);
             }
-            out
+            Some(out)
         }
         Protocol::Socks5 | Protocol::Socks4 => {
             let mut out = json!({
@@ -205,7 +403,7 @@ pub fn profile_to_outbound(p: &ProxyProfile) -> Value {
                 out["username"] = json!(p.username);
                 out["password"] = json!(p.password);
             }
-            out
+            Some(out)
         }
         Protocol::Http | Protocol::Https => {
             let mut out = json!({
@@ -225,7 +423,7 @@ pub fn profile_to_outbound(p: &ProxyProfile) -> Value {
                     "insecure": p.allow_insecure
                 });
             }
-            out
+            Some(out)
         }
     }
 }
@@ -234,6 +432,19 @@ pub fn has_enabled_dedicated_ports(cfg: &XetunConfig) -> bool {
     cfg.profiles
         .iter()
         .any(|p| p.local_port_enabled && p.local_port.is_some())
+}
+
+fn target_supports_udp_reliable(cfg: &XetunConfig, target_id: &str) -> bool {
+    if target_id == LOAD_BALANCE_TARGET {
+        // If LB uses multi-stream SOCKS5 (round_robin / least_connections), we reject UDP 443 QUIC
+        // so browsers unlock parallel multi-connection TCP HTTP/2 across all LB nodes!
+        return cfg.load_balance_strategy == "urltest"
+            && cfg
+                .load_balance_ids
+                .iter()
+                .all(|id| profile_supports_udp_reliable(cfg, id));
+    }
+    profile_supports_udp_reliable(cfg, target_id)
 }
 
 fn profile_supports_udp_reliable(cfg: &XetunConfig, profile_id: &str) -> bool {
@@ -248,13 +459,25 @@ fn profile_supports_udp_reliable(cfg: &XetunConfig, profile_id: &str) -> bool {
                     | Protocol::Http
                     | Protocol::Https
                     | Protocol::Ssh
+                    | Protocol::WhiteDns
             )
         })
         .unwrap_or(true)
 }
 
-fn dns_transport_for_profile(cfg: &XetunConfig, profile_id: &str) -> &'static str {
-    if profile_supports_udp_reliable(cfg, profile_id) {
+fn dns_transport_for_target(cfg: &XetunConfig, target_id: &str) -> &'static str {
+    if target_id == LOAD_BALANCE_TARGET {
+        if cfg
+            .load_balance_ids
+            .iter()
+            .all(|id| profile_supports_udp_reliable(cfg, id))
+            && cfg.load_balance_strategy == "urltest"
+        {
+            "udp"
+        } else {
+            "tcp"
+        }
+    } else if profile_supports_udp_reliable(cfg, target_id) {
         "udp"
     } else {
         "tcp"
@@ -273,9 +496,7 @@ fn expand_process_names(pat: &str) -> Vec<String> {
             "firefox-esr".to_string(),
             "firefox-bin".to_string(),
         ],
-        "brave-browser" | "brave" => {
-            vec!["brave".to_string(), "brave-browser".to_string()]
-        }
+        "brave-browser" | "brave" => vec!["brave".to_string(), "brave-browser".to_string()],
         "microsoft-edge-stable" | "microsoft-edge" | "msedge" => vec![
             "msedge".to_string(),
             "microsoft-edge".to_string(),
@@ -289,74 +510,150 @@ fn expand_process_names(pat: &str) -> Vec<String> {
 }
 
 pub fn generate_singbox_config(cfg: &XetunConfig) -> Result<Value, String> {
+    generate_singbox_config_with_runtime(cfg, &SingBoxRuntimePorts::default())
+}
+
+pub fn generate_singbox_config_with_runtime(
+    cfg: &XetunConfig,
+    rt: &SingBoxRuntimePorts,
+) -> Result<Value, String> {
     let mut outbounds = vec![json!({ "type": "direct", "tag": "direct" })];
+    let mut endpoints: Vec<Value> = Vec::new();
+
     for p in &cfg.profiles {
-        outbounds.push(profile_to_outbound(p));
+        if p.protocol == Protocol::Wireguard {
+            endpoints.push(profile_to_wireguard_endpoint(p));
+        } else if let Some(out) = profile_to_outbound(p, &rt.whitedns_ports) {
+            outbounds.push(out);
+        }
+    }
+
+    let lb_active = cfg.has_active_load_balance();
+    let test_url = cfg.active_test_target().url;
+
+    if lb_active {
+        if cfg.load_balance_strategy != "urltest" {
+            if let Some(lb_port) = rt.lb_listen_port {
+                outbounds.push(json!({
+                    "type": "socks",
+                    "tag": LOAD_BALANCE_TARGET,
+                    "server": "127.0.0.1",
+                    "server_port": lb_port,
+                    "version": "5"
+                }));
+                outbounds.push(json!({
+                    "type": "urltest",
+                    "tag": "lb-urltest",
+                    "outbounds": cfg.load_balance_ids,
+                    "url": test_url,
+                    "interval": "2m"
+                }));
+            } else {
+                outbounds.push(json!({
+                    "type": "urltest",
+                    "tag": LOAD_BALANCE_TARGET,
+                    "outbounds": cfg.load_balance_ids,
+                    "url": test_url,
+                    "interval": "2m"
+                }));
+            }
+        } else {
+            outbounds.push(json!({
+                "type": "urltest",
+                "tag": LOAD_BALANCE_TARGET,
+                "outbounds": cfg.load_balance_ids,
+                "url": test_url,
+                "interval": "2m"
+            }));
+        }
     }
 
     let mut inbounds: Vec<Value> = Vec::new();
+    let mut lb_internal_rules: Vec<Value> = Vec::new();
 
-    if cfg.mode != OperatingMode::Direct {
-        inbounds.push(json!({
-            "type": "mixed",
-            "tag": "mixed-in",
-            "listen": "127.0.0.1",
-            "listen_port": cfg.mixed_port
-        }));
-    }
-
-    let uses_tun = cfg.mode == OperatingMode::Fixed
-        || (cfg.mode == OperatingMode::AutoSwitch && cfg.auto_switch_tun);
-
-    if uses_tun {
-        let mut tun_in = json!({
-            "type": "tun",
-            "tag": "tun-in",
-            "interface_name": "xetun0",
-            "address": ["172.19.0.1/30"],
-            "auto_route": true,
-            "strict_route": false,
-            "stack": "gvisor"
-        });
-        if cfg.bypass_lan {
-            tun_in["route_exclude_address"] = json!([
-                "10.0.0.0/8",
-                "172.16.0.0/12",
-                "192.168.0.0/16",
-                "fc00::/7"
-            ]);
+    if lb_active && cfg.load_balance_strategy != "urltest" {
+        for (pid, mport) in &rt.lb_member_ports {
+            let tag = format!("lb-in-{pid}");
+            inbounds.push(json!({
+                "type": "socks",
+                "tag": tag,
+                "listen": "127.0.0.1",
+                "listen_port": mport
+            }));
+            lb_internal_rules.push(json!({
+                "inbound": [tag],
+                "outbound": pid
+            }));
         }
-        inbounds.insert(0, tun_in);
     }
 
-    // Dedicated per-proxy local ports (independent of Auto-Switch rules or Fixed/Direct mode)
+    if !rt.probe_only {
+        if cfg.mode != OperatingMode::Direct {
+            inbounds.push(json!({
+                "type": "mixed",
+                "tag": "mixed-in",
+                "listen": "127.0.0.1",
+                "listen_port": cfg.mixed_port
+            }));
+        }
+
+        let uses_tun = cfg.mode == OperatingMode::Fixed
+            || (cfg.mode == OperatingMode::AutoSwitch && cfg.auto_switch_tun);
+
+        if uses_tun {
+            let mut tun_in = json!({
+                "type": "tun",
+                "tag": "tun-in",
+                "interface_name": "xetun0",
+                "address": ["172.19.0.1/30"],
+                "auto_route": true,
+                "strict_route": false,
+                "stack": "gvisor"
+            });
+            if cfg.bypass_lan {
+                tun_in["route_exclude_address"] = json!([
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "fc00::/7"
+                ]);
+            }
+            inbounds.insert(0, tun_in);
+        }
+    }
+
     let mut dedicated_route_rules: Vec<Value> = Vec::new();
-    for p in &cfg.profiles {
-        if p.local_port_enabled {
-            if let Some(port) = p.local_port {
-                let tag = format!("port-in-{}", p.id);
-                inbounds.push(json!({
-                    "type": "mixed",
-                    "tag": tag,
-                    "listen": "127.0.0.1",
-                    "listen_port": port
-                }));
-                dedicated_route_rules.push(json!({
-                    "inbound": [tag],
-                    "outbound": p.id
-                }));
+    if !rt.probe_only {
+        for p in &cfg.profiles {
+            if p.local_port_enabled {
+                if let Some(port) = p.local_port {
+                    let tag = format!("port-in-{}", p.id);
+                    inbounds.push(json!({
+                        "type": "mixed",
+                        "tag": tag,
+                        "listen": "127.0.0.1",
+                        "listen_port": port
+                    }));
+                    dedicated_route_rules.push(json!({
+                        "inbound": [tag],
+                        "outbound": p.id
+                    }));
+                }
             }
         }
     }
 
+    let valid_target = |t: &str| -> bool {
+        (lb_active && t == LOAD_BALANCE_TARGET) || cfg.profiles.iter().any(|p| p.id == t)
+    };
+
     // DNS setup
-    let remote_detour = if cfg.mode == OperatingMode::Fixed && !cfg.active_proxy_id.is_empty() {
+    let remote_detour = if cfg.mode == OperatingMode::Fixed && valid_target(&cfg.active_proxy_id) {
         Some(cfg.active_proxy_id.clone())
-    } else if !cfg.auto_fallback_target.is_empty()
-        && cfg.auto_fallback_target != "direct"
-        && cfg.auto_fallback_target != "reject"
-    {
+    } else if valid_target(&cfg.auto_fallback_target) {
         Some(cfg.auto_fallback_target.clone())
+    } else if lb_active {
+        Some(LOAD_BALANCE_TARGET.to_string())
     } else {
         cfg.profiles.first().map(|p| p.id.clone())
     };
@@ -368,7 +665,7 @@ pub fn generate_singbox_config(cfg: &XetunConfig) -> Result<Value, String> {
     let mut dns_server_tags: HashSet<String> = HashSet::new();
 
     if let Some(detour) = remote_detour {
-        let dns_type = dns_transport_for_profile(cfg, &detour);
+        let dns_type = dns_transport_for_target(cfg, &detour);
         dns_server_tags.insert(detour.clone());
         dns_servers.push(json!({
             "tag": "dns-remote",
@@ -378,20 +675,22 @@ pub fn generate_singbox_config(cfg: &XetunConfig) -> Result<Value, String> {
         }));
     }
 
-    let dns_final = if cfg.mode == OperatingMode::Fixed && dns_servers.len() > 1 {
+    let dns_final = if !rt.probe_only && cfg.mode == OperatingMode::Fixed && dns_servers.len() > 1 {
         "dns-remote"
     } else {
         "dns-direct"
     };
 
-    // Route & DNS rules
     let mut dns_rules: Vec<Value> = Vec::new();
-    let mut route_rules = vec![
-        json!({ "action": "sniff" }),
+    let mut route_rules = vec![json!({ "action": "sniff" })];
+    // Internal Load-Balancer member sockets jump straight to their assigned proxy outbound
+    route_rules.extend(lb_internal_rules);
+
+    route_rules.extend([
         json!({ "protocol": "dns", "action": "hijack-dns" }),
         json!({
             "process_name": [
-                "sing-box", "xetun", "xray", "v2ray", "mihomo", "clash",
+                "sing-box", "xetun", "masterdns-client", "xray", "v2ray", "mihomo", "clash",
                 "hysteria", "tuic", "frpc", "frps", "Throne", "ThroneCore",
                 "nekobox", "nekoray", "ssh", "sshd", "openvpn", "tailscaled"
             ],
@@ -403,130 +702,153 @@ pub fn generate_singbox_config(cfg: &XetunConfig) -> Result<Value, String> {
             "action": "resolve",
             "strategy": "ipv4_only"
         }),
-    ];
+    ]);
     route_rules.extend(dedicated_route_rules);
 
     let mut final_outbound = "direct".to_string();
 
-    match cfg.mode {
-        OperatingMode::Fixed => {
-            if !cfg.active_proxy_id.is_empty()
-                && cfg.profiles.iter().any(|p| p.id == cfg.active_proxy_id)
-            {
-                if !profile_supports_udp_reliable(cfg, &cfg.active_proxy_id) {
-                    route_rules.push(json!({
-                        "network": "udp",
-                        "port": [443],
-                        "action": "reject"
-                    }));
-                }
-                final_outbound = cfg.active_proxy_id.clone();
-            }
-        }
-        OperatingMode::AutoSwitch => {
-            for r in &cfg.rules {
-                if !r.enabled {
-                    continue;
-                }
-                let pat = r.pattern.trim();
-                if pat.is_empty() {
-                    continue;
-                }
-
-                let mut rule_obj = match r.match_type {
-                    RuleMatchType::ProcessName => json!({ "process_name": expand_process_names(pat) }),
-                    RuleMatchType::ProcessPath => json!({ "process_path": [pat] }),
-                    RuleMatchType::DomainSuffix => {
-                        let cleaned = pat.trim_start_matches("*.").trim_start_matches('.');
-                        json!({ "domain_suffix": [cleaned] })
-                    }
-                    RuleMatchType::DomainExact => json!({ "domain": [pat] }),
-                    RuleMatchType::DomainKeyword => json!({ "domain_keyword": [pat] }),
-                    RuleMatchType::DomainRegex => json!({ "domain_regex": [pat] }),
-                    RuleMatchType::IpCidr => {
-                        let cidr = if pat.contains('/') {
-                            pat.to_string()
-                        } else if pat.contains(':') {
-                            format!("{pat}/128")
-                        } else {
-                            format!("{pat}/32")
-                        };
-                        json!({ "ip_cidr": [cidr] })
-                    }
-                    RuleMatchType::Port => {
-                        if let Ok(port_num) = pat.parse::<u16>() {
-                            json!({ "port": [port_num] })
-                        } else if pat.contains('-') {
-                            let converted = pat.replace('-', ":");
-                            json!({ "port_range": [converted] })
-                        } else {
-                            continue;
-                        }
-                    }
-                };
-
-                // Ensure DNS for proxied apps/domains resolves via that rule's target proxy
-                if r.target != "direct" && r.target != "reject" {
-                    if !dns_server_tags.contains(&r.target)
-                        && cfg.profiles.iter().any(|p| p.id == r.target)
-                    {
-                        dns_server_tags.insert(r.target.clone());
-                        dns_servers.push(json!({
-                            "tag": format!("dns-{}", r.target),
-                            "type": dns_transport_for_profile(cfg, &r.target),
-                            "server": cfg.remote_dns.trim(),
-                            "detour": r.target
+    if !rt.probe_only {
+        match cfg.mode {
+            OperatingMode::Fixed => {
+                if valid_target(&cfg.active_proxy_id) {
+                    if !target_supports_udp_reliable(cfg, &cfg.active_proxy_id) {
+                        route_rules.push(json!({
+                            "network": "udp",
+                            "port": [443],
+                            "action": "reject"
                         }));
                     }
-                    let target_dns_tag = if dns_servers.iter().any(|s| s["tag"] == format!("dns-{}", r.target)) {
-                        format!("dns-{}", r.target)
-                    } else if dns_servers.len() > 1 {
-                        "dns-remote".to_string()
-                    } else {
-                        "dns-direct".to_string()
-                    };
-                    if target_dns_tag != "dns-direct" {
-                        match r.match_type {
-                            RuleMatchType::ProcessName
-                            | RuleMatchType::ProcessPath
-                            | RuleMatchType::DomainSuffix
-                            | RuleMatchType::DomainExact
-                            | RuleMatchType::DomainKeyword
-                            | RuleMatchType::DomainRegex => {
-                                let mut dns_rule = rule_obj.clone();
-                                dns_rule["server"] = json!(target_dns_tag);
-                                dns_rules.push(dns_rule);
+                    // When Load Balance is in multi-stream SOCKS5 mode, route non-443 UDP natively via lb-urltest
+                    if cfg.active_proxy_id == LOAD_BALANCE_TARGET
+                        && cfg.load_balance_strategy != "urltest"
+                        && rt.lb_listen_port.is_some()
+                    {
+                        route_rules.push(json!({
+                            "network": "udp",
+                            "outbound": "lb-urltest"
+                        }));
+                    }
+                    final_outbound = cfg.active_proxy_id.clone();
+                }
+            }
+            OperatingMode::AutoSwitch => {
+                for r in &cfg.rules {
+                    if !r.enabled {
+                        continue;
+                    }
+                    let pat = r.pattern.trim();
+                    if pat.is_empty() {
+                        continue;
+                    }
+
+                    let mut rule_obj = match r.match_type {
+                        RuleMatchType::ProcessName => {
+                            json!({ "process_name": expand_process_names(pat) })
+                        }
+                        RuleMatchType::ProcessPath => json!({ "process_path": [pat] }),
+                        RuleMatchType::DomainSuffix => {
+                            let cleaned = pat.trim_start_matches("*.").trim_start_matches('.');
+                            json!({ "domain_suffix": [cleaned] })
+                        }
+                        RuleMatchType::DomainExact => json!({ "domain": [pat] }),
+                        RuleMatchType::DomainKeyword => json!({ "domain_keyword": [pat] }),
+                        RuleMatchType::DomainRegex => json!({ "domain_regex": [pat] }),
+                        RuleMatchType::IpCidr => {
+                            let cidr = if pat.contains('/') {
+                                pat.to_string()
+                            } else if pat.contains(':') {
+                                format!("{pat}/128")
+                            } else {
+                                format!("{pat}/32")
+                            };
+                            json!({ "ip_cidr": [cidr] })
+                        }
+                        RuleMatchType::Port => {
+                            if let Ok(port_num) = pat.parse::<u16>() {
+                                json!({ "port": [port_num] })
+                            } else if pat.contains('-') {
+                                let converted = pat.replace('-', ":");
+                                json!({ "port_range": [converted] })
+                            } else {
+                                continue;
                             }
-                            _ => {}
+                        }
+                    };
+
+                    if r.target != "direct" && r.target != "reject" && valid_target(&r.target) {
+                        if !dns_server_tags.contains(&r.target) {
+                            dns_server_tags.insert(r.target.clone());
+                            dns_servers.push(json!({
+                                "tag": format!("dns-{}", r.target),
+                                "type": dns_transport_for_target(cfg, &r.target),
+                                "server": cfg.remote_dns.trim(),
+                                "detour": r.target
+                            }));
+                        }
+                        let target_dns_tag = if dns_servers
+                            .iter()
+                            .any(|s| s["tag"] == format!("dns-{}", r.target))
+                        {
+                            format!("dns-{}", r.target)
+                        } else if dns_servers.len() > 1 {
+                            "dns-remote".to_string()
+                        } else {
+                            "dns-direct".to_string()
+                        };
+                        if target_dns_tag != "dns-direct" {
+                            match r.match_type {
+                                RuleMatchType::ProcessName
+                                | RuleMatchType::ProcessPath
+                                | RuleMatchType::DomainSuffix
+                                | RuleMatchType::DomainExact
+                                | RuleMatchType::DomainKeyword
+                                | RuleMatchType::DomainRegex => {
+                                    let mut dns_rule = rule_obj.clone();
+                                    dns_rule["server"] = json!(target_dns_tag);
+                                    dns_rules.push(dns_rule);
+                                }
+                                _ => {}
+                            }
                         }
                     }
-                }
 
-                if r.target == "reject" {
-                    rule_obj["action"] = json!("reject");
-                } else {
-                    if r.target != "direct"
-                        && r.match_type != RuleMatchType::Port
-                        && !profile_supports_udp_reliable(cfg, &r.target)
-                    {
-                        let mut quic_reject = rule_obj.clone();
-                        quic_reject["network"] = json!("udp");
-                        quic_reject["port"] = json!([443]);
-                        quic_reject["action"] = json!("reject");
-                        route_rules.push(quic_reject);
+                    if r.target == "reject" {
+                        rule_obj["action"] = json!("reject");
+                    } else {
+                        if r.target != "direct"
+                            && r.match_type != RuleMatchType::Port
+                            && !target_supports_udp_reliable(cfg, &r.target)
+                        {
+                            let mut quic_reject = rule_obj.clone();
+                            quic_reject["network"] = json!("udp");
+                            quic_reject["port"] = json!([443]);
+                            quic_reject["action"] = json!("reject");
+                            route_rules.push(quic_reject);
+                        }
+                        if r.target == LOAD_BALANCE_TARGET
+                            && cfg.load_balance_strategy != "urltest"
+                            && rt.lb_listen_port.is_some()
+                        {
+                            let mut udp_lb = rule_obj.clone();
+                            udp_lb["network"] = json!("udp");
+                            udp_lb["outbound"] = json!("lb-urltest");
+                            route_rules.push(udp_lb);
+                        }
+                        rule_obj["outbound"] = json!(r.target);
                     }
-                    rule_obj["outbound"] = json!(r.target);
+                    route_rules.push(rule_obj);
                 }
-                route_rules.push(rule_obj);
-            }
 
-            if cfg.auto_fallback_target == "reject" {
-                route_rules.push(json!({ "action": "reject" }));
-            } else if !cfg.auto_fallback_target.is_empty() {
-                final_outbound = cfg.auto_fallback_target.clone();
+                if cfg.auto_fallback_target == "reject" {
+                    route_rules.push(json!({ "action": "reject" }));
+                } else if valid_target(&cfg.auto_fallback_target)
+                    || cfg.auto_fallback_target == "direct"
+                {
+                    final_outbound = cfg.auto_fallback_target.clone();
+                }
             }
+            OperatingMode::Direct => {}
         }
-        OperatingMode::Direct => {}
     }
 
     if cfg.bypass_lan {
@@ -542,7 +864,7 @@ pub fn generate_singbox_config(cfg: &XetunConfig) -> Result<Value, String> {
         dns_block["rules"] = json!(dns_rules);
     }
 
-    Ok(json!({
+    let mut root = json!({
         "log": {
             "level": "info",
             "timestamp": false
@@ -562,23 +884,45 @@ pub fn generate_singbox_config(cfg: &XetunConfig) -> Result<Value, String> {
                 "external_controller": format!("127.0.0.1:{}", cfg.clash_api_port)
             }
         }
-    }))
+    });
+
+    if !endpoints.is_empty() {
+        root["endpoints"] = json!(endpoints);
+    }
+
+    Ok(root)
+}
+
+fn allocate_ephemeral_port() -> Result<u16, String> {
+    let l = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Failed allocating loopback port: {e}"))?;
+    let p = l
+        .local_addr()
+        .map_err(|e| format!("Failed reading loopback port: {e}"))?
+        .port();
+    Ok(p)
 }
 
 pub struct SingBoxProcess {
     child: Option<Child>,
+    pub probe_only_active: bool,
     pub last_error: Option<String>,
     pub core_logs: Arc<StdMutex<VecDeque<String>>>,
     log_tx: Option<broadcast::Sender<Value>>,
+    whitedns: WhiteDnsManager,
+    load_balancer: SmartLoadBalancer,
 }
 
 impl SingBoxProcess {
     pub fn new(log_tx: Option<broadcast::Sender<Value>>) -> Self {
         Self {
             child: None,
+            probe_only_active: false,
             last_error: None,
             core_logs: Arc::new(StdMutex::new(VecDeque::with_capacity(250))),
             log_tx,
+            whitedns: WhiteDnsManager::new(),
+            load_balancer: SmartLoadBalancer::new(),
         }
     }
 
@@ -597,11 +941,13 @@ impl SingBoxProcess {
                 Ok(Some(status)) => {
                     self.last_error = Some(format!("sing-box exited ({status})"));
                     self.child = None;
+                    self.probe_only_active = false;
                     false
                 }
                 Err(e) => {
                     self.last_error = Some(format!("sing-box status check failed: {e}"));
                     self.child = None;
+                    self.probe_only_active = false;
                     false
                 }
             }
@@ -611,12 +957,18 @@ impl SingBoxProcess {
     }
 
     pub fn stop(&mut self) {
+        self.load_balancer.stop();
+        self.whitedns.stop_all();
+        self.probe_only_active = false;
         if let Some(mut child) = self.child.take() {
-            let pid = child.id() as i32;
-            let _ = nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(pid),
-                nix::sys::signal::Signal::SIGTERM,
-            );
+            #[cfg(unix)]
+            {
+                let pid = child.id() as i32;
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGTERM,
+                );
+            }
             for _ in 0..20 {
                 if let Ok(Some(_)) = child.try_wait() {
                     return;
@@ -636,7 +988,45 @@ impl SingBoxProcess {
             return Ok(());
         }
 
-        let sb_json = generate_singbox_config(cfg)?;
+        self.start_engine(cfg, false)
+    }
+
+    /// Ensure sing-box Clash API is available even when in Direct mode so end-to-end URL tests work accurately.
+    pub fn ensure_probe_running(&mut self, cfg: &XetunConfig) -> Result<u16, String> {
+        if self.is_running() {
+            return Ok(cfg.clash_api_port);
+        }
+        self.start_engine(cfg, true)?;
+        Ok(cfg.clash_api_port)
+    }
+
+    fn start_engine(&mut self, cfg: &XetunConfig, probe_only: bool) -> Result<(), String> {
+        let wdns_ports =
+            self.whitedns
+                .start_profiles(&cfg.profiles, &self.core_logs, &self.log_tx)?;
+
+        let mut lb_member_ports = Vec::new();
+        let mut lb_listen_port = None;
+
+        if cfg.has_active_load_balance() && cfg.load_balance_strategy != "urltest" {
+            for pid in &cfg.load_balance_ids {
+                let mport = allocate_ephemeral_port()?;
+                lb_member_ports.push((pid.clone(), mport));
+            }
+            let lport = self
+                .load_balancer
+                .start(lb_member_ports.clone(), &cfg.load_balance_strategy)?;
+            lb_listen_port = Some(lport);
+        }
+
+        let rt = SingBoxRuntimePorts {
+            whitedns_ports: wdns_ports,
+            lb_listen_port,
+            lb_member_ports,
+            probe_only,
+        };
+
+        let sb_json = generate_singbox_config_with_runtime(cfg, &rt)?;
         let path = singbox_runtime_config_path();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("Failed creating config dir: {e}"))?;
@@ -655,6 +1045,7 @@ impl SingBoxProcess {
 
         if !check.status.success() {
             let err_msg = String::from_utf8_lossy(&check.stderr).trim().to_string();
+            self.stop();
             self.last_error = Some(err_msg.clone());
             return Err(format!("sing-box config validation failed: {err_msg}"));
         }
@@ -665,13 +1056,16 @@ impl SingBoxProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("Failed to start sing-box: {e}"))?;
+            .map_err(|e| {
+                self.stop();
+                format!("Failed to start sing-box: {e}")
+            })?;
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         self.child = Some(child);
+        self.probe_only_active = probe_only;
 
-        // Drain stdout & stderr continuously into ring buffer (prevents pipe buffer deadlock!)
         let logs_ref1 = Arc::clone(&self.core_logs);
         let tx_ref1 = self.log_tx.clone();
         if let Some(out_pipe) = stdout {
@@ -694,8 +1088,7 @@ impl SingBoxProcess {
             });
         }
 
-        // Briefly wait to catch immediate startup failures (e.g., TUN permission denied)
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        std::thread::sleep(std::time::Duration::from_millis(240));
         if let Some(c) = &mut self.child {
             if let Ok(Some(status)) = c.try_wait() {
                 let last_line = self
@@ -705,7 +1098,7 @@ impl SingBoxProcess {
                     .back()
                     .cloned()
                     .unwrap_or_else(|| format!("sing-box stopped immediately ({status})"));
-                self.child = None;
+                self.stop();
                 self.last_error = Some(last_line.clone());
                 return Err(last_line);
             }
@@ -744,7 +1137,7 @@ mod tests {
     use crate::config::RoutingRule;
 
     #[test]
-    fn generated_singbox_config_passes_singbox_check() {
+    fn generated_singbox_config_passes_singbox_check_all_protocols_and_lb() {
         let mut cfg = XetunConfig::default();
         cfg.mode = OperatingMode::AutoSwitch;
         cfg.auto_switch_tun = true;
@@ -759,22 +1152,51 @@ mod tests {
         p_vless.reality_public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
         p_vless.reality_short_id = "1234".into();
 
-        let mut p_ssh = ProxyProfile::default();
-        p_ssh.id = "p_ssh".into();
-        p_ssh.protocol = Protocol::Ssh;
-        p_ssh.server = "1.2.3.5".into();
-        p_ssh.port = 22;
-        p_ssh.username = "ubuntu".into();
-        p_ssh.password = "pw".into();
+        let mut p_hy2 = ProxyProfile::default();
+        p_hy2.id = "p_hy2".into();
+        p_hy2.protocol = Protocol::Hysteria2;
+        p_hy2.server = "1.2.3.6".into();
+        p_hy2.port = 443;
+        p_hy2.password = "hy2pass".into();
+        p_hy2.obfs = "salamander".into();
+        p_hy2.obfs_password = "obfsp".into();
 
-        cfg.profiles = vec![p_vless, p_ssh];
+        let mut p_tuic = ProxyProfile::default();
+        p_tuic.id = "p_tuic".into();
+        p_tuic.protocol = Protocol::Tuic;
+        p_tuic.server = "1.2.3.7".into();
+        p_tuic.port = 443;
+        p_tuic.uuid = "11111111-1111-1111-1111-111111111111".into();
+        p_tuic.password = "tuicpw".into();
+
+        let mut p_wg = ProxyProfile::default();
+        p_wg.id = "p_wg".into();
+        p_wg.protocol = Protocol::Wireguard;
+        p_wg.server = "162.159.192.1".into();
+        p_wg.port = 2408;
+        p_wg.private_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into();
+        p_wg.wg_public_key = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".into();
+        p_wg.wg_local_address = "172.16.0.2/32".into();
+
+        let mut p_wdns = ProxyProfile::default();
+        p_wdns.id = "p_wdns".into();
+        p_wdns.protocol = Protocol::WhiteDns;
+        p_wdns.server = "t.example.com".into();
+        p_wdns.wdns_domains = "t.example.com".into();
+        p_wdns.password = "secret".into();
+
+        cfg.profiles = vec![p_vless, p_hy2, p_tuic, p_wg, p_wdns];
+        cfg.load_balance_enabled = true;
+        cfg.load_balance_ids = vec!["p_vless".into(), "p_hy2".into(), "p_wdns".into()];
+        cfg.load_balance_strategy = "round_robin".into();
+
         cfg.rules = vec![
             RoutingRule {
                 id: "r1".into(),
                 enabled: true,
                 match_type: RuleMatchType::ProcessName,
                 pattern: "firefox".into(),
-                target: "p_vless".into(),
+                target: LOAD_BALANCE_TARGET.into(),
                 note: "".into(),
             },
             RoutingRule {
@@ -782,22 +1204,25 @@ mod tests {
                 enabled: true,
                 match_type: RuleMatchType::DomainSuffix,
                 pattern: "*.github.com".into(),
-                target: "p_ssh".into(),
-                note: "".into(),
-            },
-            RoutingRule {
-                id: "r3".into(),
-                enabled: true,
-                match_type: RuleMatchType::IpCidr,
-                pattern: "1.1.1.1".into(),
-                target: "reject".into(),
+                target: "p_wg".into(),
                 note: "".into(),
             },
         ];
 
+        let rt = SingBoxRuntimePorts {
+            whitedns_ports: HashMap::from([("p_wdns".into(), 28900)]),
+            lb_listen_port: Some(28901),
+            lb_member_ports: vec![
+                ("p_vless".into(), 28902),
+                ("p_hy2".into(), 28903),
+                ("p_wdns".into(), 28904),
+            ],
+            probe_only: false,
+        };
+
         let sb_bin = ensure_singbox_binary().unwrap();
-        let val = generate_singbox_config(&cfg).unwrap();
-        let tmp = std::env::temp_dir().join("xetun_singbox_check_test.json");
+        let val = generate_singbox_config_with_runtime(&cfg, &rt).unwrap();
+        let tmp = std::env::temp_dir().join("xetun_singbox_check_test_v2.json");
         fs::write(&tmp, serde_json::to_string_pretty(&val).unwrap()).unwrap();
         let out = Command::new(&sb_bin)
             .args(["check", "-c"])

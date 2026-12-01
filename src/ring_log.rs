@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::{broadcast, RwLock};
 use tokio_tungstenite::connect_async;
 
@@ -27,6 +28,15 @@ pub struct RequestLogEntry {
     pub download: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiveTrafficTelemetry {
+    pub active_connections: usize,
+    pub total_upload: u64,
+    pub total_download: u64,
+    pub up_bytes_per_sec: u64,
+    pub down_bytes_per_sec: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppEntry {
     pub process_name: String,
@@ -34,10 +44,18 @@ pub struct AppEntry {
     pub running: bool,
 }
 
+struct SpeedTracker {
+    prev_total_up: u64,
+    prev_total_down: u64,
+    last_tick: Option<Instant>,
+}
+
 pub struct RingLogStore {
     entries: RwLock<VecDeque<RequestLogEntry>>,
     seen_ids: RwLock<VecDeque<String>>,
     seen_set: RwLock<HashSet<String>>,
+    telemetry: RwLock<LiveTrafficTelemetry>,
+    speed_tracker: RwLock<SpeedTracker>,
     pub tx: broadcast::Sender<RequestLogEntry>,
 }
 
@@ -48,15 +66,69 @@ impl RingLogStore {
             entries: RwLock::new(VecDeque::with_capacity(MAX_REQUEST_LOGS)),
             seen_ids: RwLock::new(VecDeque::with_capacity(4096)),
             seen_set: RwLock::new(HashSet::with_capacity(4096)),
+            telemetry: RwLock::new(LiveTrafficTelemetry::default()),
+            speed_tracker: RwLock::new(SpeedTracker {
+                prev_total_up: 0,
+                prev_total_down: 0,
+                last_tick: None,
+            }),
             tx,
         }
+    }
+
+    pub async fn update_frame_telemetry(
+        &self,
+        active_connections: usize,
+        upload_total: u64,
+        download_total: u64,
+    ) {
+        let now = Instant::now();
+        let (up_bps, down_bps) = {
+            let mut st = self.speed_tracker.write().await;
+            let res = if let Some(prev_t) = st.last_tick {
+                let dt = now.duration_since(prev_t).as_secs_f64();
+                if dt >= 0.25 && upload_total >= st.prev_total_up && download_total >= st.prev_total_down {
+                    (
+                        ((upload_total - st.prev_total_up) as f64 / dt) as u64,
+                        ((download_total - st.prev_total_down) as f64 / dt) as u64,
+                    )
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (0, 0)
+            };
+            st.prev_total_up = upload_total;
+            st.prev_total_down = download_total;
+            st.last_tick = Some(now);
+            res
+        };
+
+        let mut tel = self.telemetry.write().await;
+        tel.active_connections = active_connections;
+        tel.total_upload = upload_total;
+        tel.total_download = download_total;
+        tel.up_bytes_per_sec = up_bps;
+        tel.down_bytes_per_sec = down_bps;
+    }
+
+    pub async fn reset_speed(&self) {
+        let mut tel = self.telemetry.write().await;
+        tel.active_connections = 0;
+        tel.up_bytes_per_sec = 0;
+        tel.down_bytes_per_sec = 0;
+        let mut st = self.speed_tracker.write().await;
+        st.last_tick = None;
+    }
+
+    pub async fn telemetry_snapshot(&self) -> LiveTrafficTelemetry {
+        self.telemetry.read().await.clone()
     }
 
     pub async fn push_connection(&self, entry: RequestLogEntry) {
         {
             let mut set = self.seen_set.write().await;
             if set.contains(&entry.id) {
-                // Update existing entry traffic stats if still in ring buffer
                 let mut entries = self.entries.write().await;
                 if let Some(existing) = entries.iter_mut().find(|e| e.id == entry.id) {
                     existing.upload = entry.upload;
@@ -101,6 +173,7 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
         loop {
             let port_opt = *clash_port_rx.read().await;
             let Some(port) = port_opt else {
+                store.reset_speed().await;
                 tokio::time::sleep(std::time::Duration::from_millis(600)).await;
                 continue;
             };
@@ -109,8 +182,8 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
             match connect_async(&ws_url).await {
                 Ok((mut ws_stream, _)) => {
                     while let Some(msg_res) = ws_stream.next().await {
-                        // Stop collecting if daemon switched to Direct (None)
                         if clash_port_rx.read().await.is_none() {
+                            store.reset_speed().await;
                             break;
                         }
                         let Ok(msg) = msg_res else {
@@ -118,7 +191,16 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
                         };
                         if let Ok(txt) = msg.into_text() {
                             if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                                if let Some(conns) = val["connections"].as_array() {
+                                let up_tot = val["uploadTotal"].as_u64().unwrap_or(0);
+                                let dn_tot = val["downloadTotal"].as_u64().unwrap_or(0);
+                                let conns_opt = val["connections"].as_array();
+                                let active_cnt = conns_opt.map(|a| a.len()).unwrap_or(0);
+
+                                store
+                                    .update_frame_telemetry(active_cnt, up_tot, dn_tot)
+                                    .await;
+
+                                if let Some(conns) = conns_opt {
                                     for c in conns {
                                         if let Some(entry) = parse_clash_connection(c) {
                                             store.push_connection(entry).await;
@@ -130,6 +212,7 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
                     }
                 }
                 Err(_) => {
+                    store.reset_speed().await;
                     tokio::time::sleep(std::time::Duration::from_millis(700)).await;
                 }
             }
@@ -138,7 +221,6 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
 }
 
 fn strip_process_user_suffix(raw: &str) -> &str {
-    // sing-box formats processPath in Clash API as "/usr/bin/curl (hash)"
     if let Some(idx) = raw.rfind(" (") {
         if raw.ends_with(')') {
             return &raw[..idx];
@@ -205,11 +287,9 @@ fn parse_clash_connection(c: &Value) -> Option<RequestLogEntry> {
     })
 }
 
-/// Discover running Linux processes + installed desktop apps for easy per-app rule selection.
 pub fn discover_linux_apps() -> Vec<AppEntry> {
     let mut map: BTreeMap<String, AppEntry> = BTreeMap::new();
 
-    // 1. Scan /proc for currently running processes
     if let Ok(entries) = fs::read_dir("/proc") {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -235,7 +315,6 @@ pub fn discover_linux_apps() -> Vec<AppEntry> {
         }
     }
 
-    // 2. Scan .desktop files for installed GUI apps
     let mut dirs_to_scan = vec![Path::new("/usr/share/applications").to_path_buf()];
     if let Some(data_dir) = dirs::data_dir() {
         dirs_to_scan.push(data_dir.join("applications"));
@@ -286,7 +365,11 @@ pub fn discover_linux_apps() -> Vec<AppEntry> {
     }
 
     let mut list: Vec<AppEntry> = map.into_values().collect();
-    list.sort_by(|a, b| b.running.cmp(&a.running).then(a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase())));
+    list.sort_by(|a, b| {
+        b.running
+            .cmp(&a.running)
+            .then(a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+    });
     list
 }
 

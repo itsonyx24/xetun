@@ -2,21 +2,24 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 use uuid::Uuid;
 
 pub const AUTO_SWITCH_COLOR: &str = "#dc2626";
+pub const LOAD_BALANCE_COLOR: &str = "#8b5cf6";
 pub const DIRECT_OUTER_COLOR: &str = "#3f3f46";
 pub const DIRECT_INNER_COLOR: &str = "#52525b";
 pub const ACTIVE_INNER_COLOR: &str = "#10b981";
 pub const ERROR_INNER_COLOR: &str = "#f59e0b";
 
+pub const LOAD_BALANCE_TARGET: &str = "load_balance";
+
 pub const PROXY_COLOR_PALETTE: &[&str] = &[
     "#2563eb", // Cobalt Blue
     "#0891b2", // Cyan
-    "#7c3aed", // Violet
+    "#059669", // Emerald
     "#ea580c", // Ember Orange
     "#d97706", // Amber Gold
-    "#059669", // Emerald
     "#db2777", // Magenta
     "#4f46e5", // Indigo
     "#65a30d", // Lime
@@ -25,6 +28,7 @@ pub const PROXY_COLOR_PALETTE: &[&str] = &[
     "#0284c7", // Sky Blue
     "#e11d48", // Rose
     "#9333ea", // Purple
+    "#ca8a04", // Gold
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -42,11 +46,39 @@ pub enum Protocol {
     Vmess,
     Trojan,
     Shadowsocks,
+    Hysteria2,
+    Hysteria,
+    Tuic,
+    Anytls,
+    Wireguard,
+    WhiteDns,
     Ssh,
     Socks5,
     Socks4,
     Http,
     Https,
+}
+
+impl Protocol {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Protocol::Vless => "VLESS",
+            Protocol::Vmess => "VMess",
+            Protocol::Trojan => "Trojan",
+            Protocol::Shadowsocks => "Shadowsocks",
+            Protocol::Hysteria2 => "Hysteria2",
+            Protocol::Hysteria => "Hysteria",
+            Protocol::Tuic => "TUIC",
+            Protocol::Anytls => "AnyTLS",
+            Protocol::Wireguard => "WireGuard",
+            Protocol::WhiteDns => "WhiteDNS",
+            Protocol::Ssh => "SSH",
+            Protocol::Socks5 => "SOCKS5",
+            Protocol::Socks4 => "SOCKS4",
+            Protocol::Http => "HTTP",
+            Protocol::Https => "HTTPS",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -84,9 +116,10 @@ pub struct ProxyProfile {
     pub security: String, // none | tls | reality
     pub sni: String,
     pub fingerprint: String,
+    pub alpn: String, // e.g. "h3" or "h2,http/1.1"
     pub reality_public_key: String,
     pub reality_short_id: String,
-    pub transport: String, // tcp | ws | grpc
+    pub transport: String, // tcp | ws | grpc | http | httpupgrade
     pub ws_path: String,
     pub ws_host: String,
     pub grpc_service_name: String,
@@ -94,6 +127,25 @@ pub struct ProxyProfile {
     pub vmess_cipher: String,
     pub ss_method: String,
     pub allow_insecure: bool,
+    // Hysteria / Hysteria2 / TUIC
+    pub obfs: String,
+    pub obfs_password: String,
+    pub up_mbps: u32,
+    pub down_mbps: u32,
+    pub congestion_control: String, // bbr | cubic | new_reno
+    pub udp_relay_mode: String,     // native | quic
+    pub zero_rtt: bool,
+    // WireGuard
+    pub wg_public_key: String,
+    pub wg_pre_shared_key: String,
+    pub wg_local_address: String, // e.g. "10.0.0.2/32"
+    pub wg_reserved: String,      // e.g. "12,34,56"
+    pub mtu: u16,
+    // WhiteDNS (MasterDNS / StormDNS / CottenDNS / Soar)
+    pub wdns_domains: String,
+    pub wdns_encryption_method: u8, // 0=None,1=XOR,2=ChaCha20,3=AES128,4=AES192,5=AES256
+    pub wdns_resolvers: String,
+    pub wdns_engine: String, // masterdns | stormdns | cottendns | soar
     pub notes: String,
 }
 
@@ -117,6 +169,7 @@ impl Default for ProxyProfile {
             security: "none".to_string(),
             sni: String::new(),
             fingerprint: "chrome".to_string(),
+            alpn: String::new(),
             reality_public_key: String::new(),
             reality_short_id: String::new(),
             transport: "tcp".to_string(),
@@ -127,6 +180,22 @@ impl Default for ProxyProfile {
             vmess_cipher: "auto".to_string(),
             ss_method: "aes-256-gcm".to_string(),
             allow_insecure: false,
+            obfs: String::new(),
+            obfs_password: String::new(),
+            up_mbps: 0,
+            down_mbps: 0,
+            congestion_control: "bbr".to_string(),
+            udp_relay_mode: "native".to_string(),
+            zero_rtt: false,
+            wg_public_key: String::new(),
+            wg_pre_shared_key: String::new(),
+            wg_local_address: "10.0.0.2/32".to_string(),
+            wg_reserved: String::new(),
+            mtu: 1280,
+            wdns_domains: String::new(),
+            wdns_encryption_method: 1,
+            wdns_resolvers: String::new(),
+            wdns_engine: "masterdns".to_string(),
             notes: String::new(),
         }
     }
@@ -139,7 +208,7 @@ pub struct RoutingRule {
     pub enabled: bool,
     pub match_type: RuleMatchType,
     pub pattern: String,
-    pub target: String, // proxy id, "direct", or "reject"
+    pub target: String, // proxy id, "load_balance", "direct", or "reject"
     pub note: String,
 }
 
@@ -190,13 +259,92 @@ impl Default for Subscription {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct TestTarget {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub category: String, // "normal" | "media" | "sensitive" | "custom"
+    pub timeout_ms: u64,
+}
+
+impl Default for TestTarget {
+    fn default() -> Self {
+        Self {
+            id: format!("tt_{}", &Uuid::new_v4().to_string()[..8]),
+            name: "Custom Target".to_string(),
+            url: "https://www.gstatic.com/generate_204".to_string(),
+            category: "normal".to_string(),
+            timeout_ms: 5000,
+        }
+    }
+}
+
+pub fn default_test_targets() -> Vec<TestTarget> {
+    vec![
+        TestTarget {
+            id: "tt_normal_google".to_string(),
+            name: "Normal · Google 204".to_string(),
+            url: "https://www.gstatic.com/generate_204".to_string(),
+            category: "normal".to_string(),
+            timeout_ms: 5000,
+        },
+        TestTarget {
+            id: "tt_normal_cf".to_string(),
+            name: "Normal · Cloudflare Edge".to_string(),
+            url: "https://cp.cloudflare.com/generate_204".to_string(),
+            category: "normal".to_string(),
+            timeout_ms: 5000,
+        },
+        TestTarget {
+            id: "tt_media_youtube".to_string(),
+            name: "Media · YouTube".to_string(),
+            url: "https://www.youtube.com/generate_204".to_string(),
+            category: "media".to_string(),
+            timeout_ms: 6000,
+        },
+        TestTarget {
+            id: "tt_sens_openai".to_string(),
+            name: "Sensitive · ChatGPT / OpenAI".to_string(),
+            url: "https://chatgpt.com/cdn-cgi/trace".to_string(),
+            category: "sensitive".to_string(),
+            timeout_ms: 7000,
+        },
+        TestTarget {
+            id: "tt_sens_gemini".to_string(),
+            name: "Sensitive · Google Gemini".to_string(),
+            url: "https://gemini.google.com".to_string(),
+            category: "sensitive".to_string(),
+            timeout_ms: 7000,
+        },
+        TestTarget {
+            id: "tt_sens_github".to_string(),
+            name: "Sensitive · GitHub API".to_string(),
+            url: "https://api.github.com".to_string(),
+            category: "sensitive".to_string(),
+            timeout_ms: 6000,
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct XetunConfig {
     pub schema_version: u32,
-    pub theme: String, // "dark" | "light"
+    pub theme: String,      // legacy / resolved fallback: "dark" | "light"
+    pub theme_mode: String, // "system" | "dark" | "light"
+    pub ui_skin: String,    // "manjaro" | "win11" | "macos"
     pub mode: OperatingMode,
     pub auto_switch_tun: bool,
     pub active_proxy_id: String,
-    pub auto_fallback_target: String, // proxy id or "direct"
+    pub auto_fallback_target: String, // proxy id, "load_balance", "direct", or "reject"
+    // Load Balancing
+    pub load_balance_enabled: bool,
+    pub load_balance_ids: Vec<String>,
+    pub load_balance_strategy: String, // "round_robin" | "least_connections" | "urltest"
+    // Multi-purpose Test Targets
+    pub test_targets: Vec<TestTarget>,
+    pub active_test_target_id: String,
+    // Engine Ports & DNS
     pub mixed_port: u16,
     pub clash_api_port: u16,
     pub bypass_lan: bool,
@@ -208,13 +356,22 @@ pub struct XetunConfig {
 
 impl Default for XetunConfig {
     fn default() -> Self {
+        let targets = default_test_targets();
+        let active_tt = targets[0].id.clone();
         Self {
-            schema_version: 1,
+            schema_version: 2,
             theme: "dark".to_string(),
+            theme_mode: "system".to_string(),
+            ui_skin: "manjaro".to_string(),
             mode: OperatingMode::Direct,
             auto_switch_tun: false,
             active_proxy_id: String::new(),
             auto_fallback_target: "direct".to_string(),
+            load_balance_enabled: false,
+            load_balance_ids: Vec::new(),
+            load_balance_strategy: "round_robin".to_string(),
+            test_targets: targets,
+            active_test_target_id: active_tt,
             mixed_port: 10808,
             clash_api_port: 19098,
             bypass_lan: true,
@@ -223,6 +380,21 @@ impl Default for XetunConfig {
             rules: Vec::new(),
             subscriptions: Vec::new(),
         }
+    }
+}
+
+impl XetunConfig {
+    pub fn has_active_load_balance(&self) -> bool {
+        self.load_balance_enabled && !self.load_balance_ids.is_empty()
+    }
+
+    pub fn active_test_target(&self) -> TestTarget {
+        self.test_targets
+            .iter()
+            .find(|t| t.id == self.active_test_target_id)
+            .cloned()
+            .or_else(|| self.test_targets.first().cloned())
+            .unwrap_or_else(|| default_test_targets().into_iter().next().unwrap())
     }
 }
 
@@ -241,6 +413,76 @@ pub fn daemon_info_path() -> PathBuf {
 
 pub fn singbox_runtime_config_path() -> PathBuf {
     config_dir().join("singbox-runtime.json")
+}
+
+/// Detect whether the host OS currently prefers Dark mode (KDE Plasma, GNOME, GTK).
+pub fn detect_os_prefers_dark() -> bool {
+    // 1. Check KDE Plasma ~/.config/kdeglobals (Manjaro KDE / Plasma 5 & 6)
+    if let Some(cfg_root) = dirs::config_dir() {
+        let kdeglobals = cfg_root.join("kdeglobals");
+        if let Ok(raw) = fs::read_to_string(&kdeglobals) {
+            for line in raw.lines() {
+                let t = line.trim();
+                if let Some(scheme) = t.strip_prefix("ColorScheme=") {
+                    let lower = scheme.to_lowercase();
+                    if lower.contains("dark") || lower.contains("black") || lower.contains("breathdark") {
+                        return true;
+                    }
+                    if lower.contains("light") {
+                        return false;
+                    }
+                }
+            }
+            // Fallback: check [Colors:Window] BackgroundNormal=R,G,B luminance
+            let mut in_window_colors = false;
+            for line in raw.lines() {
+                let t = line.trim();
+                if t.starts_with('[') {
+                    in_window_colors = t.eq_ignore_ascii_case("[Colors:Window]");
+                } else if in_window_colors {
+                    if let Some(rgb) = t.strip_prefix("BackgroundNormal=") {
+                        let nums: Vec<u16> = rgb
+                            .split(',')
+                            .filter_map(|x| x.trim().parse::<u16>().ok())
+                            .collect();
+                        if nums.len() == 3 {
+                            let lum = (nums[0] * 299 + nums[1] * 587 + nums[2] * 114) / 1000;
+                            return lum < 128;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check GNOME / freedesktop gsettings if present
+    if let Ok(out) = Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            if s.contains("prefer-dark") {
+                return true;
+            }
+            if s.contains("prefer-light") || s.contains("default") {
+                return false;
+            }
+        }
+    }
+
+    // 3. Check GTK_THEME environment variable
+    if let Ok(gtk) = std::env::var("GTK_THEME") {
+        let lower = gtk.to_lowercase();
+        if lower.contains("dark") {
+            return true;
+        }
+        if lower.contains("light") {
+            return false;
+        }
+    }
+
+    true
 }
 
 pub fn load_config() -> XetunConfig {
@@ -268,6 +510,7 @@ pub fn save_config(cfg: &XetunConfig) -> Result<(), String> {
 pub fn is_reserved_color(hex: &str) -> bool {
     let lower = hex.trim().to_lowercase();
     lower == AUTO_SWITCH_COLOR
+        || lower == LOAD_BALANCE_COLOR
         || lower == DIRECT_OUTER_COLOR
         || lower == DIRECT_INNER_COLOR
         || lower == ACTIVE_INNER_COLOR
@@ -293,7 +536,6 @@ pub fn next_available_color(profiles: &[ProxyProfile], exclude_id: Option<&str>)
         }
     }
 
-    // Deterministic unique fallback hue sweep
     for i in 0..360u32 {
         let hue = (i * 47) % 360;
         let hex = hsl_to_hex(hue as f32, 0.72, 0.52);
@@ -317,7 +559,7 @@ pub fn validate_unique_profile_color(
     }
     if is_reserved_color(&norm) {
         return Err(format!(
-            "Color {norm} is reserved for system states (Auto-Switch / Direct / Status)"
+            "Color {norm} is reserved for system states (Auto-Switch / Load-Balance / Direct / Status)"
         ));
     }
     if let Some(dup) = profiles
@@ -374,9 +616,49 @@ pub fn validate_dedicated_port(
 }
 
 pub fn normalize_config(cfg: &mut XetunConfig) {
+    if cfg.schema_version < 2 {
+        if cfg.theme_mode.is_empty() {
+            cfg.theme_mode = "system".to_string();
+        }
+        cfg.schema_version = 2;
+    }
+
+    if !matches!(cfg.ui_skin.as_str(), "manjaro" | "win11" | "macos") {
+        cfg.ui_skin = "manjaro".to_string();
+    }
+    if !matches!(cfg.theme_mode.as_str(), "system" | "dark" | "light") {
+        cfg.theme_mode = "system".to_string();
+    }
     if cfg.theme != "light" {
         cfg.theme = "dark".to_string();
     }
+
+    if !matches!(
+        cfg.load_balance_strategy.as_str(),
+        "round_robin" | "least_connections" | "urltest"
+    ) {
+        cfg.load_balance_strategy = "round_robin".to_string();
+    }
+
+    if cfg.test_targets.is_empty() {
+        cfg.test_targets = default_test_targets();
+    }
+    for t in &mut cfg.test_targets {
+        if t.id.trim().is_empty() {
+            t.id = format!("tt_{}", &Uuid::new_v4().to_string()[..8]);
+        }
+        if t.timeout_ms < 1000 || t.timeout_ms > 30000 {
+            t.timeout_ms = 5000;
+        }
+    }
+    if !cfg
+        .test_targets
+        .iter()
+        .any(|t| t.id == cfg.active_test_target_id)
+    {
+        cfg.active_test_target_id = cfg.test_targets[0].id.clone();
+    }
+
     if cfg.mixed_port == 0 {
         cfg.mixed_port = 10808;
     }
@@ -385,6 +667,25 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
     }
     if cfg.remote_dns.trim().is_empty() {
         cfg.remote_dns = "1.1.1.1".to_string();
+    }
+
+    for p in &mut cfg.profiles {
+        if p.protocol == Protocol::WhiteDns {
+            if p.wdns_domains.trim().is_empty() && !p.server.trim().is_empty() {
+                p.wdns_domains = p.server.trim().to_string();
+            } else if p.server.trim().is_empty() && !p.wdns_domains.trim().is_empty() {
+                p.server = p
+                    .wdns_domains
+                    .split(',')
+                    .next()
+                    .unwrap_or("whitedns")
+                    .trim()
+                    .to_string();
+            }
+            if p.port == 0 {
+                p.port = 53;
+            }
+        }
     }
 
     // Guarantee all loaded profiles have valid, unique, non-reserved colors
@@ -405,27 +706,52 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
     }
 
     let valid_ids: HashSet<String> = cfg.profiles.iter().map(|p| p.id.clone()).collect();
-    if !valid_ids.contains(&cfg.active_proxy_id) {
-        cfg.active_proxy_id = cfg
-            .profiles
-            .first()
-            .map(|p| p.id.clone())
-            .unwrap_or_default();
+
+    // Deduplicate and prune load_balance_ids
+    let mut seen_lb = HashSet::new();
+    cfg.load_balance_ids
+        .retain(|id| valid_ids.contains(id) && seen_lb.insert(id.clone()));
+    if cfg.load_balance_ids.is_empty() {
+        cfg.load_balance_enabled = false;
+    }
+
+    let lb_valid = cfg.has_active_load_balance();
+
+    let active_is_valid = valid_ids.contains(&cfg.active_proxy_id)
+        || (lb_valid && cfg.active_proxy_id == LOAD_BALANCE_TARGET);
+
+    if !active_is_valid {
+        cfg.active_proxy_id = if lb_valid {
+            LOAD_BALANCE_TARGET.to_string()
+        } else {
+            cfg.profiles
+                .first()
+                .map(|p| p.id.clone())
+                .unwrap_or_default()
+        };
         if cfg.mode == OperatingMode::Fixed && cfg.active_proxy_id.is_empty() {
             cfg.mode = OperatingMode::Direct;
         }
     }
 
-    if cfg.auto_fallback_target != "direct"
-        && cfg.auto_fallback_target != "reject"
-        && !valid_ids.contains(&cfg.auto_fallback_target)
-    {
+    let is_valid_target = |t: &str| {
+        t == "direct"
+            || t == "reject"
+            || valid_ids.contains(t)
+            || (lb_valid && t == LOAD_BALANCE_TARGET)
+    };
+
+    if !is_valid_target(&cfg.auto_fallback_target) {
         cfg.auto_fallback_target = "direct".to_string();
     }
 
     for r in &mut cfg.rules {
-        if r.target != "direct" && r.target != "reject" && !valid_ids.contains(&r.target) {
-            r.target = "direct".to_string();
+        if !is_valid_target(&r.target) {
+            r.target = if let Some(first_lb) = cfg.load_balance_ids.first() {
+                first_lb.clone()
+            } else {
+                "direct".to_string()
+            };
         }
     }
 }
@@ -467,6 +793,7 @@ mod tests {
         let profiles = vec![p1];
 
         assert!(validate_unique_profile_color(&profiles, AUTO_SWITCH_COLOR, None).is_err());
+        assert!(validate_unique_profile_color(&profiles, LOAD_BALANCE_COLOR, None).is_err());
         assert!(validate_unique_profile_color(&profiles, DIRECT_OUTER_COLOR, None).is_err());
         assert!(validate_unique_profile_color(&profiles, "#2563eb", None).is_err());
         assert!(validate_unique_profile_color(&profiles, "#2563eb", Some("p1")).is_ok());

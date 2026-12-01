@@ -1,17 +1,44 @@
 const TOKEN = new URLSearchParams(window.location.search).get('token') || '';
 const PALETTE = [
-  '#2563eb', '#0891b2', '#7c3aed', '#ea580c', '#d97706',
-  '#059669', '#db2777', '#4f46e5', '#65a30d', '#0d9488',
-  '#c026d3', '#0284c7', '#e11d48', '#9333ea'
+  '#2563eb', '#0891b2', '#059669', '#ea580c', '#d97706',
+  '#db2777', '#4f46e5', '#65a30d', '#0d9488', '#c026d3',
+  '#0284c7', '#e11d48', '#9333ea', '#ca8a04'
 ];
+
+const PROTO_LABELS = {
+  vless: 'VLESS',
+  vmess: 'VMess',
+  trojan: 'Trojan',
+  shadowsocks: 'Shadowsocks',
+  hysteria2: 'Hysteria2',
+  hysteria: 'Hysteria',
+  tuic: 'TUIC',
+  anytls: 'AnyTLS',
+  wireguard: 'WireGuard',
+  white_dns: 'WhiteDNS',
+  ssh: 'SSH',
+  socks5: 'SOCKS5',
+  socks4: 'SOCKS4',
+  http: 'HTTP',
+  https: 'HTTPS'
+};
+
+const SKIN_LABELS = {
+  manjaro: 'Manjaro',
+  win11: 'Win 11',
+  macos: 'macOS'
+};
 
 let appState = null;
 let logs = [];
 let coreLogs = [];
-let activePage = 'proxies'; // 'proxies' | 'autoswitch' | 'activity' | 'settings'
-let activeGroupTab = 'all'; // 'all' | 'manual' | sub.id
-let activeActivityTab = 'connections'; // 'connections' | 'logs'
+let liveTelemetry = { active_connections: 0, total_upload: 0, total_download: 0, up_bytes_per_sec: 0, down_bytes_per_sec: 0 };
+let activePage = 'proxies';
+let activeGroupTab = 'all';
+let activeActivityTab = 'connections';
 let latencyMap = new Map();
+let sortField = null; // 'latency' | 'name' | 'protocol'
+let sortAsc = true;
 let editingProxyId = null;
 let portModalProxyId = null;
 let pendingImportJson = null;
@@ -24,7 +51,7 @@ function showToast(msg) {
   el.textContent = msg;
   el.classList.remove('hidden');
   clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => el.classList.add('hidden'), 2600);
+  showToast._t = setTimeout(() => el.classList.add('hidden'), 2800);
 }
 
 async function api(path, opts = {}) {
@@ -40,7 +67,7 @@ async function api(path, opts = {}) {
 }
 
 function formatBytes(bytes) {
-  if (bytes === null || bytes === undefined) return '0 B';
+  if (!bytes || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   let v = Number(bytes);
   let idx = 0;
@@ -51,14 +78,60 @@ function formatBytes(bytes) {
   return `${v.toFixed(v >= 10 || idx === 0 ? 1 : 2)} ${units[idx]}`;
 }
 
-function applyTheme(theme) {
-  const mode = theme === 'light' ? 'light' : 'dark';
-  document.documentElement.setAttribute('data-theme', mode);
-  $('theme-label').textContent = mode === 'light' ? 'Light' : 'Dark';
+function protoLabel(proto) {
+  return PROTO_LABELS[proto] || String(proto || '').toUpperCase();
+}
+
+function resolveEffectiveTheme(themeMode, backendPrefersDark) {
+  if (themeMode === 'light') return 'light';
+  if (themeMode === 'dark') return 'dark';
+  // System sync: combine OS backend detection (KDE/GNOME) + WebView prefers-color-scheme
+  if (typeof backendPrefersDark === 'boolean') {
+    return backendPrefersDark ? 'dark' : 'light';
+  }
+  if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
+    return 'light';
+  }
+  return 'dark';
+}
+
+function applyAppearance(cfg, sysDark) {
+  const skin = ['manjaro', 'win11', 'macos'].includes(cfg.ui_skin) ? cfg.ui_skin : 'manjaro';
+  const tmode = ['system', 'dark', 'light'].includes(cfg.theme_mode) ? cfg.theme_mode : 'system';
+  const resolved = resolveEffectiveTheme(tmode, sysDark);
+
+  document.documentElement.setAttribute('data-skin', skin);
+  document.documentElement.setAttribute('data-theme', resolved);
+
+  $('header-skin-tag').textContent = SKIN_LABELS[skin] || 'Manjaro';
+  $('theme-label').textContent = tmode === 'system' ? `Auto (${resolved === 'dark' ? '☾' : '☀'})` : tmode === 'dark' ? '☾ Dark' : '☀ Light';
+
+  document.querySelectorAll('[data-skin-choice]').forEach((el) => {
+    el.classList.toggle('active', el.getAttribute('data-skin-choice') === skin);
+  });
+  document.querySelectorAll('[data-tmode]').forEach((el) => {
+    el.classList.toggle('active', el.getAttribute('data-tmode') === tmode);
+  });
+}
+
+if (window.matchMedia) {
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (ev) => {
+    if (appState?.config?.theme_mode === 'system') {
+      applyAppearance(appState.config, ev.matches);
+    }
+  });
 }
 
 async function refreshState() {
   appState = await api('/api/state');
+  if (appState.telemetry) liveTelemetry = appState.telemetry;
+  if (appState.latencies) {
+    for (const [pid, ms] of Object.entries(appState.latencies)) {
+      if (!latencyMap.has(pid) || latencyMap.get(pid)?.ok) {
+        latencyMap.set(pid, { ok: true, delay_ms: ms });
+      }
+    }
+  }
   const [logRes, coreRes] = await Promise.all([api('/api/logs'), api('/api/core-logs')]);
   logs = logRes.logs || [];
   coreLogs = coreRes.lines || [];
@@ -66,13 +139,22 @@ async function refreshState() {
 }
 
 function renderAll() {
-  const { config, last_error, tun_capable } = appState;
-  applyTheme(config.theme);
+  const { config, last_error, tun_capable, system_prefers_dark, desktop_shortcut_exists, whitedns_desktop_available } = appState;
+  applyAppearance(config, system_prefers_dark);
 
   $('cnt-proxies').textContent = String(config.profiles.length);
   $('cnt-subs').textContent = String((config.subscriptions || []).length);
   $('cnt-rules').textContent = String(config.rules.length);
   $('cnt-logs').textContent = String(logs.length);
+
+  // Desktop shortcut status
+  $('desktop-btn-label').textContent = desktop_shortcut_exists ? '✓ Desktop' : '+ Desktop';
+  $('set-shortcut-status').textContent = desktop_shortcut_exists
+    ? '✓ Shortcut is installed on Desktop & Application Menu (click to update)'
+    : 'Create launcher icon on Desktop & Application Menu';
+
+  // WhiteDNS Desktop auto-detect banner
+  $('wdns-detect-banner').classList.toggle('hidden', !whitedns_desktop_available);
 
   const errEl = $('error-banner');
   if (last_error) {
@@ -83,6 +165,8 @@ function renderAll() {
   }
 
   // Dual-color indicator
+  const lbIds = config.load_balance_ids || [];
+  const lbActive = Boolean(config.load_balance_enabled && lbIds.length > 0);
   const activeProxy = config.profiles.find((p) => p.id === config.active_proxy_id);
   let outerColor = '#3f3f46';
   let innerColor = '#52525b';
@@ -92,12 +176,18 @@ function renderAll() {
     outerColor = '#dc2626';
     innerColor = last_error ? '#f59e0b' : '#10b981';
     statusText = config.auto_switch_tun
-      ? 'Auto-Switch (TUN · Force All Apps)'
-      : 'Auto-Switch (System Proxy)';
-  } else if (config.mode === 'fixed' && activeProxy) {
-    outerColor = activeProxy.color;
-    innerColor = last_error ? '#f59e0b' : '#10b981';
-    statusText = `Tunnel (TUN) → ${activeProxy.name}`;
+      ? `Auto-Switch (TUN)${lbActive ? ` · LB (${lbIds.length})` : ''}`
+      : `Auto-Switch (SysProxy)${lbActive ? ` · LB (${lbIds.length})` : ''}`;
+  } else if (config.mode === 'fixed') {
+    if (lbActive && config.active_proxy_id === 'load_balance') {
+      outerColor = '#8b5cf6';
+      innerColor = last_error ? '#f59e0b' : '#10b981';
+      statusText = `Tunnel (TUN) → ⚡ Load Balance (${lbIds.length} nodes)`;
+    } else if (activeProxy) {
+      outerColor = activeProxy.color;
+      innerColor = last_error ? '#f59e0b' : '#10b981';
+      statusText = `Tunnel (TUN) → ${activeProxy.name}`;
+    }
   }
 
   $('tray-preview').style.borderColor = outerColor;
@@ -114,21 +204,37 @@ function renderAll() {
   authBadge.textContent = tun_capable ? 'Ready' : '1x auth';
   authBadge.style.color = tun_capable ? '#10b981' : '#f59e0b';
 
+  // Fixed header Tunnel selector (never shifts header width!)
   const fixedSel = $('fixed-proxy-select');
   fixedSel.innerHTML = '';
+  if (lbActive) {
+    const lbOpt = document.createElement('option');
+    lbOpt.value = 'load_balance';
+    lbOpt.textContent = `⚡ Load Balance (${lbIds.length})`;
+    fixedSel.appendChild(lbOpt);
+  }
   for (const p of config.profiles) {
     const opt = document.createElement('option');
     opt.value = p.id;
-    opt.textContent = `${p.name} (${p.protocol.toUpperCase()})`;
+    opt.textContent = `${p.name} (${protoLabel(p.protocol)})`;
     fixedSel.appendChild(opt);
   }
-  if (activeProxy) fixedSel.value = activeProxy.id;
-  fixedSel.classList.toggle('invisible-slot', config.mode !== 'fixed' || config.profiles.length === 0);
+  if (config.active_proxy_id) fixedSel.value = config.active_proxy_id;
+  fixedSel.classList.toggle('invisible-slot', config.mode !== 'fixed' || (config.profiles.length === 0 && !lbActive));
+
+  // Load Balance Bar
+  $('chk-lb-enabled').checked = Boolean(config.load_balance_enabled);
+  $('lb-bar').classList.toggle('lb-active', lbActive);
+  $('lb-count-badge').textContent = `${lbIds.length} selected`;
+  $('lb-strategy-select').value = config.load_balance_strategy || 'round_robin';
+
+  // Test Target Dropdowns
+  renderTestTargetSelectors();
 
   const dedicatedCount = config.profiles.filter((p) => p.local_port_enabled && p.local_port).length;
   $('footer-ports').textContent =
     dedicatedCount > 0
-      ? `Mixed: 127.0.0.1:${config.mixed_port} · Dedicated Ports: ${dedicatedCount}`
+      ? `Mixed: 127.0.0.1:${config.mixed_port} · Dedicated: ${dedicatedCount}`
       : `Mixed: 127.0.0.1:${config.mixed_port}`;
 
   renderFooterTraffic();
@@ -139,36 +245,49 @@ function renderAll() {
   renderConnections();
   renderCoreLogs();
   renderSubsModalList();
+  renderTargetsModalList();
   renderSettings();
 }
 
-function renderFooterTraffic() {
-  let pUp = 0, pDn = 0, dUp = 0, dDn = 0;
-  for (const l of logs) {
-    if (l.outbound === 'direct' || l.outbound === 'reject') {
-      dUp += l.upload || 0;
-      dDn += l.download || 0;
-    } else {
-      pUp += l.upload || 0;
-      pDn += l.download || 0;
+function renderTestTargetSelectors() {
+  const targets = appState.config.test_targets || [];
+  const activeId = appState.config.active_test_target_id;
+  for (const selId of ['test-target-select', 'set-active-target']) {
+    const sel = $(selId);
+    sel.innerHTML = '';
+    for (const t of targets) {
+      const opt = document.createElement('option');
+      opt.value = t.id;
+      opt.textContent = `🎯 ${t.name}`;
+      sel.appendChild(opt);
     }
+    if (activeId) sel.value = activeId;
   }
-  $('footer-traffic').textContent =
-    `Proxy: ${formatBytes(pUp)}↑ ${formatBytes(pDn)}↓  |  Direct: ${formatBytes(dUp)}↑ ${formatBytes(dDn)}↓`;
+}
+
+function renderFooterTraffic() {
+  const dnSpeed = formatBytes(liveTelemetry.down_bytes_per_sec || 0);
+  const upSpeed = formatBytes(liveTelemetry.up_bytes_per_sec || 0);
+  const dnTot = formatBytes(liveTelemetry.total_download || 0);
+  const upTot = formatBytes(liveTelemetry.total_upload || 0);
+  $('footer-traffic').textContent = `↓ ${dnSpeed}/s  ↑ ${upSpeed}/s   |   Session: ↓ ${dnTot}  ↑ ${upTot}`;
 }
 
 function renderGroupTabs() {
   const subs = appState.config.subscriptions || [];
-  if (activeGroupTab !== 'all' && activeGroupTab !== 'manual' && !subs.some((s) => s.id === activeGroupTab)) {
+  const validSpecial = ['all', 'manual', 'lb'];
+  if (!validSpecial.includes(activeGroupTab) && !subs.some((s) => s.id === activeGroupTab)) {
     activeGroupTab = 'all';
   }
 
   const tabsEl = $('group-tabs');
   tabsEl.innerHTML = '';
 
+  const lbCount = (appState.config.load_balance_ids || []).length;
   const defs = [
     { id: 'all', label: `All (${appState.config.profiles.length})` },
     { id: 'manual', label: 'Manual' },
+    { id: 'lb', label: `⚡ LB Pool (${lbCount})` },
     ...subs.map((s) => ({ id: s.id, label: s.name }))
   ];
 
@@ -251,16 +370,38 @@ function renderSubStrip() {
 
 function getVisibleProxies() {
   const q = $('proxy-filter').value.trim().toLowerCase();
-  return appState.config.profiles.filter((p) => {
+  const lbSet = new Set(appState.config.load_balance_ids || []);
+  const filtered = appState.config.profiles.filter((p) => {
     if (activeGroupTab === 'manual' && p.subscription_id) return false;
-    if (activeGroupTab !== 'all' && activeGroupTab !== 'manual' && p.subscription_id !== activeGroupTab) {
+    if (activeGroupTab === 'lb' && !lbSet.has(p.id)) return false;
+    if (!['all', 'manual', 'lb'].includes(activeGroupTab) && p.subscription_id !== activeGroupTab) {
       return false;
     }
-    if (q && !`${p.name} ${p.server}:${p.port} ${p.protocol}`.toLowerCase().includes(q)) {
+    if (q && !`${p.name} ${p.server}:${p.port} ${p.protocol} ${p.wdns_domains || ''}`.toLowerCase().includes(q)) {
       return false;
     }
     return true;
   });
+
+  if (sortField) {
+    filtered.sort((a, b) => {
+      let cmp = 0;
+      if (sortField === 'name') {
+        cmp = a.name.localeCompare(b.name);
+      } else if (sortField === 'protocol') {
+        cmp = a.protocol.localeCompare(b.protocol);
+      } else if (sortField === 'latency') {
+        const la = latencyMap.get(a.id);
+        const lb = latencyMap.get(b.id);
+        const va = la?.ok ? la.delay_ms : 999999;
+        const vb = lb?.ok ? lb.delay_ms : 999999;
+        cmp = va - vb;
+      }
+      return sortAsc ? cmp : -cmp;
+    });
+  }
+
+  return filtered;
 }
 
 function renderProxyTable() {
@@ -268,31 +409,50 @@ function renderProxyTable() {
   const tbody = $('proxies-tbody');
   tbody.innerHTML = '';
 
+  const lbSet = new Set(config.load_balance_ids || []);
   const visible = getVisibleProxies();
+
   if (visible.length === 0) {
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td colspan="6" style="text-align:center; padding:32px; color:var(--text-muted)">No proxies here. Click "+ Add Proxy", "Import URI", or "Subscriptions".</td>`;
+    tr.innerHTML = `<td colspan="7" style="text-align:center; padding:34px; color:var(--text-muted)">No configs in this view. Click "+ Add Config", "Import URI / Conf", or "Subscriptions".</td>`;
     tbody.appendChild(tr);
     return;
   }
 
   visible.forEach((p, idx) => {
     const isTunnelActive = config.mode === 'fixed' && config.active_proxy_id === p.id;
+    const inLb = lbSet.has(p.id);
     const tr = document.createElement('tr');
-    if (isTunnelActive) {
-      tr.className = 'active-row';
-      tr.style.setProperty('--row-color', p.color);
-    }
+    if (isTunnelActive) tr.classList.add('active-row');
+    if (inLb) tr.classList.add('lb-member-row');
 
     const tdIdx = document.createElement('td');
     tdIdx.innerHTML = `<span class="dot" style="background:${p.color}; margin-right:6px"></span><span class="mono">${isTunnelActive ? '✓' : idx + 1}</span>`;
 
+    // LB Checkbox cell
+    const tdLb = document.createElement('td');
+    const lbChk = document.createElement('input');
+    lbChk.type = 'checkbox';
+    lbChk.checked = inLb;
+    lbChk.title = 'Include this config in Load Balancer pool';
+    lbChk.onchange = () => toggleProfileInLb(p.id, lbChk.checked);
+    tdLb.appendChild(lbChk);
+
     const tdType = document.createElement('td');
-    tdType.textContent = p.protocol === 'shadowsocks' ? 'Shadowsocks' : p.protocol.toUpperCase();
+    const ptag = document.createElement('span');
+    let extraCls = '';
+    if (p.protocol === 'white_dns') extraCls = ' proto-whitedns';
+    else if (['hysteria2', 'hysteria', 'tuic'].includes(p.protocol)) extraCls = ' proto-quic';
+    else if (p.protocol === 'wireguard') extraCls = ' proto-wg';
+    ptag.className = `proto-tag${extraCls}`;
+    ptag.textContent = protoLabel(p.protocol);
+    tdType.appendChild(ptag);
 
     const tdAddr = document.createElement('td');
     tdAddr.className = 'mono';
-    tdAddr.textContent = `${p.server}:${p.port}`;
+    tdAddr.textContent = p.protocol === 'white_dns'
+      ? (p.wdns_domains || p.server)
+      : `${p.server}:${p.port}`;
     if (p.local_port_enabled && p.local_port) {
       const badge = document.createElement('span');
       badge.className = 'port-pill';
@@ -314,17 +474,18 @@ function renderProxyTable() {
       tdLat.classList.add('lat-idle');
       tdLat.textContent = '...';
     } else if (lat.ok) {
-      tdLat.classList.add(lat.delay_ms < 250 ? 'lat-fast' : 'lat-good');
+      tdLat.classList.add(lat.delay_ms < 260 ? 'lat-fast' : 'lat-good');
       tdLat.textContent = `${lat.delay_ms} ms`;
+      if (lat.target_name) tdLat.title = `Tested via: ${lat.target_name}`;
     } else {
       tdLat.classList.add('lat-bad');
-      tdLat.textContent = 'Unavailable';
+      tdLat.textContent = 'Timeout';
       tdLat.title = lat.error || 'Failed';
     }
     tdLat.onclick = () => testSingleProxy(p.id);
 
     const tdAct = document.createElement('td');
-    tdAct.style.cssText = 'display:flex; gap:5px; align-items:center;';
+    tdAct.style.cssText = 'display:flex; gap:4px; align-items:center;';
 
     const btnTun = document.createElement('button');
     btnTun.className = isTunnelActive ? 'btn btn-primary btn-xs' : 'btn btn-xs';
@@ -352,6 +513,20 @@ function renderProxyTable() {
     if (p.local_port_enabled) btnPort.style.color = '#10b981';
     btnPort.onclick = () => openPortModal(p);
 
+    const btnCopy = document.createElement('button');
+    btnCopy.className = 'btn btn-xs';
+    btnCopy.textContent = '📋';
+    btnCopy.title = 'Copy shareable URI link';
+    btnCopy.onclick = async () => {
+      try {
+        const res = await api(`/api/profiles/${encodeURIComponent(p.id)}/uri`);
+        await navigator.clipboard.writeText(res.uri);
+        showToast('Copied config URI to clipboard');
+      } catch (e) {
+        showToast(e.message);
+      }
+    };
+
     const btnEdit = document.createElement('button');
     btnEdit.className = 'btn btn-xs';
     btnEdit.textContent = 'Edit';
@@ -365,17 +540,36 @@ function renderProxyTable() {
       await refreshState();
     };
 
-    tdAct.append(btnTun, btnPort, btnEdit, btnDel);
-    tr.append(tdIdx, tdType, tdAddr, tdName, tdLat, tdAct);
+    tdAct.append(btnTun, btnPort, btnCopy, btnEdit, btnDel);
+    tr.append(tdIdx, tdLb, tdType, tdAddr, tdName, tdLat, tdAct);
     tbody.appendChild(tr);
   });
 }
 
+async function toggleProfileInLb(id, checked) {
+  const cur = new Set(appState.config.load_balance_ids || []);
+  if (checked) cur.add(id);
+  else cur.delete(id);
+  const ids = [...cur];
+  await api('/api/load-balance', {
+    method: 'POST',
+    body: {
+      ids,
+      enabled: ids.length > 0 ? appState.config.load_balance_enabled : false
+    }
+  });
+  await refreshState();
+}
+
 async function testSingleProxy(id) {
+  const targetId = $('test-target-select').value;
   latencyMap.set(id, { pending: true });
   renderProxyTable();
   try {
-    const res = await api(`/api/profiles/${id}/test`, { method: 'POST' });
+    const res = await api(`/api/profiles/${id}/test`, {
+      method: 'POST',
+      body: { target_id: targetId }
+    });
     latencyMap.set(id, res);
   } catch (e) {
     latencyMap.set(id, { ok: false, error: e.message });
@@ -393,10 +587,17 @@ function openPortModal(p) {
 
 function fillTargetSelect(selectEl) {
   selectEl.innerHTML = '';
+  const lbIds = appState.config.load_balance_ids || [];
+  if (appState.config.load_balance_enabled && lbIds.length > 0) {
+    const lbOpt = document.createElement('option');
+    lbOpt.value = 'load_balance';
+    lbOpt.textContent = `⚡ Load Balance Pool (${lbIds.length} nodes)`;
+    selectEl.appendChild(lbOpt);
+  }
   for (const p of appState.config.profiles) {
     const opt = document.createElement('option');
     opt.value = p.id;
-    opt.textContent = `${p.name} (${p.protocol.toUpperCase()})`;
+    opt.textContent = `${p.name} (${protoLabel(p.protocol)})`;
     selectEl.appendChild(opt);
   }
   const d = document.createElement('option');
@@ -415,7 +616,9 @@ function renderRules() {
 
   const prevTarget = $('nr-target').value;
   fillTargetSelect($('nr-target'));
-  if (prevTarget) $('nr-target').value = prevTarget;
+  if (prevTarget && [...$('nr-target').options].some((o) => o.value === prevTarget)) {
+    $('nr-target').value = prevTarget;
+  }
 
   const q = $('rules-filter').value.trim().toLowerCase();
   const listEl = $('rules-list');
@@ -439,7 +642,7 @@ function renderRules() {
   if (rows.length === 0) {
     const empty = document.createElement('div');
     empty.style.cssText = 'text-align:center; padding:28px; color:var(--text-muted);';
-    empty.textContent = 'No Auto-Switch rules yet. Add rules above (unmatched traffic defaults to Direct).';
+    empty.textContent = 'No Auto-Switch rules yet. Add rules above (unmatched traffic uses Fallback).';
     listEl.appendChild(empty);
     return;
   }
@@ -495,8 +698,12 @@ function renderRules() {
     tsel.className = 'select select-xs';
     fillTargetSelect(tsel);
     tsel.value = r.target;
-    const prof = config.profiles.find((p) => p.id === r.target);
-    if (prof) tsel.style.borderLeft = `3px solid ${prof.color}`;
+    if (r.target === 'load_balance') {
+      tsel.style.borderLeft = '3px solid #8b5cf6';
+    } else {
+      const prof = config.profiles.find((p) => p.id === r.target);
+      if (prof) tsel.style.borderLeft = `3px solid ${prof.color}`;
+    }
     tsel.onchange = () => {
       const next = [...config.rules];
       next[i] = { ...r, target: tsel.value };
@@ -563,8 +770,16 @@ function renderConnections() {
   for (const item of filtered.slice(0, 250)) {
     const tr = document.createElement('tr');
     const outProf = profMap.get(item.outbound);
-    const outLabel = outProf ? outProf.name : item.outbound;
-    const outColor = outProf ? outProf.color : '#64748b';
+    const outLabel = item.outbound === 'load_balance' || item.outbound === 'lb-urltest'
+      ? '⚡ Load Balance'
+      : outProf
+      ? outProf.name
+      : item.outbound;
+    const outColor = item.outbound === 'load_balance' || item.outbound === 'lb-urltest'
+      ? '#8b5cf6'
+      : outProf
+      ? outProf.color
+      : '#64748b';
 
     const tdTime = document.createElement('td');
     tdTime.className = 'mono';
@@ -622,14 +837,15 @@ function renderCoreLogs() {
 
   const filtered = q ? coreLogs.filter((l) => l.toLowerCase().includes(q)) : coreLogs;
   if (filtered.length === 0) {
-    box.textContent = 'No core logs yet (core starts when Auto-Switch, Tunnel, or a Dedicated Port is active).';
+    box.textContent = 'No core or WhiteDNS logs yet.';
     return;
   }
 
-  for (const line of filtered.slice(-200)) {
+  for (const line of filtered.slice(-220)) {
     const div = document.createElement('div');
     if (line.includes('ERROR') || line.includes('FATAL')) div.className = 'log-line-err';
     else if (line.includes('WARN')) div.className = 'log-line-warn';
+    else if (line.startsWith('[WhiteDNS:')) div.className = 'log-line-wdns';
     else div.className = 'log-line-info';
     div.textContent = line;
     box.appendChild(div);
@@ -638,7 +854,8 @@ function renderCoreLogs() {
 }
 
 async function quickRule(matchType, pattern) {
-  const target = appState.config.profiles[0]?.id || 'direct';
+  const lbOn = appState.config.load_balance_enabled && (appState.config.load_balance_ids || []).length > 0;
+  const target = lbOn ? 'load_balance' : appState.config.profiles[0]?.id || 'direct';
   await api('/api/rules/quick', {
     method: 'POST',
     body: {
@@ -651,6 +868,54 @@ async function quickRule(matchType, pattern) {
   });
   showToast(`Added ${matchType} rule for ${pattern}`);
   await refreshState();
+}
+
+function renderTargetsModalList() {
+  const targets = appState.config.test_targets || [];
+  const activeId = appState.config.active_test_target_id;
+  const listEl = $('targets-list');
+  listEl.innerHTML = '';
+
+  for (const t of targets) {
+    const card = document.createElement('div');
+    card.className = 'sub-card';
+    const top = document.createElement('div');
+    top.style.cssText = 'display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;';
+
+    const left = document.createElement('div');
+    const catCls = t.category === 'sensitive' ? 'cat-sensitive' : t.category === 'media' ? 'cat-media' : 'cat-normal';
+    left.innerHTML = `<span class="cat-pill ${catCls}"></span> <strong></strong><div class="mono" style="font-size:11px;color:var(--text-muted);margin-top:2px;word-break:break-all"></div>`;
+    left.querySelector('.cat-pill').textContent = t.category || 'normal';
+    left.querySelector('strong').textContent = ` ${t.name}`;
+    left.querySelector('.mono').textContent = t.url;
+
+    const btns = document.createElement('div');
+    btns.style.cssText = 'display:flex; gap:6px; align-items:center;';
+    const btnUse = document.createElement('button');
+    btnUse.className = t.id === activeId ? 'btn btn-primary btn-xs' : 'btn btn-xs';
+    btnUse.textContent = t.id === activeId ? 'Active ✓' : 'Select';
+    btnUse.onclick = async () => {
+      await api('/api/test-targets', { method: 'POST', body: { active_test_target_id: t.id } });
+      await refreshState();
+    };
+
+    btns.appendChild(btnUse);
+    if (targets.length > 1) {
+      const btnDel = document.createElement('button');
+      btnDel.className = 'btn btn-danger btn-xs';
+      btnDel.textContent = '✕';
+      btnDel.onclick = async () => {
+        const next = targets.filter((x) => x.id !== t.id);
+        await api('/api/test-targets', { method: 'POST', body: { test_targets: next } });
+        await refreshState();
+      };
+      btns.appendChild(btnDel);
+    }
+
+    top.append(left, btns);
+    card.appendChild(top);
+    listEl.appendChild(card);
+  }
 }
 
 function renderSubsModalList() {
@@ -745,7 +1010,7 @@ function renderColorSwatches(selectedHex) {
 
 function openProxyModal(p = null) {
   editingProxyId = p?.id || null;
-  $('pm-title').textContent = p ? `Edit: ${p.name}` : 'New Proxy Profile';
+  $('pm-title').textContent = p ? `Edit: ${p.name}` : 'Add Proxy / Tunnel Config';
   $('pm-name').value = p?.name || '';
   $('pm-proto').value = p?.protocol || 'vless';
   $('pm-server').value = p?.server || '';
@@ -758,12 +1023,30 @@ function openProxyModal(p = null) {
   $('pm-transport').value = p?.transport || 'tcp';
   $('pm-security').value = p?.security || 'none';
   $('pm-sni').value = p?.sni || '';
+  $('pm-alpn').value = p?.alpn || '';
   $('pm-fp').value = p?.fingerprint || 'chrome';
   $('pm-pbk').value = p?.reality_public_key || '';
   $('pm-sid').value = p?.reality_short_id || '';
   $('pm-ws-path').value = p?.ws_path || '/';
   $('pm-ws-host').value = p?.ws_host || '';
-  $('pm-privkey').value = p?.private_key || '';
+  $('pm-obfs').value = p?.obfs || '';
+  $('pm-obfs-pw').value = p?.obfs_password || '';
+  $('pm-up-mbps').value = p?.up_mbps || 0;
+  $('pm-down-mbps').value = p?.down_mbps || 0;
+  $('pm-cc').value = p?.congestion_control || 'bbr';
+  $('pm-udp-mode').value = p?.udp_relay_mode || 'native';
+  $('pm-wg-addr').value = p?.wg_local_address || '172.16.0.2/32';
+  $('pm-mtu').value = p?.mtu || 1280;
+  $('pm-wg-priv').value = p?.private_key || '';
+  $('pm-wg-pub').value = p?.wg_public_key || '';
+  $('pm-wg-psk').value = p?.wg_pre_shared_key || '';
+  $('pm-wg-res').value = p?.wg_reserved || '';
+  $('pm-wdns-domains').value = p?.wdns_domains || '';
+  $('pm-wdns-engine').value = p?.wdns_engine || 'masterdns';
+  $('pm-wdns-method').value = String(p?.wdns_encryption_method ?? 1);
+  $('pm-wdns-key').value = p?.protocol === 'white_dns' ? (p?.password || '') : '';
+  $('pm-wdns-resolvers').value = p?.wdns_resolvers || '';
+  $('pm-privkey').value = p?.protocol === 'ssh' ? (p?.private_key || '') : '';
   $('pm-insecure').checked = Boolean(p?.allow_insecure);
 
   const taken = new Set(
@@ -793,6 +1076,19 @@ document.querySelectorAll('.nav-tab').forEach((btn) => {
   btn.onclick = () => switchPage(btn.getAttribute('data-page'));
 });
 
+// Table Column Sorting
+document.querySelectorAll('.sortable').forEach((th) => {
+  th.onclick = () => {
+    const f = th.getAttribute('data-sort');
+    if (sortField === f) sortAsc = !sortAsc;
+    else {
+      sortField = f;
+      sortAsc = true;
+    }
+    renderProxyTable();
+  };
+});
+
 // Activity Sub-tabs
 document.querySelectorAll('[data-act]').forEach((btn) => {
   btn.onclick = () => {
@@ -819,24 +1115,65 @@ $('btn-activity-clear').onclick = async () => {
     await api('/api/logs', { method: 'DELETE' });
     logs = [];
     renderConnections();
-    renderFooterTraffic();
     $('cnt-logs').textContent = '0';
   }
 };
 
-// Proxies Toolbar
+// Proxies & Test Controls
 $('btn-add-proxy').onclick = () => openProxyModal(null);
 $('btn-open-uri').onclick = () => $('uri-modal').classList.remove('hidden');
 $('btn-open-subs').onclick = () => $('subs-modal').classList.remove('hidden');
+[$('btn-open-targets'), $('btn-settings-targets')].forEach(
+  (b) => (b.onclick = () => $('targets-modal').classList.remove('hidden'))
+);
+
+$('test-target-select').onchange = async () => {
+  await api('/api/test-targets', {
+    method: 'POST',
+    body: { active_test_target_id: $('test-target-select').value }
+  });
+  await refreshState();
+};
+
+$('set-active-target').onchange = async () => {
+  await api('/api/test-targets', {
+    method: 'POST',
+    body: { active_test_target_id: $('set-active-target').value }
+  });
+  await refreshState();
+};
+
+$('btn-add-target').onclick = async () => {
+  const name = $('tt-name').value.trim();
+  const url = $('tt-url').value.trim();
+  const category = $('tt-cat').value;
+  if (!name || !url.startsWith('http')) {
+    showToast('Enter a target label and valid http(s):// URL');
+    return;
+  }
+  const next = [
+    ...(appState.config.test_targets || []),
+    { id: '', name, url, category, timeout_ms: category === 'sensitive' ? 7000 : 5000 }
+  ];
+  await api('/api/test-targets', { method: 'POST', body: { test_targets: next } });
+  $('tt-name').value = '';
+  $('tt-url').value = '';
+  showToast('Test target added');
+  await refreshState();
+};
 
 $('btn-test-all').onclick = async () => {
   const visible = getVisibleProxies();
+  const targetId = $('test-target-select').value;
   for (const p of visible) latencyMap.set(p.id, { pending: true });
   renderProxyTable();
   await Promise.all(
     visible.map(async (p) => {
       try {
-        const res = await api(`/api/profiles/${p.id}/test`, { method: 'POST' });
+        const res = await api(`/api/profiles/${p.id}/test`, {
+          method: 'POST',
+          body: { target_id: targetId }
+        });
         latencyMap.set(p.id, res);
       } catch (e) {
         latencyMap.set(p.id, { ok: false, error: e.message });
@@ -846,12 +1183,115 @@ $('btn-test-all').onclick = async () => {
   );
 };
 
-$('btn-toggle-theme').onclick = async () => {
-  const next = appState.config.theme === 'light' ? 'dark' : 'light';
-  applyTheme(next);
-  appState.config.theme = next;
-  await api('/api/theme', { method: 'POST', body: { theme: next } });
+// Load Balancer Controls
+$('chk-lb-enabled').onchange = async () => {
+  const want = $('chk-lb-enabled').checked;
+  if (want && appState.config.profiles.length === 0) {
+    $('chk-lb-enabled').checked = false;
+    showToast('Add at least one proxy config first');
+    return;
+  }
+  await api('/api/load-balance', { method: 'POST', body: { enabled: want } });
+  showToast(want ? 'Load Balancer enabled' : 'Load Balancer disabled');
+  await refreshState();
 };
+
+$('lb-strategy-select').onchange = async () => {
+  await api('/api/load-balance', {
+    method: 'POST',
+    body: { strategy: $('lb-strategy-select').value }
+  });
+  showToast('Load Balance strategy updated');
+  await refreshState();
+};
+
+$('btn-lb-select-fast').onclick = async () => {
+  const working = appState.config.profiles
+    .filter((p) => latencyMap.get(p.id)?.ok)
+    .sort((a, b) => latencyMap.get(a.id).delay_ms - latencyMap.get(b.id).delay_ms)
+    .map((p) => p.id);
+
+  if (working.length === 0) {
+    showToast('Run "⚡ Test All" first so Xetun knows which configs are reachable');
+    return;
+  }
+  await api('/api/load-balance', {
+    method: 'POST',
+    body: { ids: working, enabled: true }
+  });
+  showToast(`Added ${working.length} working configs into Load Balancer`);
+  await refreshState();
+};
+
+$('btn-lb-clear').onclick = async () => {
+  await api('/api/load-balance', { method: 'POST', body: { ids: [], enabled: false } });
+  await refreshState();
+};
+
+$('btn-lb-tunnel').onclick = async () => {
+  let ids = appState.config.load_balance_ids || [];
+  if (ids.length === 0) {
+    ids = appState.config.profiles.filter((p) => latencyMap.get(p.id)?.ok).map((p) => p.id);
+    if (ids.length === 0) {
+      showToast('Check at least 2 configs in the LB column first');
+      return;
+    }
+  }
+  try {
+    const res = await api('/api/load-balance', {
+      method: 'POST',
+      body: { ids, enabled: true, activate_tunnel: true }
+    });
+    if (res.error) showToast(res.error);
+    else showToast(`⚡ Tunneling through Load Balance Pool (${ids.length} nodes)`);
+  } catch (e) {
+    showToast(e.message);
+  }
+  await refreshState();
+};
+
+// Appearance & Desktop Shortcut
+$('btn-cycle-theme').onclick = async () => {
+  const order = ['system', 'dark', 'light'];
+  const cur = appState.config.theme_mode || 'system';
+  const next = order[(order.indexOf(cur) + 1) % order.length];
+  const res = await api('/api/appearance', { method: 'POST', body: { theme_mode: next } });
+  appState.config.theme_mode = res.theme_mode;
+  appState.system_prefers_dark = res.system_prefers_dark;
+  applyAppearance(appState.config, res.system_prefers_dark);
+};
+
+document.querySelectorAll('[data-skin-choice]').forEach((btn) => {
+  btn.onclick = async () => {
+    const skin = btn.getAttribute('data-skin-choice');
+    const res = await api('/api/appearance', { method: 'POST', body: { ui_skin: skin } });
+    appState.config.ui_skin = res.ui_skin;
+    applyAppearance(appState.config, res.system_prefers_dark);
+    showToast(`Switched to ${SKIN_LABELS[skin]} theme`);
+  };
+});
+
+document.querySelectorAll('[data-tmode]').forEach((btn) => {
+  btn.onclick = async () => {
+    const tm = btn.getAttribute('data-tmode');
+    const res = await api('/api/appearance', { method: 'POST', body: { theme_mode: tm } });
+    appState.config.theme_mode = res.theme_mode;
+    appState.system_prefers_dark = res.system_prefers_dark;
+    applyAppearance(appState.config, res.system_prefers_dark);
+  };
+});
+
+async function handleCreateDesktopShortcut() {
+  try {
+    const res = await api('/api/desktop-shortcut', { method: 'POST' });
+    showToast(`✓ Added to Desktop: ${res.path}`);
+    await refreshState();
+  } catch (e) {
+    showToast(e.message);
+  }
+}
+$('btn-desktop-shortcut').onclick = handleCreateDesktopShortcut;
+$('btn-settings-desktop').onclick = handleCreateDesktopShortcut;
 
 // Mode Controls
 $('btn-power-toggle').onclick = async () => {
@@ -881,11 +1321,12 @@ $('btn-mode-auto').onclick = async () => {
 };
 
 $('btn-mode-fixed').onclick = async () => {
-  if (appState.config.profiles.length === 0) {
-    showToast('Add a proxy profile first');
+  const lbOn = appState.config.load_balance_enabled && (appState.config.load_balance_ids || []).length > 0;
+  if (appState.config.profiles.length === 0 && !lbOn) {
+    showToast('Add a proxy config first');
     return;
   }
-  const pid = appState.config.active_proxy_id || appState.config.profiles[0].id;
+  const pid = appState.config.active_proxy_id || (lbOn ? 'load_balance' : appState.config.profiles[0].id);
   try {
     const res = await api('/api/mode', { method: 'POST', body: { mode: 'fixed', active_proxy_id: pid } });
     if (res.error) showToast(res.error);
@@ -930,39 +1371,64 @@ $('rules-filter').oninput = renderRules;
 [$('ptm-close'), $('ptm-cancel')].forEach((b) => (b.onclick = () => $('port-modal').classList.add('hidden')));
 [$('um-close'), $('um-cancel')].forEach((b) => (b.onclick = () => $('uri-modal').classList.add('hidden')));
 $('sm-close').onclick = () => $('subs-modal').classList.add('hidden');
+$('tm-close').onclick = () => $('targets-modal').classList.add('hidden');
 $('am-close').onclick = () => $('app-modal').classList.add('hidden');
 
 $('pm-proto').onchange = updateModalProtoFields;
 $('pm-color').oninput = () => renderColorSwatches($('pm-color').value);
 
 $('pm-save').onclick = async () => {
+  const proto = $('pm-proto').value;
+  const wdnsDomains = $('pm-wdns-domains').value.trim();
+  const serverHost = proto === 'white_dns'
+    ? (wdnsDomains.split(',')[0] || '').trim()
+    : $('pm-server').value.trim();
+
   const payload = {
     id: editingProxyId || '',
-    name: $('pm-name').value.trim() || 'Unnamed Proxy',
-    protocol: $('pm-proto').value,
-    server: $('pm-server').value.trim(),
-    port: Number($('pm-port').value) || 443,
+    name: $('pm-name').value.trim() || `${protoLabel(proto)} ${serverHost}`,
+    protocol: proto,
+    server: serverHost,
+    port: proto === 'white_dns' ? 53 : Number($('pm-port').value) || 443,
     uuid: $('pm-uuid').value.trim(),
     ss_method: $('pm-ss-method').value.trim(),
-    password: $('pm-password').value,
+    password: proto === 'white_dns' ? $('pm-wdns-key').value.trim() : $('pm-password').value,
     username: $('pm-username').value.trim(),
     flow: $('pm-flow').value.trim(),
     transport: $('pm-transport').value,
     security: $('pm-security').value,
     sni: $('pm-sni').value.trim(),
+    alpn: $('pm-alpn').value.trim(),
     fingerprint: $('pm-fp').value.trim(),
     reality_public_key: $('pm-pbk').value.trim(),
     reality_short_id: $('pm-sid').value.trim(),
     ws_path: $('pm-ws-path').value.trim(),
     ws_host: $('pm-ws-host').value.trim(),
-    private_key: $('pm-privkey').value,
+    grpc_service_name: $('pm-transport').value === 'grpc' ? $('pm-ws-path').value.trim().replace(/^\//, '') : '',
+    obfs: $('pm-obfs').value.trim(),
+    obfs_password: $('pm-obfs-pw').value,
+    up_mbps: Number($('pm-up-mbps').value) || 0,
+    down_mbps: Number($('pm-down-mbps').value) || 0,
+    congestion_control: $('pm-cc').value,
+    udp_relay_mode: $('pm-udp-mode').value,
+    wg_local_address: $('pm-wg-addr').value.trim(),
+    mtu: Number($('pm-mtu').value) || 1280,
+    private_key: proto === 'wireguard' ? $('pm-wg-priv').value.trim() : $('pm-privkey').value,
+    wg_public_key: $('pm-wg-pub').value.trim(),
+    wg_pre_shared_key: $('pm-wg-psk').value.trim(),
+    wg_reserved: $('pm-wg-res').value.trim(),
+    wdns_domains: wdnsDomains,
+    wdns_engine: $('pm-wdns-engine').value,
+    wdns_encryption_method: Number($('pm-wdns-method').value) || 1,
+    wdns_resolvers: $('pm-wdns-resolvers').value.trim(),
     allow_insecure: $('pm-insecure').checked,
     color: $('pm-color').value
   };
+
   try {
     await api('/api/profiles', { method: 'POST', body: payload });
     $('proxy-modal').classList.add('hidden');
-    showToast('Proxy saved');
+    showToast('Config saved');
     await refreshState();
   } catch (e) {
     showToast(e.message);
@@ -999,8 +1465,19 @@ $('btn-import-uri').onclick = async () => {
     const res = await api('/api/profiles/import-uri', { method: 'POST', body: { uris } });
     $('uri-input').value = '';
     $('uri-modal').classList.add('hidden');
-    showToast(`Imported ${res.added_count} proxy profile(s)`);
+    showToast(`Imported ${res.added_count} config(s)`);
     if (res.errors?.length) showToast(res.errors[0]);
+    await refreshState();
+  } catch (e) {
+    showToast(e.message);
+  }
+};
+
+$('btn-import-whitedns').onclick = async () => {
+  try {
+    const res = await api('/api/profiles/import-whitedns', { method: 'POST' });
+    $('uri-modal').classList.add('hidden');
+    showToast(`Imported ${res.added_count} WhiteDNS profile(s)!`);
     await refreshState();
   } catch (e) {
     showToast(e.message);
@@ -1152,6 +1629,18 @@ async function commitImport(replace) {
 $('btn-imp-merge').onclick = () => commitImport(false);
 $('btn-imp-replace').onclick = () => commitImport(true);
 
+// Keyboard UX Shortcuts (Ctrl+F focuses active search, Esc closes modals)
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    document.querySelectorAll('.modal-backdrop').forEach((m) => m.classList.add('hidden'));
+  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+    e.preventDefault();
+    if (activePage === 'proxies') $('proxy-filter').focus();
+    else if (activePage === 'autoswitch') $('rules-filter').focus();
+    else if (activePage === 'activity') $('activity-filter').focus();
+  }
+});
+
 function connectWs() {
   const ws = new WebSocket(`ws://${window.location.host}/ws/events?token=${encodeURIComponent(TOKEN)}`);
   ws.onmessage = (ev) => {
@@ -1161,8 +1650,10 @@ function connectWs() {
         logs.unshift(msg.entry);
         if (logs.length > 1000) logs.length = 1000;
         $('cnt-logs').textContent = String(logs.length);
-        renderFooterTraffic();
         if (activePage === 'activity' && activeActivityTab === 'connections') renderConnections();
+      } else if (msg.type === 'telemetry' && msg.telemetry) {
+        liveTelemetry = msg.telemetry;
+        renderFooterTraffic();
       } else if (msg.type === 'core_log' && msg.line) {
         coreLogs.push(msg.line);
         if (coreLogs.length > 250) coreLogs.shift();

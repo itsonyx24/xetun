@@ -1,22 +1,25 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-skin="manjaro" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Xetun — Proxy & Traffic Router</title>
+  <title>Xetun — Universal Proxy, Load Balancer & WhiteDNS Router</title>
   <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
   <div class="app-shell">
-    <!-- Clean Top Header -->
+    <!-- Fixed Zero-Shift Top Header -->
     <header class="top-header">
       <div class="header-left">
-        <button class="power-ring-btn" id="btn-power-toggle" title="Toggle Direct / Auto-Switch">
+        <button class="power-ring-btn" id="btn-power-toggle" title="Quick Toggle: Direct / Active">
           <div class="dual-preview" id="tray-preview">
             <div class="dual-inner" id="tray-preview-inner"></div>
           </div>
         </button>
-        <div class="brand-title">XETUN</div>
+        <div class="brand-wrap">
+          <span class="brand-title">XETUN</span>
+          <span class="skin-tag" id="header-skin-tag">Manjaro</span>
+        </div>
 
         <nav class="main-nav">
           <button class="nav-tab active" data-page="proxies">
@@ -44,38 +47,74 @@
           <button class="pill-btn" id="btn-mode-fixed">Tunnel (TUN)</button>
         </div>
 
-        <label class="tun-check" title="Force all apps (even Firefox with No Proxy) into Auto-Switch via TUN">
+        <label class="tun-check" title="Force all apps (even Firefox/Chrome with custom DNS/No Proxy) into Auto-Switch via TUN">
           <input type="checkbox" id="chk-auto-tun">
           <span>TUN</span>
           <span class="mini-badge" id="tun-auth-badge">1x auth</span>
         </label>
 
-        <select id="fixed-proxy-select" class="select select-xs fixed-proxy-slot invisible-slot"></select>
+        <select id="fixed-proxy-select" class="select select-xs fixed-proxy-slot invisible-slot" title="Active Tunnel Node or Load Balance Pool"></select>
 
-        <button class="btn btn-xs" id="btn-toggle-theme" title="Toggle Dark / Light Theme">
-          <span id="theme-label">Dark</span>
+        <button class="btn btn-xs" id="btn-desktop-shortcut" title="Create Xetun shortcut on your Desktop">
+          <span id="desktop-btn-label">+ Desktop</span>
+        </button>
+
+        <button class="btn btn-xs" id="btn-cycle-theme" title="Cycle Appearance: System Auto / Dark / Light">
+          <span id="theme-label">Auto</span>
         </button>
       </div>
     </header>
 
     <div class="error-banner hidden" id="error-banner"></div>
 
-    <!-- PAGE 1: PROXIES -->
+    <!-- PAGE 1: PROXIES & LOAD BALANCER -->
     <main class="page-panel" id="page-proxies">
       <div class="page-toolbar">
         <div class="toolbar-actions">
-          <button class="btn btn-primary btn-sm" id="btn-add-proxy">+ Add Proxy</button>
-          <button class="btn btn-sm" id="btn-open-uri">Import URI</button>
+          <button class="btn btn-primary btn-sm" id="btn-add-proxy">+ Add Config</button>
+          <button class="btn btn-sm" id="btn-open-uri">Import URI / Conf</button>
           <button class="btn btn-sm" id="btn-open-subs">Subscriptions (<span id="cnt-subs">0</span>)</button>
-          <button class="btn btn-sm" id="btn-test-all">⚡ Test All</button>
+          <div class="test-group">
+            <button class="btn btn-accent-soft btn-sm" id="btn-test-all" title="Test latency of visible configs against selected target URL">⚡ Test All</button>
+            <select id="test-target-select" class="select select-sm test-target-sel" title="Select Test Target URL (Normal / Media / Sensitive Services)"></select>
+            <button class="btn btn-xs" id="btn-open-targets" title="Manage Test URLs (Normal & Sensitive Services)">⚙ URLs</button>
+          </div>
         </div>
-        <input id="proxy-filter" class="input input-sm" type="text" placeholder="Filter proxies..." style="max-width:240px">
+        <div class="toolbar-right">
+          <input id="proxy-filter" class="input input-sm" type="text" placeholder="Search name, IP, protocol (Ctrl+F)..." style="width:220px">
+        </div>
       </div>
 
+      <!-- Load Balance Control Bar -->
+      <div class="lb-bar" id="lb-bar">
+        <div class="lb-left">
+          <label class="switch">
+            <input type="checkbox" id="chk-lb-enabled">
+            <span class="slider"></span>
+          </label>
+          <div class="lb-title-group">
+            <span class="lb-title">⚡ Speed Load Balancer</span>
+            <span class="mini-badge lb-badge" id="lb-count-badge">0 selected</span>
+          </div>
+          <select id="lb-strategy-select" class="select select-xs" title="Load Balancing Strategy">
+            <option value="round_robin">Multi-Stream Speed Boost (Round-Robin)</option>
+            <option value="least_connections">Smart Least-Load (Least Connections)</option>
+            <option value="urltest">Lowest-Ping Auto Failover (URLTest)</option>
+          </select>
+        </div>
+        <div class="lb-right">
+          <button class="btn btn-xs" id="btn-lb-select-fast" title="Auto-select tested working proxies into Load Balance pool">Select Working</button>
+          <button class="btn btn-xs" id="btn-lb-clear" title="Clear Load Balance selection">Clear</button>
+          <button class="btn btn-primary btn-xs" id="btn-lb-tunnel" title="Route full system TUN through the Load Balance Pool">Activate LB Tunnel</button>
+        </div>
+      </div>
+
+      <!-- Group Tabs (All / Manual / Protocol Filters / Subscriptions) -->
       <div class="group-bar">
         <div class="group-tabs" id="group-tabs"></div>
       </div>
 
+      <!-- Subscription Usage & Expiry Strip -->
       <div class="sub-strip hidden" id="sub-strip">
         <div class="sub-strip-left">
           <span class="sub-strip-name" id="sub-strip-name"></span>
@@ -100,16 +139,18 @@
         </div>
       </div>
 
+      <!-- Proxies Data Table -->
       <div class="table-scroll">
         <table class="data-table">
           <thead>
             <tr>
-              <th style="width:46px">#</th>
-              <th style="width:105px">Type</th>
-              <th style="width:230px">Address</th>
-              <th>Name</th>
-              <th style="width:100px">Latency</th>
-              <th style="width:210px">Actions</th>
+              <th style="width:42px">#</th>
+              <th style="width:46px" title="Check configs to include in Speed Load Balancer">LB</th>
+              <th style="width:112px" class="sortable" data-sort="protocol">Protocol ↕</th>
+              <th style="width:220px">Endpoint / Domain</th>
+              <th class="sortable" data-sort="name">Name ↕</th>
+              <th style="width:112px" class="sortable" data-sort="latency">Ping ↕</th>
+              <th style="width:236px">Actions</th>
             </tr>
           </thead>
           <tbody id="proxies-tbody"></tbody>
@@ -121,11 +162,11 @@
     <main class="page-panel hidden" id="page-autoswitch">
       <div class="info-banner">
         <div>
-          <strong>Auto-Switch Rules:</strong> Evaluated top-to-bottom. Only matching apps, domains, or IPs route through their assigned proxy — everything else goes to Fallback (<strong>Direct</strong> by default).
+          <strong>Auto-Switch Smart Router:</strong> Rules evaluate top-to-bottom. Route specific apps or domains to any single proxy or to <strong>⚡ Load Balance Pool</strong> — unmatched traffic goes to Fallback.
         </div>
         <div class="fallback-inline">
           <span>Fallback:</span>
-          <select id="fallback-select" class="select select-xs" style="width:170px"></select>
+          <select id="fallback-select" class="select select-xs" style="width:195px"></select>
         </div>
       </div>
 
@@ -141,7 +182,7 @@
           <option value="process_path">Binary Path</option>
         </select>
         <div class="pattern-wrap">
-          <input id="nr-pattern" class="input mono" type="text" placeholder="firefox, github.com, or 1.1.1.1">
+          <input id="nr-pattern" class="input mono" type="text" placeholder="firefox, chrome, youtube.com, or 1.1.1.1">
           <button class="btn btn-sm" id="btn-pick-app">Pick App</button>
         </div>
         <select id="nr-target" class="select"></select>
@@ -158,12 +199,12 @@
       </div>
     </main>
 
-    <!-- PAGE 3: ACTIVITY (1,000 Connections + Core Logs) -->
+    <!-- PAGE 3: ACTIVITY (1,000 Connections + Core & WhiteDNS Logs) -->
     <main class="page-panel hidden" id="page-activity">
       <div class="page-toolbar">
         <div class="seg-control">
           <button class="seg-btn active" data-act="connections">Connections (1000)</button>
-          <button class="seg-btn" data-act="logs">Core Logs</button>
+          <button class="seg-btn" data-act="logs">Core & WhiteDNS Logs</button>
         </div>
         <div style="display:flex; gap:8px; align-items:center;">
           <input id="activity-filter" class="input input-sm" type="text" placeholder="Filter app, host, rule, outbound..." style="width:260px">
@@ -176,9 +217,9 @@
           <thead>
             <tr>
               <th style="width:76px">Time</th>
-              <th style="width:150px">App / Process</th>
+              <th style="width:145px">App / Process</th>
               <th>Host / Destination</th>
-              <th style="width:170px">Matched Rule</th>
+              <th style="width:165px">Matched Rule</th>
               <th style="width:145px">Outbound</th>
               <th style="width:140px">Quick Rule</th>
             </tr>
@@ -195,6 +236,65 @@
     <!-- PAGE 4: SETTINGS -->
     <main class="page-panel hidden" id="page-settings">
       <div class="settings-grid">
+        <!-- Card 1: Themes & Desktop -->
+        <div class="card">
+          <h3>OS Theme & Appearance</h3>
+          <p class="muted">Choose your preferred desktop aesthetic and sync Dark/Light mode automatically with your OS or set manually.</p>
+
+          <label class="section-lbl">UI Design Theme</label>
+          <div class="skin-cards" id="skin-cards">
+            <button type="button" class="skin-card" data-skin-choice="manjaro">
+              <span class="skin-swatch swatch-manjaro"></span>
+              <div>
+                <strong>Manjaro</strong>
+                <small>Breath Teal · Plasma</small>
+              </div>
+            </button>
+            <button type="button" class="skin-card" data-skin-choice="win11">
+              <span class="skin-swatch swatch-win11"></span>
+              <div>
+                <strong>Windows 11</strong>
+                <small>Fluent Mica · Crisp</small>
+              </div>
+            </button>
+            <button type="button" class="skin-card" data-skin-choice="macos">
+              <span class="skin-swatch swatch-macos"></span>
+              <div>
+                <strong>macOS</strong>
+                <small>Aqua Vibrancy · Pill</small>
+              </div>
+            </button>
+          </div>
+
+          <label class="section-lbl" style="margin-top:14px">Color Mode</label>
+          <div class="seg-control" id="theme-mode-seg" style="width:100%; display:grid; grid-template-columns:repeat(3,1fr);">
+            <button type="button" class="seg-btn" data-tmode="system">Sync with OS</button>
+            <button type="button" class="seg-btn" data-tmode="dark">Dark</button>
+            <button type="button" class="seg-btn" data-tmode="light">Light</button>
+          </div>
+
+          <div class="divider"></div>
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+            <div>
+              <strong>Desktop Shortcut</strong>
+              <div class="muted" style="margin:2px 0 0; font-size:11.5px;" id="set-shortcut-status">Create launcher icon on Desktop & App Menu</div>
+            </div>
+            <button class="btn btn-primary btn-sm" id="btn-settings-desktop">+ Add to Desktop</button>
+          </div>
+        </div>
+
+        <!-- Card 2: Multi-Purpose Test URLs -->
+        <div class="card">
+          <h3>Latency & Service Test Targets</h3>
+          <p class="muted">Configure test URLs for normal connectivity checks vs sensitive services (ChatGPT, Gemini, Banking, Streaming).</p>
+          <div class="field" style="margin-bottom:10px">
+            <label>Active Test Target</label>
+            <select id="set-active-target" class="select"></select>
+          </div>
+          <button class="btn btn-primary btn-sm" id="btn-settings-targets">Manage Test URLs</button>
+        </div>
+
+        <!-- Card 3: Engine Ports & DNS -->
         <div class="card">
           <h3>Engine Ports & DNS</h3>
           <div class="form-grid">
@@ -215,15 +315,16 @@
               <span>Bypass Private / LAN IPs (10.0.0.0/8, 192.168.0.0/16, localhost)</span>
             </label>
             <div>
-              <button class="btn btn-primary" id="btn-save-settings">Save Network Settings</button>
+              <button class="btn btn-primary btn-sm" id="btn-save-settings">Save Network Settings</button>
             </div>
           </div>
         </div>
 
+        <!-- Card 4: Backup & Migration -->
         <div class="card">
           <h3>Backup & Migration</h3>
-          <p class="muted">Supports Xetun JSON backups, CrimsonProxy Firefox JSON, and SwitchyOmega <code>.bak</code> files.</p>
-          <button class="btn btn-primary" id="btn-export-json" style="margin-bottom:12px">Export JSON Backup</button>
+          <p class="muted">Supports Xetun JSON backups, sing-box JSON, CrimsonProxy JSON, and SwitchyOmega <code>.bak</code> files.</p>
+          <button class="btn btn-primary btn-sm" id="btn-export-json" style="margin-bottom:12px">Export JSON Backup</button>
           <label class="dropzone" id="import-drop">
             <input type="file" id="import-file" accept=".json,.bak,application/json" hidden>
             <span>Click or drop <strong>.json</strong> / <strong>.bak</strong> file here</span>
@@ -239,63 +340,105 @@
       </div>
     </main>
 
-    <!-- Minimal 1-Line Status Footer -->
+    <!-- Live Status Bar -->
     <footer class="status-bar">
       <div class="status-left">
         <span class="dot" id="footer-dot" style="background:#52525b"></span>
         <span id="footer-status">Direct (Off)</span>
       </div>
       <div class="status-center mono" id="footer-ports">Mixed: 127.0.0.1:10808</div>
-      <div class="status-right mono" id="footer-traffic">Proxy: 0 B↑ 0 B↓ | Direct: 0 B↑ 0 B↓</div>
+      <div class="status-right mono" id="footer-traffic">↓ 0 B/s ↑ 0 B/s  |  Total: 0 B↓ 0 B↑</div>
     </footer>
   </div>
 
-  <!-- Modal: Add / Edit Proxy (Includes Dedicated Local Port!) -->
+  <!-- Modal: Universal Add / Edit Proxy (All 15 Protocols + WhiteDNS!) -->
   <div class="modal-backdrop hidden" id="proxy-modal">
-    <div class="modal">
+    <div class="modal modal-lg">
       <div class="modal-header">
-        <h2 id="pm-title">Proxy Profile</h2>
+        <h2 id="pm-title">Proxy / Tunnel Configuration</h2>
         <button class="btn btn-ghost btn-xs" id="pm-close">✕</button>
       </div>
       <div class="modal-body">
         <div class="modal-grid">
           <div class="field">
-            <label>Name</label>
-            <input id="pm-name" class="input" type="text" placeholder="e.g. Germany Reality">
+            <label>Profile Name</label>
+            <input id="pm-name" class="input" type="text" placeholder="e.g. Germany Reality / Iran WhiteDNS">
           </div>
           <div class="field">
             <label>Protocol</label>
             <select id="pm-proto" class="select">
-              <option value="vless">VLESS</option>
-              <option value="shadowsocks">Shadowsocks</option>
+              <option value="vless">VLESS (Reality / TLS / WS / XHTTP)</option>
               <option value="vmess">VMess</option>
               <option value="trojan">Trojan</option>
-              <option value="ssh">SSH</option>
+              <option value="shadowsocks">Shadowsocks (SS / SS-2022)</option>
+              <option value="hysteria2">Hysteria2 (QUIC / Salamander)</option>
+              <option value="hysteria">Hysteria v1</option>
+              <option value="tuic">TUIC v5 (QUIC / BBR)</option>
+              <option value="anytls">AnyTLS</option>
+              <option value="wireguard">WireGuard / WARP</option>
+              <option value="white_dns">WhiteDNS (DNS Tunnel · Master/Storm/Cotten)</option>
+              <option value="ssh">SSH Tunnel</option>
               <option value="socks5">SOCKS5</option>
               <option value="socks4">SOCKS4</option>
-              <option value="http">HTTP</option>
-              <option value="https">HTTPS</option>
+              <option value="http">HTTP Proxy</option>
+              <option value="https">HTTPS Proxy</option>
             </select>
           </div>
-          <div class="field">
+
+          <div class="field proto-field" data-protos="vless,vmess,trojan,shadowsocks,hysteria2,hysteria,tuic,anytls,wireguard,ssh,socks5,socks4,http,https">
             <label>Server Host / IP</label>
-            <input id="pm-server" class="input mono" type="text" placeholder="1.2.3.4">
+            <input id="pm-server" class="input mono" type="text" placeholder="1.2.3.4 or example.com">
           </div>
-          <div class="field">
+          <div class="field proto-field" data-protos="vless,vmess,trojan,shadowsocks,hysteria2,hysteria,tuic,anytls,wireguard,ssh,socks5,socks4,http,https">
             <label>Port</label>
             <input id="pm-port" class="input mono" type="number" min="1" max="65535" placeholder="443">
           </div>
 
-          <div class="field proto-field" data-protos="vless,vmess">
+          <!-- WhiteDNS Specific Fields -->
+          <div class="field proto-field" data-protos="white_dns" style="grid-column: 1 / -1">
+            <label>Tunnel NS Domain(s) (comma-separated, e.g. t1.example.com, t2.example.com)</label>
+            <input id="pm-wdns-domains" class="input mono" type="text" placeholder="t.example.com">
+          </div>
+          <div class="field proto-field" data-protos="white_dns">
+            <label>WhiteDNS Engine</label>
+            <select id="pm-wdns-engine" class="select">
+              <option value="masterdns">MasterDNS (Default)</option>
+              <option value="stormdns">StormDNS</option>
+              <option value="cottendns">CottenDNS</option>
+              <option value="soar">Soar Compatible</option>
+            </select>
+          </div>
+          <div class="field proto-field" data-protos="white_dns">
+            <label>Data Encryption Method</label>
+            <select id="pm-wdns-method" class="select">
+              <option value="1">1 — XOR (Fastest / Standard)</option>
+              <option value="2">2 — ChaCha20</option>
+              <option value="3">3 — AES-128-GCM</option>
+              <option value="4">4 — AES-192-GCM</option>
+              <option value="5">5 — AES-256-GCM</option>
+              <option value="0">0 — None</option>
+            </select>
+          </div>
+          <div class="field proto-field" data-protos="white_dns" style="grid-column: 1 / -1">
+            <label>Encryption / Server Key</label>
+            <input id="pm-wdns-key" class="input mono" type="text" placeholder="32-char secret key from WhiteDNS server">
+          </div>
+          <div class="field proto-field" data-protos="white_dns" style="grid-column: 1 / -1">
+            <label>DNS Resolvers (optional — leave empty for automatic ISP + Iranian + Global resolvers)</label>
+            <textarea id="pm-wdns-resolvers" class="textarea mono" rows="3" placeholder="auto (uses ISP DHCP DNS + 217.218.127.127, 178.22.122.100, 8.8.8.8, 1.1.1.1...)"></textarea>
+          </div>
+
+          <!-- VLESS / VMess / TUIC Auth -->
+          <div class="field proto-field" data-protos="vless,vmess,tuic">
             <label>UUID</label>
-            <input id="pm-uuid" class="input mono" type="text">
+            <input id="pm-uuid" class="input mono" type="text" placeholder="00000000-0000-0000-0000-000000000000">
           </div>
           <div class="field proto-field" data-protos="shadowsocks">
-            <label>Encryption Method</label>
-            <input id="pm-ss-method" class="input mono" type="text" placeholder="aes-256-gcm">
+            <label>Shadowsocks Cipher</label>
+            <input id="pm-ss-method" class="input mono" type="text" placeholder="aes-256-gcm or 2022-blake3-aes-128-gcm">
           </div>
-          <div class="field proto-field" data-protos="trojan,shadowsocks,ssh,socks5,socks4,http,https">
-            <label>Password</label>
+          <div class="field proto-field" data-protos="trojan,shadowsocks,hysteria2,hysteria,tuic,anytls,ssh,socks5,socks4,http,https">
+            <label>Password / Auth Token</label>
             <input id="pm-password" class="input mono" type="password">
           </div>
           <div class="field proto-field" data-protos="ssh,socks5,socks4,http,https">
@@ -306,12 +449,16 @@
             <label>Flow (e.g. xtls-rprx-vision)</label>
             <input id="pm-flow" class="input mono" type="text">
           </div>
+
+          <!-- Transports & TLS -->
           <div class="field proto-field" data-protos="vless,vmess,trojan">
             <label>Transport</label>
             <select id="pm-transport" class="select">
               <option value="tcp">TCP</option>
               <option value="ws">WebSocket (ws)</option>
               <option value="grpc">gRPC</option>
+              <option value="httpupgrade">HTTPUpgrade / XHTTP</option>
+              <option value="http">HTTP/2 (h2)</option>
             </select>
           </div>
           <div class="field proto-field" data-protos="vless,vmess,trojan">
@@ -319,33 +466,98 @@
             <select id="pm-security" class="select">
               <option value="none">None</option>
               <option value="tls">TLS</option>
-              <option value="reality">Reality</option>
+              <option value="reality">XTLS-Reality</option>
             </select>
           </div>
-          <div class="field proto-field" data-protos="vless,vmess,trojan,https">
+          <div class="field proto-field" data-protos="vless,vmess,trojan,hysteria2,hysteria,tuic,anytls,https">
             <label>SNI / Server Name</label>
             <input id="pm-sni" class="input mono" type="text">
           </div>
-          <div class="field proto-field" data-protos="vless,vmess,trojan">
+          <div class="field proto-field" data-protos="vless,vmess,trojan,hysteria2,hysteria,tuic,anytls">
+            <label>ALPN (e.g. h3 or h2,http/1.1)</label>
+            <input id="pm-alpn" class="input mono" type="text" placeholder="h2,http/1.1">
+          </div>
+          <div class="field proto-field" data-protos="vless,vmess,trojan,anytls">
             <label>uTLS Fingerprint</label>
             <input id="pm-fp" class="input mono" type="text" placeholder="chrome">
           </div>
-          <div class="field proto-field" data-protos="vless">
+          <div class="field proto-field" data-protos="vless,trojan">
             <label>Reality Public Key (pbk)</label>
             <input id="pm-pbk" class="input mono" type="text">
           </div>
-          <div class="field proto-field" data-protos="vless">
+          <div class="field proto-field" data-protos="vless,trojan">
             <label>Reality Short ID (sid)</label>
             <input id="pm-sid" class="input mono" type="text">
           </div>
           <div class="field proto-field" data-protos="vless,vmess,trojan">
-            <label>WS Path / gRPC Service</label>
+            <label>Path / gRPC Service Name</label>
             <input id="pm-ws-path" class="input mono" type="text" placeholder="/ws">
           </div>
           <div class="field proto-field" data-protos="vless,vmess,trojan">
-            <label>WS Host Header</label>
+            <label>Host Header</label>
             <input id="pm-ws-host" class="input mono" type="text">
           </div>
+
+          <!-- Hysteria / Hysteria2 / TUIC -->
+          <div class="field proto-field" data-protos="hysteria2,hysteria">
+            <label>Obfs Type (e.g. salamander)</label>
+            <input id="pm-obfs" class="input mono" type="text" placeholder="salamander">
+          </div>
+          <div class="field proto-field" data-protos="hysteria2">
+            <label>Obfs Password</label>
+            <input id="pm-obfs-pw" class="input mono" type="text">
+          </div>
+          <div class="field proto-field" data-protos="hysteria2,hysteria">
+            <label>Upload Mbps (0 = Auto BBR)</label>
+            <input id="pm-up-mbps" class="input mono" type="number" min="0" placeholder="0">
+          </div>
+          <div class="field proto-field" data-protos="hysteria2,hysteria">
+            <label>Download Mbps (0 = Auto BBR)</label>
+            <input id="pm-down-mbps" class="input mono" type="number" min="0" placeholder="0">
+          </div>
+          <div class="field proto-field" data-protos="tuic">
+            <label>Congestion Control</label>
+            <select id="pm-cc" class="select">
+              <option value="bbr">BBR</option>
+              <option value="cubic">CUBIC</option>
+              <option value="new_reno">New Reno</option>
+            </select>
+          </div>
+          <div class="field proto-field" data-protos="tuic">
+            <label>UDP Relay Mode</label>
+            <select id="pm-udp-mode" class="select">
+              <option value="native">Native</option>
+              <option value="quic">QUIC</option>
+            </select>
+          </div>
+
+          <!-- WireGuard -->
+          <div class="field proto-field" data-protos="wireguard">
+            <label>Interface Local IP / CIDR</label>
+            <input id="pm-wg-addr" class="input mono" type="text" placeholder="172.16.0.2/32">
+          </div>
+          <div class="field proto-field" data-protos="wireguard">
+            <label>MTU</label>
+            <input id="pm-mtu" class="input mono" type="number" min="1200" max="1500" value="1280">
+          </div>
+          <div class="field proto-field" data-protos="wireguard" style="grid-column: 1 / -1">
+            <label>Client Private Key (Base64)</label>
+            <input id="pm-wg-priv" class="input mono" type="text">
+          </div>
+          <div class="field proto-field" data-protos="wireguard" style="grid-column: 1 / -1">
+            <label>Peer Public Key (Base64)</label>
+            <input id="pm-wg-pub" class="input mono" type="text">
+          </div>
+          <div class="field proto-field" data-protos="wireguard">
+            <label>Pre-Shared Key (optional)</label>
+            <input id="pm-wg-psk" class="input mono" type="text">
+          </div>
+          <div class="field proto-field" data-protos="wireguard">
+            <label>WARP Reserved Bytes (optional, e.g. 12,34,56)</label>
+            <input id="pm-wg-res" class="input mono" type="text" placeholder="0,0,0">
+          </div>
+
+          <!-- SSH -->
           <div class="field proto-field" data-protos="ssh" style="grid-column: 1 / -1">
             <label>SSH Private Key (optional PEM)</label>
             <textarea id="pm-privkey" class="textarea mono" rows="2"></textarea>
@@ -353,26 +565,26 @@
         </div>
 
         <div class="field" style="margin-top:12px">
-          <label>Unique Tray Ring Color (Crimson #dc2626 is reserved for Auto-Switch)</label>
+          <label>Unique Tray Ring Color</label>
           <div class="color-row">
             <div class="swatches" id="pm-swatches"></div>
             <input id="pm-color" type="color" class="color-native">
           </div>
         </div>
 
-        <label class="checkbox-row" style="margin-top:10px">
+        <label class="checkbox-row proto-field" data-protos="vless,vmess,trojan,hysteria2,hysteria,tuic,anytls,https" style="margin-top:10px">
           <input type="checkbox" id="pm-insecure">
-          <span>Allow Insecure TLS</span>
+          <span>Allow Insecure TLS Certificate</span>
         </label>
       </div>
       <div class="modal-footer">
         <button class="btn btn-ghost" id="pm-cancel">Cancel</button>
-        <button class="btn btn-primary" id="pm-save">Save Proxy</button>
+        <button class="btn btn-primary" id="pm-save">Save Config</button>
       </div>
     </div>
   </div>
 
-  <!-- Modal: Dedicated Local Port for a Proxy -->
+  <!-- Modal: Dedicated Local Port -->
   <div class="modal-backdrop hidden" id="port-modal">
     <div class="modal" style="max-width:410px">
       <div class="modal-header">
@@ -380,7 +592,7 @@
         <button class="btn btn-ghost btn-xs" id="ptm-close">✕</button>
       </div>
       <div class="modal-body">
-        <p class="muted">Serve this proxy directly on <code>127.0.0.1:&lt;port&gt;</code> (HTTP + SOCKS5), independent of Auto-Switch rules or Tunnel mode.</p>
+        <p class="muted">Serve this config directly on <code>127.0.0.1:&lt;port&gt;</code> (HTTP + SOCKS5), independent of Auto-Switch or Tunnel mode.</p>
         <label class="checkbox-row" style="margin-bottom:10px">
           <input type="checkbox" id="ptm-enabled">
           <span>Enable dedicated local port</span>
@@ -397,20 +609,51 @@
     </div>
   </div>
 
-  <!-- Modal: Import URIs -->
+  <!-- Modal: Universal Import (URIs / Base64 / WireGuard .conf / sing-box JSON / WhiteDNS) -->
   <div class="modal-backdrop hidden" id="uri-modal">
-    <div class="modal" style="max-width:560px">
+    <div class="modal" style="max-width:600px">
       <div class="modal-header">
-        <h2>Import Proxy URIs</h2>
+        <h2>Import Configs & URIs</h2>
         <button class="btn btn-ghost btn-xs" id="um-close">✕</button>
       </div>
       <div class="modal-body">
-        <p class="muted">Paste <code>vless://</code>, <code>ss://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ssh://</code>, <code>socks5://</code>, or <code>http://</code> links (one per line).</p>
-        <textarea id="uri-input" class="textarea mono" rows="6" placeholder="vless://...&#10;ss://..."></textarea>
+        <div class="whitedns-import-banner hidden" id="wdns-detect-banner">
+          <div>
+            <strong>WhiteDNS Desktop Detected!</strong>
+            <div class="muted" style="margin:0">Import your configured WhiteDNS profiles &amp; resolvers in 1 click.</div>
+          </div>
+          <button class="btn btn-primary btn-sm" id="btn-import-whitedns">Import WhiteDNS</button>
+        </div>
+        <p class="muted">Paste links (<code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ss://</code>, <code>hy2://</code>, <code>tuic://</code>, <code>anytls://</code>, <code>wireguard://</code>, <code>whitedns://</code>, <code>stormdns://</code>, <code>soar://</code>, <code>tg://socks</code>, <code>ssh://</code>, <code>socks5://</code>), Base64 blocks, WireGuard <code>[Interface]</code> <code>.conf</code>, or <code>sing-box</code> JSON.</p>
+        <textarea id="uri-input" class="textarea mono" rows="7" placeholder="vless://...&#10;hy2://...&#10;whitedns://...&#10;or [Interface] WireGuard config"></textarea>
       </div>
       <div class="modal-footer">
         <button class="btn btn-ghost" id="um-cancel">Cancel</button>
-        <button class="btn btn-primary" id="btn-import-uri">Import</button>
+        <button class="btn btn-primary" id="btn-import-uri">Import Configs</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Multi-Purpose Test URL Targets Manager -->
+  <div class="modal-backdrop hidden" id="targets-modal">
+    <div class="modal" style="max-width:660px">
+      <div class="modal-header">
+        <h2>Test URL Targets (Normal &amp; Sensitive Services)</h2>
+        <button class="btn btn-ghost btn-xs" id="tm-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted">Add custom test endpoints so you can verify normal connectivity as well as strict/sensitive services (e.g. ChatGPT, Gemini, Banking, Streaming) before switching.</p>
+        <div class="target-form-grid" style="margin-bottom:14px">
+          <input id="tt-name" class="input" type="text" placeholder="Label (e.g. Sensitive · Claude AI)">
+          <input id="tt-url" class="input mono" type="text" placeholder="https://claude.ai">
+          <select id="tt-cat" class="select">
+            <option value="normal">Normal</option>
+            <option value="media">Media</option>
+            <option value="sensitive">Sensitive</option>
+          </select>
+          <button class="btn btn-primary" id="btn-add-target">+ Add</button>
+        </div>
+        <div class="subs-list" id="targets-list"></div>
       </div>
     </div>
   </div>
@@ -434,7 +677,7 @@
             <option value="12" selected>Every 12h</option>
             <option value="24">Every 24h</option>
           </select>
-          <button class="btn btn-primary" id="btn-add-sub">Add & Fetch</button>
+          <button class="btn btn-primary" id="btn-add-sub">Add &amp; Fetch</button>
         </div>
         <div class="subs-list" id="subs-list"></div>
       </div>
@@ -445,11 +688,11 @@
   <div class="modal-backdrop hidden" id="app-modal">
     <div class="modal" style="max-width:500px">
       <div class="modal-header">
-        <h2>Select Linux Application</h2>
+        <h2>Select Application</h2>
         <button class="btn btn-ghost btn-xs" id="am-close">✕</button>
       </div>
       <div class="modal-body">
-        <input id="am-search" class="input" type="text" placeholder="Search running or installed apps (e.g. firefox, telegram, code)..." style="margin-bottom:10px">
+        <input id="am-search" class="input" type="text" placeholder="Search running or installed apps (e.g. firefox, chrome, telegram, code)..." style="margin-bottom:10px">
         <div class="app-list" id="am-list"></div>
       </div>
     </div>
