@@ -8,101 +8,58 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- Uniform Fixed-Height Top Header -->
+    <!-- Throne-Inspired Uniform Top Action Bar -->
     <header class="top-header">
       <div class="header-left">
-        <button class="power-ring-btn" id="btn-power-toggle" title="Quick Toggle: Direct / Auto-Switch">
-          <div class="dual-preview" id="tray-preview">
-            <div class="dual-well">
-              <div class="dual-inner" id="tray-preview-inner"></div>
-            </div>
-          </div>
+        <button type="button" class="top-tile active" data-page="proxies">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/></svg>
+          <span>Proxies (<span id="cnt-proxies">0</span>)</span>
         </button>
-        <div class="brand-wrap">
-          <span class="brand-title">XETUN</span>
-          <span class="skin-tag" id="header-skin-tag">Manjaro</span>
-        </div>
 
-        <nav class="main-nav">
-          <button class="nav-tab active" data-page="proxies">
-            <span>Proxies</span>
-            <span class="mini-badge" id="cnt-proxies">0</span>
-          </button>
-          <button class="nav-tab" data-page="autoswitch">
-            <span>Auto-Switch</span>
-            <span class="mini-badge" id="cnt-rules">0</span>
-          </button>
-          <button class="nav-tab" data-page="activity">
-            <span>Activity</span>
-            <span class="mini-badge" id="cnt-logs">0</span>
-          </button>
-          <button class="nav-tab" data-page="settings">
-            <span>Settings</span>
-          </button>
-        </nav>
-      </div>
+        <button type="button" class="top-tile" id="btn-open-groups">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
+          <span>Groups (<span id="cnt-groups">1</span>)</span>
+        </button>
 
-      <div class="header-right">
-        <!-- 1. Operating Mode Selector Menu (32px uniform) -->
-        <div class="dd-wrap" id="wrap-mode">
-          <button type="button" class="dd-trigger mode-trigger" id="dd-mode-btn">
-            <span class="dot" id="dd-mode-dot" style="background:#52525b"></span>
-            <span class="dd-mode-text" id="dd-mode-label">Direct</span>
-            <span class="dd-caret">▾</span>
-          </button>
-          <div class="dd-menu hidden" id="dd-mode-menu" style="width:290px">
-            <div class="dd-section-title">Operating Mode</div>
-            <button type="button" class="dd-item" id="mi-mode-direct">
-              <span>Direct (Off)</span>
-              <span class="dd-check" id="chk-mi-direct"></span>
-            </button>
-            <button type="button" class="dd-item" id="mi-mode-auto-sys">
-              <span>Auto-Switch (System Proxy)</span>
-              <span class="dd-check" id="chk-mi-auto-sys"></span>
-            </button>
-            <button type="button" class="dd-item" id="mi-mode-auto-tun">
-              <span>Auto-Switch + TUN (All Apps)</span>
-              <span class="dd-check" id="chk-mi-auto-tun"></span>
-            </button>
+        <button type="button" class="top-tile" data-page="autoswitch">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.5 6h7M6 8.5v4a3.5 3.5 0 0 0 3.5 3.5h6"/></svg>
+          <span>Routing (<span id="cnt-rules">0</span>)</span>
+        </button>
 
-            <div id="dd-lb-section" class="hidden">
-              <div class="dd-divider"></div>
-              <div class="dd-section-title">Load Balancer Groups (TUN)</div>
-              <div class="dd-scroll-list" id="dd-tunnel-lbs" style="max-height:140px"></div>
-            </div>
+        <button type="button" class="top-tile" data-page="activity">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span>Activity (<span id="cnt-logs">0</span>)</span>
+        </button>
 
-            <div class="dd-divider"></div>
-            <div class="dd-section-title">Single Proxy Tunnel (TUN)</div>
-            <div class="dd-scroll-list" id="dd-tunnel-proxies"></div>
-          </div>
-        </div>
+        <button type="button" class="top-tile" data-page="settings">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2" fill="var(--bg-surface)"/><circle cx="15" cy="12" r="2" fill="var(--bg-surface)"/><circle cx="10" cy="18" r="2" fill="var(--bg-surface)"/></svg>
+          <span>Settings</span>
+        </button>
 
-        <!-- 2. Tools & Appearance Menu (32px uniform) -->
         <div class="dd-wrap" id="wrap-tools">
-          <button type="button" class="dd-trigger" id="dd-tools-btn">
-            <span>⚙ Menu</span>
-            <span class="dd-caret">▾</span>
+          <button type="button" class="top-tile" id="dd-tools-btn">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+            <span>Tools ▾</span>
           </button>
-          <div class="dd-menu hidden" id="dd-tools-menu" style="width:248px">
-            <div class="dd-section-title">OS Theme Skin</div>
+          <div class="dd-menu hidden" id="dd-tools-menu" style="width:248px; left:0; right:auto;">
+            <button type="button" class="dd-item" id="dd-btn-add-proxy"><span>+ Add Single Config</span></button>
+            <button type="button" class="dd-item" id="dd-btn-import-uri"><span>📋 Import URI / Configs</span></button>
+            <button type="button" class="dd-item" id="dd-btn-new-lb"><span>⚡ Create Load Balancer</span></button>
+            <button type="button" class="dd-item" id="dd-btn-targets"><span>🎯 Manage Test URLs</span></button>
+            <div class="dd-divider"></div>
+            <div class="dd-section-title">OS Skin</div>
             <div class="dd-pill-row">
               <button type="button" class="btn btn-sm" data-skin-choice="manjaro">Manjaro</button>
               <button type="button" class="btn btn-sm" data-skin-choice="win11">Win 11</button>
               <button type="button" class="btn btn-sm" data-skin-choice="macos">macOS</button>
             </div>
-            <div class="dd-section-title" style="margin-top:6px">Appearance</div>
+            <div class="dd-section-title" style="margin-top:4px">Theme Mode</div>
             <div class="dd-pill-row">
               <button type="button" class="btn btn-sm" data-tmode="system">Auto OS</button>
               <button type="button" class="btn btn-sm" data-tmode="dark">Dark</button>
               <button type="button" class="btn btn-sm" data-tmode="light">Light</button>
             </div>
             <div class="dd-divider"></div>
-            <button type="button" class="dd-item" id="dd-btn-new-lb">
-              <span>⚡ New Load Balancer Group</span>
-            </button>
-            <button type="button" class="dd-item" id="dd-btn-targets">
-              <span>🎯 Manage Test URLs</span>
-            </button>
             <button type="button" class="dd-item" id="dd-btn-desktop">
               <span id="desktop-btn-label">+ Add Shortcut to Desktop</span>
             </button>
@@ -112,110 +69,196 @@
           </div>
         </div>
       </div>
+
+      <!-- Throne-Style Prominent Ring Indicator + Clear Mode Controls -->
+      <div class="header-right">
+        <button class="ring-tile-btn" id="btn-power-toggle" title="Click to toggle Direct (Off) / Active">
+          <div class="dual-preview" id="tray-preview">
+            <div class="dual-well">
+              <div class="dual-inner" id="tray-preview-inner"></div>
+            </div>
+          </div>
+        </button>
+
+        <div class="mode-stack">
+          <div class="mode-pills">
+            <button type="button" class="mode-pill" id="mp-direct">Direct</button>
+            <button type="button" class="mode-pill" id="mp-autoswitch">Auto-Switch</button>
+            <div class="dd-wrap" id="wrap-tunnel">
+              <button type="button" class="mode-pill" id="mp-tunnel" title="Tunnel (TUN) routes traffic strictly to ONE chosen config or ONE chosen Load Balancer">
+                <span id="mp-tunnel-label">Tunnel ▾</span>
+              </button>
+              <div class="dd-menu hidden" id="dd-tunnel-menu" style="width:295px">
+                <div id="dd-lb-section" class="hidden">
+                  <div class="dd-section-title">⚡ Load Balancer Proxies (TUN)</div>
+                  <div class="dd-scroll-list" id="dd-tunnel-lbs" style="max-height:150px"></div>
+                  <div class="dd-divider"></div>
+                </div>
+                <div class="dd-section-title">Individual Configs (TUN)</div>
+                <div class="dd-scroll-list" id="dd-tunnel-proxies"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="mode-sub-row">
+            <label class="tun-chk-label" title="When Auto-Switch is active: checked = TUN captures all system apps; unchecked = System Proxy">
+              <input type="checkbox" id="chk-autoswitch-tun">
+              <span>Auto-Switch TUN</span>
+            </label>
+            <span class="skin-tag" id="header-skin-tag">Manjaro</span>
+          </div>
+        </div>
+      </div>
     </header>
 
     <div class="error-banner hidden" id="error-banner"></div>
 
-    <!-- PAGE 1: PROXIES & GROUPS (Subscriptions + Load Balancer Groups) -->
+    <!-- PAGE 1: PROXIES, GROUPS & LOAD BALANCERS -->
     <main class="page-panel" id="page-proxies">
-      <div class="page-toolbar">
-        <div class="toolbar-actions">
-          <button class="btn btn-primary" id="btn-add-proxy">+ Add Config</button>
-          <button class="btn" id="btn-open-uri">Import URI</button>
-          <button class="btn" id="btn-open-subs">Subscriptions (<span id="cnt-subs">0</span>)</button>
-          <button class="btn btn-lb" id="btn-new-lb">⚡ + Load Balancer</button>
+      <!-- Throne-Style Folder Tabs + Inline Search & Test Bar -->
+      <div class="tabs-header-row">
+        <div class="group-tabs" id="group-tabs"></div>
 
+        <div class="tabs-right-tools">
           <div class="ctrl-group">
-            <button class="btn btn-accent-soft ctrl-group-btn" id="btn-test-all" title="Test latency of visible configs against selected target URL">⚡ Test All</button>
-            <select id="test-target-select" class="select ctrl-group-select" title="Select Test Target URL (Gemini / Normal / Media / Sensitive)"></select>
+            <button class="btn btn-accent-soft ctrl-group-btn" id="btn-test-all" title="Test visible configs against selected target URL">⚡ Test</button>
+            <select id="test-target-select" class="select ctrl-group-select" title="Test Target URL"></select>
             <button class="btn ctrl-group-icon" id="btn-open-targets" title="Manage Test URLs">⚙</button>
           </div>
-        </div>
-        <div class="toolbar-right">
-          <input id="proxy-filter" class="input search-input" type="text" placeholder="Search name, IP, protocol (Ctrl+F)...">
+          <input id="proxy-filter" class="input search-input" type="text" placeholder="Filter (Ctrl+F)...">
         </div>
       </div>
 
-      <!-- Group Tabs: All | Manual | Subscriptions | ⚡ Load Balancer Groups -->
-      <div class="group-bar">
-        <div class="group-tabs" id="group-tabs"></div>
-      </div>
+      <!-- Bordered Throne-Style Frame -->
+      <div class="throne-frame" id="standard-group-view">
+        <!-- Group Context Info & Batch LB Strip -->
+        <div class="group-info-strip" id="group-info-strip">
+          <div class="gis-left">
+            <strong class="gis-title" id="gis-name">Default</strong>
+            <button type="button" class="btn btn-table" id="btn-rename-current-group" title="Rename this group">✎ Rename</button>
 
-      <!-- Subscription Group Strip (28px uniform controls) -->
-      <div class="group-strip hidden" id="sub-strip">
-        <div class="group-strip-left">
-          <span class="group-strip-title" id="sub-strip-name"></span>
-          <div class="sub-strip-bar-wrap hidden" id="sub-strip-bar-wrap">
-            <div class="sub-strip-bar-fill" id="sub-strip-bar-fill"></div>
+            <div class="gis-sub-meta hidden" id="gis-sub-meta">
+              <span class="strip-sep">|</span>
+              <div class="sub-strip-bar-wrap hidden" id="sub-strip-bar-wrap">
+                <div class="sub-strip-bar-fill" id="sub-strip-bar-fill"></div>
+              </div>
+              <span class="mono muted-inline" id="sub-strip-usage"></span>
+              <span class="strip-sep">|</span>
+              <span class="muted-inline" id="sub-strip-expire"></span>
+              <button type="button" class="btn btn-table" id="sub-strip-refresh" title="Update subscription nodes">↻ Update</button>
+            </div>
           </div>
-          <span class="mono muted-inline" id="sub-strip-usage"></span>
-          <span class="strip-sep">|</span>
-          <span class="muted-inline" id="sub-strip-expire"></span>
+
+          <div class="gis-right">
+            <button type="button" class="btn btn-lb btn-sm" id="btn-lb-from-selection" title="Create a Load Balancer proxy from selected configs (or whole group)">
+              <span id="lbl-lb-selection">⚡ + Load Balance Group</span>
+            </button>
+            <button type="button" class="btn btn-sm" id="btn-open-uri">Import URI</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-add-proxy">+ Add Config</button>
+          </div>
         </div>
-        <div class="group-strip-right">
-          <select id="sub-strip-interval" class="select select-sm" style="width:118px">
-            <option value="0">Auto: Off</option>
-            <option value="1">Auto: 1h</option>
-            <option value="3">Auto: 3h</option>
-            <option value="6">Auto: 6h</option>
-            <option value="12">Auto: 12h</option>
-            <option value="24">Auto: 24h</option>
-          </select>
-          <button class="btn btn-sm" id="sub-strip-refresh">↻ Update</button>
-          <button class="btn btn-danger btn-sm" id="sub-strip-delete">Delete</button>
+
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:34px; text-align:center"><input type="checkbox" id="chk-select-all-group" title="Select all configs in this group"></th>
+                <th style="width:58px">#</th>
+                <th style="width:132px" class="sortable" data-sort="protocol">Type ↕</th>
+                <th style="width:220px">Address</th>
+                <th class="sortable" data-sort="name">Name ↕</th>
+                <th style="width:105px" class="sortable" data-sort="latency">Latency ↕</th>
+                <th style="width:170px">Traffic</th>
+                <th style="width:205px">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="proxies-tbody"></tbody>
+          </table>
         </div>
       </div>
 
-      <!-- Load Balancer Group Strip (28px uniform controls) -->
-      <div class="group-strip lb-strip hidden" id="lb-strip">
-        <div class="group-strip-left">
-          <label class="switch" title="Enable or disable this Load Balancer group">
-            <input type="checkbox" id="lb-strip-enabled">
-            <span class="slider"></span>
-          </label>
-          <span class="dot" id="lb-strip-dot"></span>
-          <span class="group-strip-title" id="lb-strip-name"></span>
-          <span class="mini-badge" id="lb-strip-count">0 nodes</span>
-          <select id="lb-strip-strategy" class="select select-sm" style="width:235px" title="Balancing Strategy">
-            <option value="round_robin">Multi-Stream Speed Boost (Round-Robin)</option>
-            <option value="least_connections">Smart Least-Load (Least Conns)</option>
-            <option value="urltest">Lowest-Ping Auto Failover (URLTest)</option>
-          </select>
-        </div>
-        <div class="group-strip-right">
-          <button class="btn btn-sm" id="lb-strip-edit">Edit Group / Members</button>
-          <button class="btn btn-primary btn-sm" id="lb-strip-tunnel">Tunnel ●</button>
-          <button class="btn btn-danger btn-sm" id="lb-strip-delete">Delete</button>
-        </div>
-      </div>
+      <!-- Dedicated "⚡ Load Balancers" Hub View (All LBs + All Configs Across Groups) -->
+      <div class="throne-frame hidden" id="lb-hub-view">
+        <div class="lb-hub-split">
+          <!-- Top Half: All Load Balancer Proxies -->
+          <div class="lb-hub-top">
+            <div class="group-info-strip">
+              <div class="gis-left">
+                <strong class="gis-title">⚡ All Load Balancer Proxies</strong>
+                <span class="muted-inline">Click any Load Balancer row to expand its member configs. Click <strong>Tunnel</strong> on any LB to tunnel strictly through it.</span>
+              </div>
+            </div>
+            <div class="table-scroll" style="max-height: 44vh;">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width:58px">#</th>
+                    <th style="width:130px">Scope / Group</th>
+                    <th style="width:165px">Strategy</th>
+                    <th>Load Balancer Name (Editable)</th>
+                    <th style="width:110px">Members</th>
+                    <th style="width:95px">Latency</th>
+                    <th style="width:160px">Traffic</th>
+                    <th style="width:185px">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="all-lbs-tbody"></tbody>
+              </table>
+            </div>
+          </div>
 
-      <div class="table-scroll">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th style="width:62px">#</th>
-              <th style="width:118px" class="sortable" data-sort="protocol">Protocol ↕</th>
-              <th style="width:225px">Endpoint / Domain</th>
-              <th class="sortable" data-sort="name">Name ↕</th>
-              <th style="width:110px" class="sortable" data-sort="latency">Ping ↕</th>
-              <th style="width:255px">Actions</th>
-            </tr>
-          </thead>
-          <tbody id="proxies-tbody"></tbody>
-        </table>
+          <!-- Bottom Half: Cross-Group Builder (All Configs + Group Membership) -->
+          <div class="lb-hub-bottom">
+            <div class="cross-builder-bar">
+              <div class="cb-row-top">
+                <strong style="white-space:nowrap">➕ Build Cross-Group Load Balancer:</strong>
+                <input id="x-lb-name" class="input input-sm" type="text" placeholder="Auto-generated name (editable)..." style="width:240px">
+                <select id="x-lb-strategy" class="select select-sm" style="width:210px">
+                  <option value="round_robin">Round-Robin (Speed Boost)</option>
+                  <option value="least_connections">Least Connections</option>
+                  <option value="urltest">URLTest (Lowest Ping)</option>
+                </select>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-create-cross-lb">⚡ Create Load Balancer (<span id="x-sel-cnt">0</span>)</button>
+              </div>
+              <div class="cb-row-groups">
+                <span class="muted-inline" style="font-size:11.5px">Batch Select Group / Sub:</span>
+                <div class="group-Toggle-pills" id="x-group-pills"></div>
+                <button type="button" class="btn btn-table" id="x-btn-working">Select Working</button>
+                <button type="button" class="btn btn-table" id="x-btn-clear">Clear</button>
+              </div>
+            </div>
+
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width:34px; text-align:center"><input type="checkbox" id="x-chk-all" title="Select all configs"></th>
+                    <th style="width:52px">#</th>
+                    <th style="width:135px">Group</th>
+                    <th style="width:120px">Type</th>
+                    <th style="width:210px">Address</th>
+                    <th>Name</th>
+                    <th style="width:100px">Latency</th>
+                    <th style="width:165px">Traffic</th>
+                  </tr>
+                </thead>
+                <tbody id="x-all-configs-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
       </div>
     </main>
 
-    <!-- PAGE 2: AUTO-SWITCH -->
+    <!-- PAGE 2: ROUTING (AUTO-SWITCH) -->
     <main class="page-panel hidden" id="page-autoswitch">
       <div class="info-banner">
         <div class="info-banner-left">
-          <span><strong>Auto-Switch Router:</strong> Route apps (<code>chrome</code>, <code>firefox</code> — covers all variants) or domains to any config or <strong>⚡ Load Balancer Group</strong>.</span>
-          <button type="button" class="btn btn-lb btn-sm" id="btn-autoswitch-new-lb">⚡ + New Load Balancer</button>
+          <span><strong>Auto-Switch Smart Router:</strong> Route specific apps (<code>chrome</code>, <code>firefox</code> — covers all variants) or domains to any single proxy or any <strong>⚡ Load Balancer</strong>.</span>
         </div>
         <div class="fallback-inline">
-          <span>Fallback:</span>
-          <select id="fallback-select" class="select select-sm" style="width:215px"></select>
+          <span>Unmatched Traffic (Fallback):</span>
+          <select id="fallback-select" class="select select-sm" style="width:220px"></select>
         </div>
       </div>
 
@@ -269,7 +312,7 @@
               <th style="width:150px">App / Process</th>
               <th>Host / Destination</th>
               <th style="width:170px">Matched Rule</th>
-              <th style="width:160px">Outbound</th>
+              <th style="width:165px">Outbound</th>
               <th style="width:140px">Quick Rule</th>
             </tr>
           </thead>
@@ -396,18 +439,77 @@
     </footer>
   </div>
 
-  <!-- Modal: Create / Edit Load Balancer Group -->
-  <div class="modal-backdrop hidden" id="lb-modal">
-    <div class="modal modal-lg" style="max-width:620px">
+  <!-- Modal: Groups & Subscriptions Manager (Create, Rename Any Group, Add Subscription) -->
+  <div class="modal-backdrop hidden" id="groups-modal">
+    <div class="modal modal-lg" style="max-width:680px">
       <div class="modal-header">
-        <h2 id="lbm-title">⚡ Create Load Balancer Group</h2>
+        <h2>Groups &amp; Subscriptions Manager</h2>
+        <button class="btn btn-ghost btn-table" id="gm-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field" style="margin-bottom:12px">
+          <label>Create Local Group</label>
+          <div style="display:flex; gap:8px;">
+            <input id="new-grp-name" class="input" type="text" placeholder="Group Name (e.g. Personal, Gaming, Europe)">
+            <button class="btn btn-primary" id="btn-create-group">+ Create Group</button>
+          </div>
+        </div>
+
+        <div class="field" style="margin-bottom:14px">
+          <label>Add Remote Subscription Group</label>
+          <div class="sub-form-grid">
+            <input id="sub-name" class="input" type="text" placeholder="Subscription Name">
+            <input id="sub-url" class="input mono" type="text" placeholder="https://example.com/sub/...">
+            <select id="sub-interval" class="select">
+              <option value="0">Auto: Off</option>
+              <option value="1">Every 1h</option>
+              <option value="3">Every 3h</option>
+              <option value="6">Every 6h</option>
+              <option value="12" selected>Every 12h</option>
+              <option value="24">Every 24h</option>
+            </select>
+            <button class="btn btn-primary" id="btn-add-sub">Add &amp; Fetch</button>
+          </div>
+        </div>
+
+        <label class="section-lbl">All Groups (Editable Names &amp; Batch Load Balance)</label>
+        <div class="subs-list" id="groups-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Quick Rename Group / Load Balancer -->
+  <div class="modal-backdrop hidden" id="rename-modal">
+    <div class="modal" style="max-width:420px">
+      <div class="modal-header">
+        <h2 id="rn-title">Rename</h2>
+        <button class="btn btn-ghost btn-table" id="rn-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label id="rn-label">New Name</label>
+          <input id="rn-input" class="input" type="text">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="rn-cancel">Cancel</button>
+        <button class="btn btn-primary" id="rn-save">Save Name</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Create / Edit Load Balancer Proxy -->
+  <div class="modal-backdrop hidden" id="lb-modal">
+    <div class="modal modal-lg" style="max-width:650px">
+      <div class="modal-header">
+        <h2 id="lbm-title">⚡ Load Balancer Proxy</h2>
         <button class="btn btn-ghost btn-table" id="lbm-close">✕</button>
       </div>
       <div class="modal-body">
         <div class="modal-grid">
           <div class="field">
-            <label>Group Name</label>
-            <input id="lbm-name" class="input" type="text" placeholder="e.g. Fast Europe LB / Gemini AI LB">
+            <label>Load Balancer Name (Auto-Generated · Editable)</label>
+            <input id="lbm-name" class="input" type="text" placeholder="Auto-generated if left blank">
           </div>
           <div class="field">
             <label>Balancing Strategy</label>
@@ -420,30 +522,29 @@
         </div>
 
         <div class="field" style="margin-top:12px">
-          <label>Unique Group Ring Color</label>
+          <label>Unique Tray Ring Color</label>
           <div class="color-row">
             <div class="swatches" id="lbm-swatches"></div>
             <input id="lbm-color" type="color" class="color-native">
           </div>
         </div>
 
-        <div class="field" style="margin-top:14px">
+        <div class="field" id="lbm-members-section" style="margin-top:14px">
           <div class="lbm-members-header">
             <label style="margin:0">Member Configs (<span id="lbm-sel-count">0</span> selected)</label>
-            <div style="display:flex; gap:6px; align-items:center;">
-              <button type="button" class="btn btn-table" id="lbm-select-working" title="Select all tested reachable configs">Select Working</button>
-              <button type="button" class="btn btn-table" id="lbm-select-all">All</button>
+            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+              <div class="group-Toggle-pills" id="lbm-group-pills"></div>
+              <button type="button" class="btn btn-table" id="lbm-select-working">Working</button>
               <button type="button" class="btn btn-table" id="lbm-clear-all">Clear</button>
             </div>
           </div>
-          <input id="lbm-search" class="input" type="text" placeholder="Filter configs by name, server, or protocol..." style="margin:8px 0">
+          <input id="lbm-search" class="input" type="text" placeholder="Filter by name, group, server, or protocol..." style="margin:8px 0">
           <div class="lbm-member-list" id="lbm-member-list"></div>
         </div>
       </div>
       <div class="modal-footer">
         <button class="btn btn-ghost" id="lbm-cancel">Cancel</button>
-        <button class="btn btn-lb" id="lbm-save">Save Group</button>
-        <button class="btn btn-primary" id="lbm-save-tunnel">Save &amp; Tunnel ●</button>
+        <button class="btn btn-primary" id="lbm-save">Save Load Balancer</button>
       </div>
     </div>
   </div>
@@ -480,6 +581,11 @@
               <option value="http">HTTP Proxy</option>
               <option value="https">HTTPS Proxy</option>
             </select>
+          </div>
+
+          <div class="field" id="pm-group-field" style="grid-column: 1 / -1">
+            <label>Group</label>
+            <select id="pm-group" class="select"></select>
           </div>
 
           <div class="field proto-field" data-protos="vless,vmess,trojan,shadowsocks,hysteria2,hysteria,tuic,anytls,wireguard,ssh,socks5,socks4,http,https">
@@ -751,32 +857,6 @@
           <button class="btn btn-primary" id="btn-add-target">+ Add</button>
         </div>
         <div class="subs-list" id="targets-list"></div>
-      </div>
-    </div>
-  </div>
-
-  <!-- Modal: Subscriptions Manager -->
-  <div class="modal-backdrop hidden" id="subs-modal">
-    <div class="modal" style="max-width:660px">
-      <div class="modal-header">
-        <h2>Subscriptions</h2>
-        <button class="btn btn-ghost btn-table" id="sm-close">✕</button>
-      </div>
-      <div class="modal-body">
-        <div class="sub-form-grid" style="margin-bottom:14px">
-          <input id="sub-name" class="input" type="text" placeholder="Group Name">
-          <input id="sub-url" class="input mono" type="text" placeholder="https://example.com/sub/...">
-          <select id="sub-interval" class="select">
-            <option value="0">Auto-Update: Off</option>
-            <option value="1">Every 1h</option>
-            <option value="3">Every 3h</option>
-            <option value="6">Every 6h</option>
-            <option value="12" selected>Every 12h</option>
-            <option value="24">Every 24h</option>
-          </select>
-          <button class="btn btn-primary" id="btn-add-sub">Add &amp; Fetch</button>
-        </div>
-        <div class="subs-list" id="subs-list"></div>
       </div>
     </div>
   </div>

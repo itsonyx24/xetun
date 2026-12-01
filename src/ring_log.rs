@@ -37,6 +37,8 @@ pub struct LiveTrafficTelemetry {
     pub down_bytes_per_sec: u64,
     #[serde(default)]
     pub active_outbounds: Vec<String>,
+    #[serde(default)]
+    pub outbound_traffic: HashMap<String, [u64; 2]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +89,7 @@ impl RingLogStore {
         upload_total: u64,
         download_total: u64,
         active_outbounds: Vec<String>,
+        outbound_deltas: HashMap<String, (u64, u64)>,
     ) {
         let now = Instant::now();
         let (up_bps, down_bps) = {
@@ -118,6 +121,11 @@ impl RingLogStore {
             tel.up_bytes_per_sec = up_bps;
             tel.down_bytes_per_sec = down_bps;
             tel.active_outbounds = active_outbounds;
+            for (tag, (du, dd)) in outbound_deltas {
+                let slot = tel.outbound_traffic.entry(tag).or_insert([0, 0]);
+                slot[0] = slot[0].saturating_add(du);
+                slot[1] = slot[1].saturating_add(dd);
+            }
             tel.clone()
         };
         let _ = self.telemetry_tx.send(snap);
@@ -225,6 +233,7 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
 
                                 let mut real_conn_cnt = 0usize;
                                 let mut active_outbounds: Vec<String> = Vec::new();
+                                let mut outbound_up_dn: HashMap<String, (u64, u64)> = HashMap::new();
 
                                 if let Some(conns) = conns_opt {
                                     let mut next_conn_bytes: HashMap<String, (u64, u64)> =
@@ -252,13 +261,14 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
                                         }
 
                                         if initialized {
-                                            let delta = if let Some(&(pup, pdn)) =
+                                            let (d_up, d_dn) = if let Some(&(pup, pdn)) =
                                                 prev_conn_bytes.get(cid)
                                             {
-                                                up.saturating_sub(pup) + dn.saturating_sub(pdn)
+                                                (up.saturating_sub(pup), dn.saturating_sub(pdn))
                                             } else {
-                                                up + dn
+                                                (up, dn)
                                             };
+                                            let delta = d_up + d_dn;
 
                                             if delta > 0 {
                                                 if let Some(out_tag) = c["chains"]
@@ -273,6 +283,11 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
                                                         *outbound_deltas
                                                             .entry(out_tag.to_string())
                                                             .or_insert(0) += delta;
+                                                        let pair = outbound_up_dn
+                                                            .entry(out_tag.to_string())
+                                                            .or_insert((0, 0));
+                                                        pair.0 += d_up;
+                                                        pair.1 += d_dn;
                                                     }
                                                 }
                                             }
@@ -305,6 +320,7 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
                                         up_tot,
                                         dn_tot,
                                         active_outbounds,
+                                        outbound_up_dn,
                                     )
                                     .await;
 

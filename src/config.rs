@@ -101,6 +101,7 @@ pub struct ProxyProfile {
     pub server: String,
     pub port: u16,
     pub subscription_id: Option<String>,
+    pub group_id: Option<String>,
     pub local_port_enabled: bool,
     pub local_port: Option<u16>,
     // Auth / credentials
@@ -156,6 +157,7 @@ impl Default for ProxyProfile {
             server: "127.0.0.1".to_string(),
             port: 1080,
             subscription_id: None,
+            group_id: None,
             local_port_enabled: false,
             local_port: None,
             uuid: String::new(),
@@ -198,11 +200,42 @@ impl Default for ProxyProfile {
     }
 }
 
+impl ProxyProfile {
+    pub fn effective_group_id(&self) -> &str {
+        if let Some(sub) = self.subscription_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            sub
+        } else if let Some(grp) = self.group_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            grp
+        } else {
+            "default"
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomGroup {
+    pub id: String,
+    pub name: String,
+}
+
+impl Default for CustomGroup {
+    fn default() -> Self {
+        Self {
+            id: format!("grp_{}", &Uuid::new_v4().to_string()[..8]),
+            name: "New Group".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoadBalanceGroup {
     pub id: String,
     pub name: String,
+    pub name_customized: bool,
+    pub group_id: String, // "default", "sub_...", "grp_...", or "cross"
+    pub auto_generated: bool,
     pub color: String,
     pub enabled: bool,
     pub strategy: String, // "round_robin" | "least_connections" | "urltest"
@@ -213,7 +246,10 @@ impl Default for LoadBalanceGroup {
     fn default() -> Self {
         Self {
             id: format!("lb_{}", &Uuid::new_v4().to_string()[..8]),
-            name: "Load Balancer".to_string(),
+            name: String::new(),
+            name_customized: false,
+            group_id: String::new(),
+            auto_generated: false,
             color: "#8b5cf6".to_string(),
             enabled: true,
             strategy: "round_robin".to_string(),
@@ -375,6 +411,8 @@ pub struct XetunConfig {
     pub clash_api_port: u16,
     pub bypass_lan: bool,
     pub remote_dns: String,
+    pub default_group_name: String,
+    pub custom_groups: Vec<CustomGroup>,
     pub profiles: Vec<ProxyProfile>,
     pub rules: Vec<RoutingRule>,
     pub subscriptions: Vec<Subscription>,
@@ -385,7 +423,7 @@ impl Default for XetunConfig {
         let targets = default_test_targets();
         let active_tt = targets[0].id.clone();
         Self {
-            schema_version: 4,
+            schema_version: 5,
             theme: "dark".to_string(),
             theme_mode: "system".to_string(),
             ui_skin: "manjaro".to_string(),
@@ -403,6 +441,8 @@ impl Default for XetunConfig {
             clash_api_port: 19098,
             bypass_lan: true,
             remote_dns: "1.1.1.1".to_string(),
+            default_group_name: "Default".to_string(),
+            custom_groups: Vec::new(),
             profiles: Vec::new(),
             rules: Vec::new(),
             subscriptions: Vec::new(),
@@ -411,11 +451,53 @@ impl Default for XetunConfig {
 }
 
 impl XetunConfig {
+    pub fn group_name(&self, gid: &str) -> String {
+        if gid == "default" || gid.is_empty() {
+            if self.default_group_name.trim().is_empty() {
+                "Default".to_string()
+            } else {
+                self.default_group_name.clone()
+            }
+        } else if gid == "cross" {
+            "Cross-Group".to_string()
+        } else if let Some(s) = self.subscriptions.iter().find(|s| s.id == gid) {
+            s.name.clone()
+        } else if let Some(g) = self.custom_groups.iter().find(|g| g.id == gid) {
+            g.name.clone()
+        } else {
+            "Default".to_string()
+        }
+    }
+
+    /// All enabled non-empty Load Balancers (shown in UI & System Tray menus).
     pub fn active_load_balancers(&self) -> Vec<&LoadBalanceGroup> {
         self.load_balancers
             .iter()
             .filter(|lb| lb.enabled && !lb.proxy_ids.is_empty())
             .collect()
+    }
+
+    /// Strictly the Load Balancers actually referenced by the active runtime mode/rules.
+    /// Guarantees Tunnel Mode on a single proxy starts ZERO Load Balancers!
+    pub fn referenced_load_balancers(&self) -> Vec<&LoadBalanceGroup> {
+        match self.mode {
+            OperatingMode::Direct => Vec::new(),
+            OperatingMode::Fixed => self
+                .load_balancers
+                .iter()
+                .filter(|lb| lb.enabled && !lb.proxy_ids.is_empty() && lb.id == self.active_proxy_id)
+                .collect(),
+            OperatingMode::AutoSwitch => self
+                .load_balancers
+                .iter()
+                .filter(|lb| {
+                    lb.enabled
+                        && !lb.proxy_ids.is_empty()
+                        && (self.auto_fallback_target == lb.id
+                            || self.rules.iter().any(|r| r.enabled && r.target == lb.id))
+                })
+                .collect(),
+        }
     }
 
     pub fn active_test_target(&self) -> TestTarget {
@@ -674,8 +756,88 @@ pub fn validate_dedicated_port(
     Ok(())
 }
 
+pub fn generate_smart_lb_name(cfg: &XetunConfig, proxy_ids: &[String]) -> String {
+    let mut gids: Vec<String> = Vec::new();
+    for pid in proxy_ids {
+        if let Some(p) = cfg.profiles.iter().find(|x| &x.id == pid) {
+            let g = p.effective_group_id().to_string();
+            if !gids.contains(&g) {
+                gids.push(g);
+            }
+        }
+    }
+    let gnames: Vec<String> = gids.iter().map(|g| cfg.group_name(g)).collect();
+    if gnames.len() == 1 {
+        let same_grp_cnt = cfg
+            .load_balancers
+            .iter()
+            .filter(|lb| !lb.auto_generated && lb.group_id == gids[0])
+            .count()
+            + 1;
+        format!("LB · {} #{} ({})", gnames[0], same_grp_cnt, proxy_ids.len())
+    } else if gnames.len() == 2 {
+        format!("LB · {} + {} ({})", gnames[0], gnames[1], proxy_ids.len())
+    } else if gnames.len() > 2 {
+        format!("LB · {} + {}+ ({})", gnames[0], gnames[1], proxy_ids.len())
+    } else {
+        format!("Load Balancer ({})", proxy_ids.len())
+    }
+}
+
+pub fn infer_lb_group_id(cfg: &XetunConfig, proxy_ids: &[String]) -> String {
+    let mut first_g: Option<String> = None;
+    for pid in proxy_ids {
+        if let Some(p) = cfg.profiles.iter().find(|x| &x.id == pid) {
+            let g = p.effective_group_id().to_string();
+            match &first_g {
+                None => first_g = Some(g),
+                Some(prev) if prev != &g => return "cross".to_string(),
+                _ => {}
+            }
+        }
+    }
+    first_g.unwrap_or_else(|| "default".to_string())
+}
+
 pub fn normalize_config(cfg: &mut XetunConfig) {
     let prev_schema = cfg.schema_version;
+
+    if cfg.default_group_name.trim().is_empty() {
+        cfg.default_group_name = "Default".to_string();
+    } else {
+        cfg.default_group_name = cfg.default_group_name.trim().to_string();
+    }
+
+    for g in &mut cfg.custom_groups {
+        if g.id.trim().is_empty() || !g.id.starts_with("grp_") {
+            g.id = format!("grp_{}", &Uuid::new_v4().to_string()[..8]);
+        }
+        if g.name.trim().is_empty() {
+            g.name = "Group".to_string();
+        } else {
+            g.name = g.name.trim().to_string();
+        }
+    }
+
+    let valid_custom_gids: HashSet<String> =
+        cfg.custom_groups.iter().map(|g| g.id.clone()).collect();
+    let valid_sub_ids: HashSet<String> =
+        cfg.subscriptions.iter().map(|s| s.id.clone()).collect();
+
+    for p in &mut cfg.profiles {
+        if let Some(sub) = &p.subscription_id {
+            if !valid_sub_ids.contains(sub) {
+                p.subscription_id = None;
+            } else {
+                p.group_id = None;
+            }
+        }
+        if let Some(gid) = &p.group_id {
+            if !valid_custom_gids.contains(gid) {
+                p.group_id = None;
+            }
+        }
+    }
 
     // Migrate legacy single LB pool into a named LoadBalanceGroup if present
     if cfg.load_balancers.is_empty() && !cfg.load_balance_ids.is_empty() {
@@ -692,6 +854,7 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
             enabled: cfg.load_balance_enabled,
             strategy: strat,
             proxy_ids: cfg.load_balance_ids.drain(..).collect(),
+            ..Default::default()
         });
         if cfg.active_proxy_id == "load_balance" {
             cfg.active_proxy_id = migrated_id.clone();
@@ -820,12 +983,85 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
 
     let valid_prof_ids: HashSet<String> = cfg.profiles.iter().map(|p| p.id.clone()).collect();
 
+    // Clean member lists on existing Load Balancers first
+    for lb in &mut cfg.load_balancers {
+        let mut seen_m = HashSet::new();
+        lb.proxy_ids
+            .retain(|id| valid_prof_ids.contains(id) && seen_m.insert(id.clone()));
+    }
+
+    // Automatically maintain 1st-row Auto Load Balancer for every group with > 2 configs!
+    let mut ordered_groups: Vec<(String, String)> =
+        vec![("default".to_string(), cfg.default_group_name.clone())];
+    for g in &cfg.custom_groups {
+        ordered_groups.push((g.id.clone(), g.name.clone()));
+    }
+    for s in &cfg.subscriptions {
+        ordered_groups.push((s.id.clone(), s.name.clone()));
+    }
+
+    let mut valid_auto_ids: HashSet<String> = HashSet::new();
+    for (gid, gname) in &ordered_groups {
+        let member_ids: Vec<String> = cfg
+            .profiles
+            .iter()
+            .filter(|p| p.effective_group_id() == gid.as_str())
+            .map(|p| p.id.clone())
+            .collect();
+
+        if member_ids.len() > 2 {
+            let auto_id = format!("lb_auto_{gid}");
+            valid_auto_ids.insert(auto_id.clone());
+
+            if let Some(existing) = cfg.load_balancers.iter_mut().find(|lb| lb.id == auto_id) {
+                existing.auto_generated = true;
+                existing.group_id = gid.clone();
+                existing.enabled = true;
+                existing.proxy_ids = member_ids;
+                if !existing.name_customized || existing.name.trim().is_empty() {
+                    existing.name = format!("All · {gname} ({})", existing.proxy_ids.len());
+                }
+            } else {
+                cfg.load_balancers.insert(
+                    0,
+                    LoadBalanceGroup {
+                        id: auto_id,
+                        name: format!("All · {gname} ({})", member_ids.len()),
+                        name_customized: false,
+                        group_id: gid.clone(),
+                        auto_generated: true,
+                        color: String::new(),
+                        enabled: true,
+                        strategy: "round_robin".to_string(),
+                        proxy_ids: member_ids,
+                    },
+                );
+            }
+        }
+    }
+
+    // Remove auto-generated LBs whose group now has <= 2 configs or was deleted
+    cfg.load_balancers
+        .retain(|lb| !lb.auto_generated || valid_auto_ids.contains(&lb.id));
+
+    let valid_group_set: HashSet<String> = ordered_groups.into_iter().map(|(id, _)| id).collect();
+
+    // Normalize IDs, names, group_ids, strategies, and unique colors on all Load Balancers
+    let snapshot_for_names = cfg.clone();
     for lb in &mut cfg.load_balancers {
         if lb.id.trim().is_empty() || !lb.id.starts_with("lb_") {
             lb.id = format!("lb_{}", &Uuid::new_v4().to_string()[..8]);
         }
+        if !lb.auto_generated {
+            let inferred = infer_lb_group_id(&snapshot_for_names, &lb.proxy_ids);
+            if lb.group_id.trim().is_empty()
+                || (lb.group_id != "cross" && !valid_group_set.contains(&lb.group_id))
+            {
+                lb.group_id = inferred;
+            }
+        }
         if lb.name.trim().is_empty() {
-            lb.name = "Load Balancer".to_string();
+            lb.name = generate_smart_lb_name(&snapshot_for_names, &lb.proxy_ids);
         }
         if !matches!(
             lb.strategy.as_str(),
@@ -833,9 +1069,6 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
         ) {
             lb.strategy = "round_robin".to_string();
         }
-        let mut seen_m = HashSet::new();
-        lb.proxy_ids
-            .retain(|id| valid_prof_ids.contains(id) && seen_m.insert(id.clone()));
         if lb.proxy_ids.is_empty() {
             lb.enabled = false;
         }
@@ -935,5 +1168,43 @@ mod tests {
         assert!(validate_unique_profile_color(&profiles, "#2563eb", None).is_err());
         assert!(validate_unique_profile_color(&profiles, "#2563eb", Some("p1")).is_ok());
         assert!(validate_unique_profile_color(&profiles, "#0891b2", None).is_ok());
+    }
+
+    #[test]
+    fn auto_group_lb_created_when_more_than_two_and_tunnel_stays_strict() {
+        let mut cfg = XetunConfig::default();
+        let mut p1 = ProxyProfile::default();
+        p1.id = "px_1".into();
+        let mut p2 = ProxyProfile::default();
+        p2.id = "px_2".into();
+
+        // With 2 configs in Default group, no auto LB should be created
+        cfg.profiles = vec![p1.clone(), p2.clone()];
+        normalize_config(&mut cfg);
+        assert!(cfg.load_balancers.is_empty());
+
+        // With 3 configs (> 2), auto LB is created automatically for Default
+        let mut p3 = ProxyProfile::default();
+        p3.id = "px_3".into();
+        cfg.profiles.push(p3);
+        normalize_config(&mut cfg);
+        assert_eq!(cfg.load_balancers.len(), 1);
+        assert_eq!(cfg.load_balancers[0].id, "lb_auto_default");
+        assert!(cfg.load_balancers[0].auto_generated);
+        assert_eq!(cfg.load_balancers[0].proxy_ids.len(), 3);
+
+        // Renaming Default group updates auto LB name automatically
+        cfg.default_group_name = "Main".into();
+        normalize_config(&mut cfg);
+        assert!(cfg.load_balancers[0].name.contains("Main"));
+
+        // In Fixed (Tunnel) mode on a single proxy px_1, referenced_load_balancers MUST be empty!
+        cfg.mode = OperatingMode::Fixed;
+        cfg.active_proxy_id = "px_1".into();
+        assert!(cfg.referenced_load_balancers().is_empty());
+
+        // Only when Fixed (Tunnel) mode explicitly selects lb_auto_default does it activate!
+        cfg.active_proxy_id = "lb_auto_default".into();
+        assert_eq!(cfg.referenced_load_balancers().len(), 1);
     }
 }

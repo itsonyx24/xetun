@@ -23,6 +23,12 @@ const PROTO_LABELS = {
   https: 'HTTPS'
 };
 
+const STRATEGY_SHORT = {
+  round_robin: 'Round-Robin',
+  least_connections: 'Least-Conns',
+  urltest: 'URLTest'
+};
+
 const SKIN_LABELS = {
   manjaro: 'Manjaro',
   win11: 'Win 11',
@@ -46,18 +52,27 @@ let liveTelemetry = {
   total_download: 0,
   up_bytes_per_sec: 0,
   down_bytes_per_sec: 0,
-  active_outbounds: []
+  active_outbounds: [],
+  outbound_traffic: {}
 };
+
 let activePage = 'proxies';
-let activeGroupTab = 'all';
+let activeGroupTab = 'default'; // 'default', 'grp_...', 'sub_...', or '__lbs__'
 let activeActivityTab = 'connections';
 let latencyMap = new Map();
+let expandedLbIds = new Set();
+let groupSelectedIds = new Set();
+let crossSelectedIds = new Set();
+let crossNameTouched = false;
+let lbmSelectedIds = new Set();
+let lbmNameTouched = false;
+
 let sortField = null;
 let sortAsc = true;
 let editingProxyId = null;
 let editingLbId = null;
-let lbmSelectedIds = new Set();
 let portModalProxyId = null;
+let renameAction = null;
 let pendingImportJson = null;
 let appsCache = null;
 let prevRingCss = '';
@@ -87,7 +102,7 @@ async function api(path, opts = {}) {
 
 function formatBytes(bytes) {
   if (!bytes || bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
   let v = Number(bytes);
   let idx = 0;
   while (v >= 1024 && idx < units.length - 1) {
@@ -97,12 +112,87 @@ function formatBytes(bytes) {
   return `${v.toFixed(v >= 10 || idx === 0 ? 1 : 2)} ${units[idx]}`;
 }
 
+function formatTrafficPair(up, down) {
+  if ((!up || up <= 0) && (!down || down <= 0)) return '';
+  return `${formatBytes(up || 0)} ↑  ${formatBytes(down || 0)} ↓`;
+}
+
+function getProfileTraffic(pid) {
+  const pair = (liveTelemetry.outbound_traffic || {})[pid];
+  return pair ? [pair[0] || 0, pair[1] || 0] : [0, 0];
+}
+
+function getLbTraffic(lb) {
+  let up = 0;
+  let dn = 0;
+  for (const pid of lb.proxy_ids || []) {
+    const [u, d] = getProfileTraffic(pid);
+    up += u;
+    dn += d;
+  }
+  return [up, dn];
+}
+
 function protoLabel(proto) {
   return PROTO_LABELS[proto] || String(proto || '').toUpperCase();
 }
 
+function effectiveGroupId(p) {
+  if (p.subscription_id && p.subscription_id.trim()) return p.subscription_id;
+  if (p.group_id && p.group_id.trim()) return p.group_id;
+  return 'default';
+}
+
+function getOrderedGroups() {
+  if (!appState?.config) return [{ id: 'default', name: 'Default', kind: 'default' }];
+  const cfg = appState.config;
+  const list = [
+    { id: 'default', name: cfg.default_group_name || 'Default', kind: 'default' }
+  ];
+  for (const g of cfg.custom_groups || []) {
+    list.push({ id: g.id, name: g.name, kind: 'custom' });
+  }
+  for (const s of cfg.subscriptions || []) {
+    list.push({ id: s.id, name: s.name, kind: 'sub', sub: s });
+  }
+  return list;
+}
+
+function getGroupName(gid) {
+  if (!gid || gid === 'default') return appState?.config?.default_group_name || 'Default';
+  if (gid === 'cross') return 'Cross-Group';
+  const found = getOrderedGroups().find((g) => g.id === gid);
+  return found ? found.name : 'Default';
+}
+
+function suggestSmartLbName(ids) {
+  if (!appState?.config || ids.length === 0) return '';
+  const gids = [];
+  for (const id of ids) {
+    const p = appState.config.profiles.find((x) => x.id === id);
+    if (p) {
+      const g = effectiveGroupId(p);
+      if (!gids.includes(g)) gids.push(g);
+    }
+  }
+  const gnames = gids.map((g) => getGroupName(g));
+  if (gnames.length === 1) {
+    const existingCnt = (appState.config.load_balancers || []).filter(
+      (lb) => !lb.auto_generated && lb.group_id === gids[0]
+    ).length + 1;
+    return `LB · ${gnames[0]} #${existingCnt} (${ids.length})`;
+  }
+  if (gnames.length === 2) {
+    return `LB · ${gnames[0]} + ${gnames[1]} (${ids.length})`;
+  }
+  if (gnames.length > 2) {
+    return `LB · ${gnames[0]} + ${gnames[1]}+ (${ids.length})`;
+  }
+  return `Load Balancer (${ids.length})`;
+}
+
 function closeAllHeaderMenus(exceptId = null) {
-  ['dd-mode-menu', 'dd-tools-menu'].forEach((id) => {
+  ['dd-tunnel-menu', 'dd-tools-menu'].forEach((id) => {
     if (id !== exceptId) $(id)?.classList.add('hidden');
   });
 }
@@ -169,8 +259,8 @@ function buildRingCss(colors) {
   return `conic-gradient(from 0deg, ${stops.join(', ')})`;
 }
 
-// Ultra-lightweight real-time outer ring & live flow updater (<0.05ms DOM touch)
-function updateLiveRingAndStatus() {
+// Fast, zero-reflow real-time updater for Ring Colors, Active Rows & Traffic Counters
+function updateLiveTelemetryDom() {
   if (!appState) return;
   const { config, last_error } = appState;
   const lbs = config.load_balancers || [];
@@ -180,9 +270,13 @@ function updateLiveRingAndStatus() {
   let outerColors = ['#3f3f46'];
   let innerColor = '#52525b';
   let statusText = 'Direct (Off)';
-  let modeShort = 'Direct';
   const activeOutbounds = liveTelemetry.active_outbounds || [];
   const activeProfileIds = new Set();
+
+  $('mp-direct').className = `mode-pill${config.mode === 'direct' ? ' active-direct' : ''}`;
+  $('mp-autoswitch').className = `mode-pill${config.mode === 'auto_switch' ? ' active-auto' : ''}`;
+  $('mp-tunnel').className = `mode-pill${config.mode === 'fixed' ? ' active-tunnel' : ''}`;
+  $('chk-autoswitch-tun').checked = Boolean(config.auto_switch_tun);
 
   if (config.mode === 'auto_switch') {
     innerColor = last_error ? '#f59e0b' : '#10b981';
@@ -206,7 +300,7 @@ function updateLiveRingAndStatus() {
     }
 
     outerColors = flowColors.length > 0 ? flowColors : ['#dc2626'];
-    modeShort = config.auto_switch_tun ? 'Auto-Switch (TUN)' : 'Auto-Switch (Sys)';
+    $('mp-tunnel-label').textContent = 'Tunnel ▾';
     const baseMode = config.auto_switch_tun ? 'Auto-Switch (TUN)' : 'Auto-Switch (SysProxy)';
     statusText = flowNames.length > 0
       ? `${baseMode} · Live: ${flowNames.slice(0, 3).join(' + ')}`
@@ -215,37 +309,55 @@ function updateLiveRingAndStatus() {
     innerColor = last_error ? '#f59e0b' : '#10b981';
     if (activeLb) {
       outerColors = [activeLb.color];
-      modeShort = `Tunnel: ⚡ ${activeLb.name}`;
-      statusText = `Tunnel (TUN) → ⚡ ${activeLb.name} (${activeLb.proxy_ids.length} nodes)`;
+      $('mp-tunnel-label').textContent = `Tunnel: ⚡ ${activeLb.name} ▾`;
+      statusText = `[LB] ⚡ ${activeLb.name} (${activeLb.proxy_ids.length} nodes)`;
       for (const tag of activeOutbounds) {
         if (config.profiles.some((x) => x.id === tag)) activeProfileIds.add(tag);
       }
     } else if (activeProxy) {
       outerColors = [activeProxy.color];
-      modeShort = `Tunnel: ${activeProxy.name}`;
-      statusText = `Tunnel (TUN) → ${activeProxy.name}`;
+      $('mp-tunnel-label').textContent = `Tunnel: ${activeProxy.name} ▾`;
+      statusText = `[${getGroupName(effectiveGroupId(activeProxy))}] ${activeProxy.name}`;
       if (activeOutbounds.includes(activeProxy.id)) activeProfileIds.add(activeProxy.id);
     }
+  } else {
+    $('mp-tunnel-label').textContent = 'Tunnel ▾';
   }
 
   const ringCss = buildRingCss(outerColors);
   if (ringCss !== prevRingCss) {
     prevRingCss = ringCss;
     $('tray-preview').style.background = ringCss;
-    $('dd-mode-dot').style.background = outerColors[0] || '#52525b';
     $('footer-dot').style.background = outerColors[0] || '#52525b';
   }
   $('tray-preview-inner').style.background = innerColor;
-  $('dd-mode-label').textContent = modeShort;
   $('footer-status').textContent = statusText;
 
+  // Update live row active-flow borders
   const sig = `${config.mode}|${[...activeProfileIds].join(',')}`;
   if (sig !== prevActiveSig) {
     prevActiveSig = sig;
-    document.querySelectorAll('#proxies-tbody tr[data-pid]').forEach((tr) => {
+    document.querySelectorAll('tr[data-pid]').forEach((tr) => {
       tr.classList.toggle('live-flow-row', activeProfileIds.has(tr.getAttribute('data-pid')));
     });
   }
+
+  // Update visible per-proxy & per-LB Traffic cells without rebuilding table
+  document.querySelectorAll('[data-traffic-pid]').forEach((td) => {
+    const pid = td.getAttribute('data-traffic-pid');
+    const [u, d] = getProfileTraffic(pid);
+    const txt = formatTrafficPair(u, d);
+    if (td.textContent !== txt) td.textContent = txt;
+  });
+  document.querySelectorAll('[data-traffic-lbid]').forEach((td) => {
+    const lbid = td.getAttribute('data-traffic-lbid');
+    const lb = lbs.find((x) => x.id === lbid);
+    if (lb) {
+      const [u, d] = getLbTraffic(lb);
+      const txt = formatTrafficPair(u, d);
+      if (td.textContent !== txt) td.textContent = txt;
+    }
+  });
 }
 
 async function refreshState() {
@@ -268,8 +380,9 @@ function renderAll() {
   const { config, last_error, system_prefers_dark, desktop_shortcut_exists, whitedns_desktop_available } = appState;
   applyAppearance(config, system_prefers_dark);
 
+  const groups = getOrderedGroups();
   $('cnt-proxies').textContent = String(config.profiles.length);
-  $('cnt-subs').textContent = String((config.subscriptions || []).length);
+  $('cnt-groups').textContent = String(groups.length);
   $('cnt-rules').textContent = String(config.rules.length);
   $('cnt-logs').textContent = String(logs.length);
 
@@ -290,9 +403,14 @@ function renderAll() {
     errEl.classList.add('hidden');
   }
 
+  // Clean stale selections
+  const validPids = new Set(config.profiles.map((p) => p.id));
+  groupSelectedIds.forEach((id) => { if (!validPids.has(id)) groupSelectedIds.delete(id); });
+  crossSelectedIds.forEach((id) => { if (!validPids.has(id)) crossSelectedIds.delete(id); });
+
   prevRingCss = '';
   prevActiveSig = '';
-  renderModeMenu(config);
+  renderTunnelMenu(config);
   renderTestTargetSelectors();
 
   const dedicatedCount = config.profiles.filter((p) => p.local_port_enabled && p.local_port).length;
@@ -303,35 +421,22 @@ function renderAll() {
 
   renderFooterTraffic();
   renderGroupTabs();
-  renderGroupStrips();
-  renderProxyTable();
-  updateLiveRingAndStatus();
+  renderCurrentProxiesView();
+  updateLiveTelemetryDom();
   renderRules();
   renderConnections();
   renderCoreLogs();
-  renderSubsModalList();
+  renderGroupsModalList();
   renderTargetsModalList();
   renderSettings();
 }
 
-function renderModeMenu(config) {
-  const isDirect = config.mode === 'direct';
-  const isAutoSys = config.mode === 'auto_switch' && !config.auto_switch_tun;
-  const isAutoTun = config.mode === 'auto_switch' && config.auto_switch_tun;
-
-  $('mi-mode-direct').classList.toggle('active', isDirect);
-  $('chk-mi-direct').textContent = isDirect ? '✓' : '';
-
-  $('mi-mode-auto-sys').classList.toggle('active', isAutoSys);
-  $('chk-mi-auto-sys').textContent = isAutoSys ? '✓' : '';
-
-  $('mi-mode-auto-tun').classList.toggle('active', isAutoTun);
-  $('chk-mi-auto-tun').textContent = isAutoTun ? '✓' : '';
-
+function renderTunnelMenu(config) {
   const enabledLbs = (config.load_balancers || []).filter((lb) => lb.enabled && lb.proxy_ids.length > 0);
   const lbSec = $('dd-lb-section');
   const lbList = $('dd-tunnel-lbs');
   lbList.innerHTML = '';
+
   if (enabledLbs.length > 0) {
     lbSec.classList.remove('hidden');
     for (const lb of enabledLbs) {
@@ -343,13 +448,7 @@ function renderModeMenu(config) {
       btn.querySelector('.pname').textContent = `⚡ ${lb.name}`;
       btn.onclick = async () => {
         closeAllHeaderMenus();
-        try {
-          const res = await api('/api/mode', { method: 'POST', body: { mode: 'fixed', active_proxy_id: lb.id } });
-          if (res.error) showToast(res.error);
-        } catch (e) {
-          showToast(e.message);
-        }
-        await refreshState();
+        await activateTunnelTarget(lb.id);
       };
       lbList.appendChild(btn);
     }
@@ -370,16 +469,28 @@ function renderModeMenu(config) {
     btn.querySelector('.pname').textContent = p.name;
     btn.onclick = async () => {
       closeAllHeaderMenus();
-      try {
-        const res = await api('/api/mode', { method: 'POST', body: { mode: 'fixed', active_proxy_id: p.id } });
-        if (res.error) showToast(res.error);
-      } catch (e) {
-        showToast(e.message);
-      }
-      await refreshState();
+      await activateTunnelTarget(p.id);
     };
     list.appendChild(btn);
   }
+}
+
+async function activateTunnelTarget(targetId) {
+  try {
+    const isAlreadyActive = appState.config.mode === 'fixed' && appState.config.active_proxy_id === targetId;
+    if (isAlreadyActive) {
+      await api('/api/mode', { method: 'POST', body: { mode: 'direct' } });
+    } else {
+      const res = await api('/api/mode', {
+        method: 'POST',
+        body: { mode: 'fixed', active_proxy_id: targetId }
+      });
+      if (res.error) showToast(res.error);
+    }
+  } catch (e) {
+    showToast(e.message);
+  }
+  await refreshState();
 }
 
 function renderTestTargetSelectors() {
@@ -403,81 +514,91 @@ function renderFooterTraffic() {
   const upSpeed = formatBytes(liveTelemetry.up_bytes_per_sec || 0);
   const dnTot = formatBytes(liveTelemetry.total_download || 0);
   const upTot = formatBytes(liveTelemetry.total_upload || 0);
-  $('footer-traffic').textContent = `↓ ${dnSpeed}/s  ↑ ${upSpeed}/s   |   Session: ↓ ${dnTot}  ↑ ${upTot}`;
+  $('footer-traffic').textContent = `Proxy / Direct: ↑ ${upSpeed}/s  ↓ ${dnSpeed}/s   |   Session: ↑ ${upTot}  ↓ ${dnTot}`;
 }
 
+// ==========================================================================
+// GROUP TABS & STANDARD GROUP VIEW (With Row #1 Auto-LB + Expandable LBs!)
+// ==========================================================================
 function renderGroupTabs() {
-  const subs = appState.config.subscriptions || [];
+  const groups = getOrderedGroups();
   const lbs = appState.config.load_balancers || [];
 
-  const isValid =
-    activeGroupTab === 'all' ||
-    activeGroupTab === 'manual' ||
-    subs.some((s) => s.id === activeGroupTab) ||
-    lbs.some((lb) => lb.id === activeGroupTab);
-  if (!isValid) activeGroupTab = 'all';
+  const validIds = new Set([...groups.map((g) => g.id), '__lbs__']);
+  if (!validIds.has(activeGroupTab)) activeGroupTab = 'default';
 
   const tabsEl = $('group-tabs');
   tabsEl.innerHTML = '';
 
-  const defs = [
-    { id: 'all', label: `All (${appState.config.profiles.length})`, kind: 'std' },
-    { id: 'manual', label: 'Manual', kind: 'std' },
-    ...subs.map((s) => ({ id: s.id, label: s.name, kind: 'sub' })),
-    ...lbs.map((lb) => ({
-      id: lb.id,
-      label: `⚡ ${lb.name} (${lb.proxy_ids.length})`,
-      color: lb.color,
-      enabled: lb.enabled,
-      kind: 'lb'
-    }))
-  ];
-
-  for (const d of defs) {
+  for (const g of groups) {
+    const count = appState.config.profiles.filter((p) => effectiveGroupId(p) === g.id).length;
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = `group-tab${d.kind === 'lb' ? ' lb-tab' : ''}${activeGroupTab === d.id ? ' active' : ''}`;
-    if (d.kind === 'lb') {
-      const dot = document.createElement('span');
-      dot.className = 'dot';
-      dot.style.background = d.enabled ? d.color : '#52525b';
-      dot.style.width = '8px';
-      dot.style.height = '8px';
-      btn.appendChild(dot);
-    }
-    btn.appendChild(document.createTextNode(d.label));
+    btn.className = `group-tab${activeGroupTab === g.id ? ' active' : ''}`;
+    btn.textContent = `${g.name} (${count})`;
+    btn.title = 'Click to open group · Double-click to rename';
     btn.onclick = () => {
-      activeGroupTab = d.id;
-      renderGroupTabs();
-      renderGroupStrips();
-      renderProxyTable();
-      prevActiveSig = '';
-      updateLiveRingAndStatus();
+      if (activeGroupTab !== g.id) {
+        activeGroupTab = g.id;
+        groupSelectedIds.clear();
+        renderGroupTabs();
+        renderCurrentProxiesView();
+        prevActiveSig = '';
+        updateLiveTelemetryDom();
+      }
     };
+    btn.ondblclick = () => openRenameGroupModal(g.id, g.name);
     tabsEl.appendChild(btn);
   }
 
-  const addLbBtn = document.createElement('button');
-  addLbBtn.type = 'button';
-  addLbBtn.className = 'group-tab group-tab-add';
-  addLbBtn.title = 'Create a new Load Balancer group';
-  addLbBtn.textContent = '+ LB Group';
-  addLbBtn.onclick = () => openLbModal(null);
-  tabsEl.appendChild(addLbBtn);
+  // Dedicated "⚡ Load Balancers" Tab
+  const lbTab = document.createElement('button');
+  lbTab.type = 'button';
+  lbTab.className = `group-tab lb-hub-tab${activeGroupTab === '__lbs__' ? ' active' : ''}`;
+  lbTab.textContent = `⚡ Load Balancers (${lbs.length})`;
+  lbTab.onclick = () => {
+    activeGroupTab = '__lbs__';
+    renderGroupTabs();
+    renderCurrentProxiesView();
+    prevActiveSig = '';
+    updateLiveTelemetryDom();
+  };
+  tabsEl.appendChild(lbTab);
+
+  // Quick "+" Tab to create group / subscription
+  const plusTab = document.createElement('button');
+  plusTab.type = 'button';
+  plusTab.className = 'group-tab';
+  plusTab.style.padding = '0 10px';
+  plusTab.title = 'Add Group or Subscription';
+  plusTab.textContent = '+';
+  plusTab.onclick = () => $('groups-modal').classList.remove('hidden');
+  tabsEl.appendChild(plusTab);
 }
 
-function renderGroupStrips() {
-  const subs = appState.config.subscriptions || [];
-  const lbs = appState.config.load_balancers || [];
-  const sub = subs.find((s) => s.id === activeGroupTab);
-  const lb = lbs.find((x) => x.id === activeGroupTab);
+function renderCurrentProxiesView() {
+  const isLbHub = activeGroupTab === '__lbs__';
+  $('standard-group-view').classList.toggle('hidden', isLbHub);
+  $('lb-hub-view').classList.toggle('hidden', !isLbHub);
 
-  // 1. Subscription Strip
-  const subStrip = $('sub-strip');
-  if (sub) {
-    subStrip.classList.remove('hidden');
-    $('sub-strip-name').textContent = sub.name;
+  if (isLbHub) {
+    renderLbHubView();
+  } else {
+    renderStandardGroupInfoStrip();
+    renderStandardGroupTable();
+  }
+}
 
+function renderStandardGroupInfoStrip() {
+  const groups = getOrderedGroups();
+  const cur = groups.find((g) => g.id === activeGroupTab) || groups[0];
+  $('gis-name').textContent = cur.name;
+  $('btn-rename-current-group').onclick = () => openRenameGroupModal(cur.id, cur.name);
+
+  const subMeta = $('gis-sub-meta');
+  if (cur.kind === 'sub' && cur.sub) {
+    const sub = cur.sub;
+    subMeta.classList.remove('hidden');
     const used = (sub.upload_bytes || 0) + (sub.download_bytes || 0);
     const barWrap = $('sub-strip-bar-wrap');
     if (sub.total_bytes && sub.total_bytes > 0) {
@@ -487,7 +608,7 @@ function renderGroupStrips() {
       $('sub-strip-usage').textContent = `${formatBytes(used)} / ${formatBytes(sub.total_bytes)} · ${pct.toFixed(0)}%`;
     } else {
       barWrap.classList.add('hidden');
-      $('sub-strip-usage').textContent = used > 0 ? `Used: ${formatBytes(used)}` : 'Traffic: N/A';
+      $('sub-strip-usage').textContent = used > 0 ? `Used: ${formatBytes(used)}` : 'Subscription';
     }
 
     if (sub.expire_timestamp) {
@@ -499,21 +620,6 @@ function renderGroupStrips() {
       $('sub-strip-expire').textContent = 'Unlimited';
     }
 
-    $('sub-strip-interval').value = String(sub.auto_update_hours ?? 0);
-    $('sub-strip-interval').onchange = async () => {
-      await api('/api/subscriptions', {
-        method: 'POST',
-        body: {
-          id: sub.id,
-          name: sub.name,
-          url: sub.url,
-          auto_update_hours: Number($('sub-strip-interval').value)
-        }
-      });
-      showToast('Auto-update interval saved');
-      await refreshState();
-    };
-
     $('sub-strip-refresh').onclick = async () => {
       $('sub-strip-refresh').disabled = true;
       const res = await api(`/api/subscriptions/${sub.id}/refresh`, { method: 'POST' });
@@ -521,119 +627,186 @@ function renderGroupStrips() {
       showToast(res.ok ? `Updated (${res.nodes_count} nodes)` : res.error || 'Update failed');
       await refreshState();
     };
-
-    $('sub-strip-delete').onclick = async () => {
-      await api(`/api/subscriptions/${sub.id}`, { method: 'DELETE' });
-      activeGroupTab = 'all';
-      showToast('Subscription deleted');
-      await refreshState();
-    };
   } else {
-    subStrip.classList.add('hidden');
+    subMeta.classList.add('hidden');
   }
 
-  // 2. Load Balancer Group Strip
-  const lbStrip = $('lb-strip');
-  if (lb) {
-    lbStrip.classList.remove('hidden');
-    $('lb-strip-enabled').checked = Boolean(lb.enabled);
-    $('lb-strip-dot').style.background = lb.color;
-    $('lb-strip-name').textContent = `⚡ ${lb.name}`;
-    $('lb-strip-count').textContent = `${lb.proxy_ids.length} nodes`;
-    $('lb-strip-strategy').value = lb.strategy || 'round_robin';
-
-    const isTunActive = appState.config.mode === 'fixed' && appState.config.active_proxy_id === lb.id;
-    const tunBtn = $('lb-strip-tunnel');
-    tunBtn.className = isTunActive ? 'btn btn-primary btn-sm' : 'btn btn-sm';
-    tunBtn.textContent = isTunActive ? 'Tunnel ●' : 'Activate Tunnel';
-
-    $('lb-strip-enabled').onchange = async () => {
-      await api('/api/load-balancers', {
-        method: 'POST',
-        body: {
-          id: lb.id,
-          name: lb.name,
-          color: lb.color,
-          enabled: $('lb-strip-enabled').checked,
-          strategy: lb.strategy,
-          proxy_ids: lb.proxy_ids
-        }
-      });
-      showToast($('lb-strip-enabled').checked ? `${lb.name} enabled` : `${lb.name} paused`);
-      await refreshState();
-    };
-
-    $('lb-strip-strategy').onchange = async () => {
-      await api('/api/load-balancers', {
-        method: 'POST',
-        body: {
-          id: lb.id,
-          name: lb.name,
-          color: lb.color,
-          enabled: lb.enabled,
-          strategy: $('lb-strip-strategy').value,
-          proxy_ids: lb.proxy_ids
-        }
-      });
-      showToast('Balancing strategy updated');
-      await refreshState();
-    };
-
-    $('lb-strip-edit').onclick = () => openLbModal(lb);
-
-    tunBtn.onclick = async () => {
-      try {
-        if (isTunActive) {
-          await api('/api/mode', { method: 'POST', body: { mode: 'direct' } });
-        } else {
-          const res = await api('/api/load-balancers', {
-            method: 'POST',
-            body: {
-              id: lb.id,
-              name: lb.name,
-              color: lb.color,
-              enabled: true,
-              strategy: lb.strategy,
-              proxy_ids: lb.proxy_ids,
-              activate_tunnel: true
-            }
-          });
-          if (res.error) showToast(res.error);
-          else showToast(`⚡ Tunneling via ${lb.name}`);
-        }
-      } catch (e) {
-        showToast(e.message);
-      }
-      await refreshState();
-    };
-
-    $('lb-strip-delete').onclick = async () => {
-      await api(`/api/load-balancers/${encodeURIComponent(lb.id)}`, { method: 'DELETE' });
-      activeGroupTab = 'all';
-      showToast(`Deleted Load Balancer "${lb.name}"`);
-      await refreshState();
-    };
-  } else {
-    lbStrip.classList.add('hidden');
-  }
+  updateGroupSelectionButtonLabel();
 }
 
-function getVisibleProxies() {
-  const q = $('proxy-filter').value.trim().toLowerCase();
-  const lbs = appState.config.load_balancers || [];
-  const activeLb = lbs.find((x) => x.id === activeGroupTab);
+function updateGroupSelectionButtonLabel() {
+  const n = groupSelectedIds.size;
+  $('lbl-lb-selection').textContent =
+    n > 0 ? `⚡ + Load Balance Selected (${n})` : '⚡ + New Load Balance';
+}
 
-  let baseList = appState.config.profiles;
-  if (activeLb) {
-    const profMap = new Map(appState.config.profiles.map((p) => [p.id, p]));
-    baseList = activeLb.proxy_ids.map((id) => profMap.get(id)).filter(Boolean);
-  } else if (activeGroupTab === 'manual') {
-    baseList = baseList.filter((p) => !p.subscription_id);
-  } else if (activeGroupTab !== 'all') {
-    baseList = baseList.filter((p) => p.subscription_id === activeGroupTab);
+function getLbBestLatency(lb) {
+  let best = null;
+  let anyPending = false;
+  for (const pid of lb.proxy_ids || []) {
+    const lat = latencyMap.get(pid);
+    if (lat?.pending) anyPending = true;
+    if (lat?.ok && (best === null || lat.delay_ms < best)) {
+      best = lat.delay_ms;
+    }
   }
+  return { best, anyPending };
+}
 
-  const filtered = baseList.filter((p) => {
+async function testLoadBalancerMembers(lb) {
+  const targetId = $('test-target-select').value;
+  for (const pid of lb.proxy_ids) {
+    latencyMap.set(pid, { pending: true });
+  }
+  renderCurrentProxiesView();
+  await Promise.all(
+    lb.proxy_ids.map(async (pid) => {
+      try {
+        const res = await api(`/api/profiles/${pid}/test`, {
+          method: 'POST',
+          body: { target_id: targetId }
+        });
+        latencyMap.set(pid, res);
+      } catch (e) {
+        latencyMap.set(pid, { ok: false, error: e.message });
+      }
+      renderCurrentProxiesView();
+    })
+  );
+}
+
+function appendExpandedLbMemberRows(tbody, lb, colCount, showGroupBadge) {
+  const profMap = new Map(appState.config.profiles.map((p) => [p.id, p]));
+  lb.proxy_ids.forEach((pid, mIdx) => {
+    const p = profMap.get(pid);
+    if (!p) return;
+    const subTr = document.createElement('tr');
+    subTr.className = 'lb-sub-row';
+    subTr.setAttribute('data-pid', p.id);
+    subTr.style.setProperty('--row-color', p.color);
+
+    if (colCount === 8 && !showGroupBadge) {
+      // Standard Group Table (8 cols: chk, #, Type, Address, Name, Latency, Traffic, Actions)
+      const tdEmpty = document.createElement('td');
+      const tdIdx = document.createElement('td');
+      tdIdx.innerHTML = `<span class="idx-cell"><span class="muted-inline">↳</span><span class="dot" style="background:${p.color}"></span><span class="mono">${mIdx + 1}</span></span>`;
+
+      const tdType = document.createElement('td');
+      tdType.innerHTML = `<span class="proto-tag">${protoLabel(p.protocol)}</span>`;
+
+      const tdAddr = document.createElement('td');
+      tdAddr.className = 'mono';
+      tdAddr.textContent = p.protocol === 'white_dns' ? (p.wdns_domains || p.server) : `${p.server}:${p.port}`;
+
+      const tdName = document.createElement('td');
+      const gname = getGroupName(effectiveGroupId(p));
+      tdName.innerHTML = `<span class="grp-badge" style="margin-right:6px"></span><span class="mname"></span>`;
+      tdName.querySelector('.grp-badge').textContent = gname;
+      tdName.querySelector('.mname').textContent = p.name;
+
+      const tdLat = document.createElement('td');
+      tdLat.className = 'latency-cell mono';
+      const lat = latencyMap.get(p.id);
+      if (lat?.ok) {
+        tdLat.classList.add(lat.delay_ms < 260 ? 'lat-fast' : 'lat-good');
+        tdLat.textContent = `${lat.delay_ms} ms`;
+      } else {
+        tdLat.classList.add('lat-idle');
+        tdLat.textContent = lat?.pending ? '...' : 'Test';
+      }
+      tdLat.onclick = (ev) => { ev.stopPropagation(); testSingleProxy(p.id); };
+
+      const tdTraf = document.createElement('td');
+      tdTraf.className = 'mono';
+      tdTraf.setAttribute('data-traffic-pid', p.id);
+      const [u, d] = getProfileTraffic(p.id);
+      tdTraf.textContent = formatTrafficPair(u, d);
+
+      const tdAct = document.createElement('td');
+      if (!lb.auto_generated && lb.proxy_ids.length > 1) {
+        const btnRem = document.createElement('button');
+        btnRem.className = 'btn btn-danger btn-table';
+        btnRem.textContent = 'Remove';
+        btnRem.onclick = async (ev) => {
+          ev.stopPropagation();
+          const nextIds = lb.proxy_ids.filter((id) => id !== p.id);
+          await api('/api/load-balancers', {
+            method: 'POST',
+            body: { id: lb.id, proxy_ids: nextIds }
+          });
+          await refreshState();
+        };
+        tdAct.appendChild(btnRem);
+      }
+
+      subTr.append(tdEmpty, tdIdx, tdType, tdAddr, tdName, tdLat, tdTraf, tdAct);
+    } else {
+      // All-LBs Hub Table (8 cols: #, Scope, Strategy/Type, Name, Addr/Members, Latency, Traffic, Actions)
+      const tdIdx = document.createElement('td');
+      tdIdx.innerHTML = `<span class="idx-cell"><span class="muted-inline">↳</span><span class="dot" style="background:${p.color}"></span><span class="mono">${mIdx + 1}</span></span>`;
+
+      const tdGrp = document.createElement('td');
+      const gb = document.createElement('span');
+      gb.className = 'grp-badge';
+      gb.textContent = getGroupName(effectiveGroupId(p));
+      tdGrp.appendChild(gb);
+
+      const tdType = document.createElement('td');
+      tdType.innerHTML = `<span class="proto-tag">${protoLabel(p.protocol)}</span>`;
+
+      const tdName = document.createElement('td');
+      tdName.textContent = p.name;
+
+      const tdAddr = document.createElement('td');
+      tdAddr.className = 'mono';
+      tdAddr.textContent = p.protocol === 'white_dns' ? (p.wdns_domains || p.server) : `${p.server}:${p.port}`;
+
+      const tdLat = document.createElement('td');
+      tdLat.className = 'latency-cell mono';
+      const lat = latencyMap.get(p.id);
+      if (lat?.ok) {
+        tdLat.classList.add(lat.delay_ms < 260 ? 'lat-fast' : 'lat-good');
+        tdLat.textContent = `${lat.delay_ms} ms`;
+      } else {
+        tdLat.classList.add('lat-idle');
+        tdLat.textContent = lat?.pending ? '...' : 'Test';
+      }
+      tdLat.onclick = (ev) => { ev.stopPropagation(); testSingleProxy(p.id); };
+
+      const tdTraf = document.createElement('td');
+      tdTraf.className = 'mono';
+      tdTraf.setAttribute('data-traffic-pid', p.id);
+      const [u, d] = getProfileTraffic(p.id);
+      tdTraf.textContent = formatTrafficPair(u, d);
+
+      const tdAct = document.createElement('td');
+      if (!lb.auto_generated && lb.proxy_ids.length > 1) {
+        const btnRem = document.createElement('button');
+        btnRem.className = 'btn btn-danger btn-table';
+        btnRem.textContent = 'Remove';
+        btnRem.onclick = async (ev) => {
+          ev.stopPropagation();
+          const nextIds = lb.proxy_ids.filter((id) => id !== p.id);
+          await api('/api/load-balancers', {
+            method: 'POST',
+            body: { id: lb.id, proxy_ids: nextIds }
+          });
+          await refreshState();
+        };
+        tdAct.appendChild(btnRem);
+      }
+
+      subTr.append(tdIdx, tdGrp, tdType, tdName, tdAddr, tdLat, tdTraf, tdAct);
+    }
+
+    tbody.appendChild(subTr);
+  });
+}
+
+function getGroupProxies(gid) {
+  const q = $('proxy-filter').value.trim().toLowerCase();
+  const list = appState.config.profiles.filter((p) => {
+    if (effectiveGroupId(p) !== gid) return false;
     if (q && !`${p.name} ${p.server}:${p.port} ${p.protocol} ${p.wdns_domains || ''}`.toLowerCase().includes(q)) {
       return false;
     }
@@ -641,53 +814,190 @@ function getVisibleProxies() {
   });
 
   if (sortField) {
-    filtered.sort((a, b) => {
+    list.sort((a, b) => {
       let cmp = 0;
-      if (sortField === 'name') {
-        cmp = a.name.localeCompare(b.name);
-      } else if (sortField === 'protocol') {
-        cmp = a.protocol.localeCompare(b.protocol);
-      } else if (sortField === 'latency') {
+      if (sortField === 'name') cmp = a.name.localeCompare(b.name);
+      else if (sortField === 'protocol') cmp = a.protocol.localeCompare(b.protocol);
+      else if (sortField === 'latency') {
         const la = latencyMap.get(a.id);
         const lb = latencyMap.get(b.id);
-        const va = la?.ok ? la.delay_ms : 999999;
-        const vb = lb?.ok ? lb.delay_ms : 999999;
-        cmp = va - vb;
+        cmp = (la?.ok ? la.delay_ms : 999999) - (lb?.ok ? lb.delay_ms : 999999);
       }
       return sortAsc ? cmp : -cmp;
     });
   }
-
-  return filtered;
+  return list;
 }
 
-function renderProxyTable() {
+function renderStandardGroupTable() {
   const { config } = appState;
   const tbody = $('proxies-tbody');
   tbody.innerHTML = '';
 
-  const activeLb = (config.load_balancers || []).find((x) => x.id === activeGroupTab);
-  const visible = getVisibleProxies();
+  const q = $('proxy-filter').value.trim().toLowerCase();
+  const groupLbs = (config.load_balancers || [])
+    .filter((lb) => lb.group_id === activeGroupTab)
+    .filter((lb) => !q || lb.name.toLowerCase().includes(q) || 'load balance'.includes(q))
+    .sort((a, b) => (b.auto_generated ? 1 : 0) - (a.auto_generated ? 1 : 0));
 
-  if (visible.length === 0) {
+  const proxies = getGroupProxies(activeGroupTab);
+  const allGroupProfileIds = proxies.map((p) => p.id);
+  $('chk-select-all-group').checked =
+    allGroupProfileIds.length > 0 && allGroupProfileIds.every((id) => groupSelectedIds.has(id));
+
+  if (groupLbs.length === 0 && proxies.length === 0) {
     const tr = document.createElement('tr');
-    const msg = activeLb
-      ? 'No configs in this Load Balancer group yet. Click "Edit Group / Members" above.'
-      : 'No configs in this view. Click "+ Add Config", "Import URI", or "Subscriptions".';
-    tr.innerHTML = `<td colspan="6" style="text-align:center; padding:34px; color:var(--text-muted)">${msg}</td>`;
+    tr.innerHTML = `<td colspan="8" style="text-align:center; padding:34px; color:var(--text-muted)">No configs in this group yet. Click "+ Add Config" or "Import URI" above.</td>`;
     tbody.appendChild(tr);
     return;
   }
 
-  visible.forEach((p, idx) => {
-    const isTunnelActive = config.mode === 'fixed' && config.active_proxy_id === p.id;
+  let rowNum = 1;
+
+  // 1. Render Group Load Balancer Virtual Proxy Rows FIRST (Row #1 = Auto-LB if > 2 configs, then manual LBs!)
+  for (const lb of groupLbs) {
+    const isTunActive = config.mode === 'fixed' && config.active_proxy_id === lb.id;
+    const isExpanded = expandedLbIds.has(lb.id);
+    const tr = document.createElement('tr');
+    tr.className = `lb-proxy-row${isTunActive ? ' active-row' : ''}`;
+    tr.title = 'Click row to show/hide member configs · Double-click to Tunnel';
+    tr.onclick = (ev) => {
+      if (ev.target.closest('button, input, select')) return;
+      if (isExpanded) expandedLbIds.delete(lb.id);
+      else expandedLbIds.add(lb.id);
+      renderStandardGroupTable();
+    };
+    tr.ondblclick = (ev) => {
+      if (ev.target.closest('button, input, select')) return;
+      activateTunnelTarget(lb.id);
+    };
+
+    const tdChk = document.createElement('td');
+    tdChk.style.textAlign = 'center';
+    tdChk.innerHTML = `<span class="lb-expand-caret">${isExpanded ? '▾' : '▸'}</span>`;
+
+    const tdIdx = document.createElement('td');
+    tdIdx.innerHTML = `<span class="idx-cell"><span class="dot" style="background:${lb.color}"></span><span class="mono">${isTunActive ? '✓' : rowNum++}</span></span>`;
+
+    const tdType = document.createElement('td');
+    tdType.innerHTML = `<span class="proto-tag proto-lb">${lb.auto_generated ? '⚡ Auto LB' : '⚡ Load Balance'}</span>`;
+
+    const tdAddr = document.createElement('td');
+    tdAddr.className = 'mono';
+    tdAddr.textContent = `${lb.proxy_ids.length} configs · ${STRATEGY_SHORT[lb.strategy] || lb.strategy}`;
+
+    const tdName = document.createElement('td');
+    tdName.className = 'name-cell';
+    const nameWrap = document.createElement('div');
+    nameWrap.style.cssText = 'display:flex; align-items:center; gap:6px;';
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = lb.name;
+    const btnRen = document.createElement('button');
+    btnRen.type = 'button';
+    btnRen.className = 'btn btn-ghost btn-table';
+    btnRen.textContent = '✎';
+    btnRen.title = 'Rename Load Balancer';
+    btnRen.onclick = (ev) => {
+      ev.stopPropagation();
+      openRenameLbModal(lb);
+    };
+    nameWrap.append(nameSpan, btnRen);
+    tdName.appendChild(nameWrap);
+
+    const tdLat = document.createElement('td');
+    tdLat.className = 'latency-cell mono';
+    const { best, anyPending } = getLbBestLatency(lb);
+    if (anyPending) {
+      tdLat.classList.add('lat-idle');
+      tdLat.textContent = '...';
+    } else if (best !== null) {
+      tdLat.classList.add(best < 260 ? 'lat-fast' : 'lat-good');
+      tdLat.textContent = `${best} ms`;
+    } else {
+      tdLat.classList.add('lat-idle');
+      tdLat.textContent = 'Test';
+    }
+    tdLat.onclick = (ev) => {
+      ev.stopPropagation();
+      testLoadBalancerMembers(lb);
+    };
+
+    const tdTraf = document.createElement('td');
+    tdTraf.className = 'mono';
+    tdTraf.setAttribute('data-traffic-lbid', lb.id);
+    const [lu, ld] = getLbTraffic(lb);
+    tdTraf.textContent = formatTrafficPair(lu, ld);
+
+    const tdAct = document.createElement('td');
+    const actWrap = document.createElement('div');
+    actWrap.className = 'row-actions';
+
+    const btnTun = document.createElement('button');
+    btnTun.className = isTunActive ? 'btn btn-primary btn-table' : 'btn btn-table';
+    btnTun.textContent = isTunActive ? 'Tunnel ●' : 'Tunnel';
+    btnTun.onclick = (ev) => {
+      ev.stopPropagation();
+      activateTunnelTarget(lb.id);
+    };
+
+    const btnEdit = document.createElement('button');
+    btnEdit.className = 'btn btn-table';
+    btnEdit.textContent = 'Edit';
+    btnEdit.onclick = (ev) => {
+      ev.stopPropagation();
+      openLbModal(lb);
+    };
+
+    actWrap.append(btnTun, btnEdit);
+
+    if (!lb.auto_generated) {
+      const btnDel = document.createElement('button');
+      btnDel.className = 'btn btn-danger btn-table';
+      btnDel.textContent = '✕';
+      btnDel.onclick = async (ev) => {
+        ev.stopPropagation();
+        await api(`/api/load-balancers/${encodeURIComponent(lb.id)}`, { method: 'DELETE' });
+        await refreshState();
+      };
+      actWrap.appendChild(btnDel);
+    }
+
+    tdAct.appendChild(actWrap);
+    tr.append(tdChk, tdIdx, tdType, tdAddr, tdName, tdLat, tdTraf, tdAct);
+    tbody.appendChild(tr);
+
+    if (isExpanded) {
+      appendExpandedLbMemberRows(tbody, lb, 8, false);
+    }
+  }
+
+  // 2. Render Individual Proxy Configs in this Group
+  for (const p of proxies) {
+    const isTunActive = config.mode === 'fixed' && config.active_proxy_id === p.id;
     const tr = document.createElement('tr');
     tr.setAttribute('data-pid', p.id);
     tr.style.setProperty('--row-color', p.color);
-    if (isTunnelActive) tr.classList.add('active-row');
+    if (isTunActive) tr.classList.add('active-row');
+    tr.ondblclick = (ev) => {
+      if (ev.target.closest('button, input, select')) return;
+      activateTunnelTarget(p.id);
+    };
+
+    const tdChk = document.createElement('td');
+    tdChk.style.textAlign = 'center';
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.checked = groupSelectedIds.has(p.id);
+    chk.title = 'Select to create a Load Balancer proxy';
+    chk.onchange = () => {
+      if (chk.checked) groupSelectedIds.add(p.id);
+      else groupSelectedIds.delete(p.id);
+      updateGroupSelectionButtonLabel();
+    };
+    tdChk.appendChild(chk);
 
     const tdIdx = document.createElement('td');
-    tdIdx.innerHTML = `<span class="idx-cell"><span class="dot" style="background:${p.color}"></span><span class="mono">${isTunnelActive ? '✓' : idx + 1}</span></span>`;
+    tdIdx.innerHTML = `<span class="idx-cell"><span class="dot" style="background:${p.color}"></span><span class="mono">${isTunActive ? '✓' : rowNum++}</span></span>`;
 
     const tdType = document.createElement('td');
     const ptag = document.createElement('span');
@@ -728,53 +1038,43 @@ function renderProxyTable() {
     } else if (lat.ok) {
       tdLat.classList.add(lat.delay_ms < 260 ? 'lat-fast' : 'lat-good');
       tdLat.textContent = `${lat.delay_ms} ms`;
-      if (lat.target_name) tdLat.title = `Tested via: ${lat.target_name}`;
     } else {
       tdLat.classList.add('lat-bad');
-      tdLat.textContent = 'Timeout';
+      tdLat.textContent = 'Unavailable';
       tdLat.title = lat.error || 'Failed';
     }
     tdLat.onclick = () => testSingleProxy(p.id);
+
+    const tdTraf = document.createElement('td');
+    tdTraf.className = 'mono';
+    tdTraf.setAttribute('data-traffic-pid', p.id);
+    const [pu, pd] = getProfileTraffic(p.id);
+    tdTraf.textContent = formatTrafficPair(pu, pd);
 
     const tdAct = document.createElement('td');
     const actWrap = document.createElement('div');
     actWrap.className = 'row-actions';
 
     const btnTun = document.createElement('button');
-    btnTun.className = isTunnelActive ? 'btn btn-primary btn-table' : 'btn btn-table';
-    btnTun.textContent = isTunnelActive ? 'Tunnel ●' : 'Tunnel';
-    btnTun.onclick = async () => {
-      try {
-        if (isTunnelActive) {
-          await api('/api/mode', { method: 'POST', body: { mode: 'direct' } });
-        } else {
-          const res = await api('/api/mode', {
-            method: 'POST',
-            body: { mode: 'fixed', active_proxy_id: p.id }
-          });
-          if (res.error) showToast(res.error);
-        }
-      } catch (e) {
-        showToast(e.message);
-      }
-      await refreshState();
-    };
+    btnTun.className = isTunActive ? 'btn btn-primary btn-table' : 'btn btn-table';
+    btnTun.textContent = isTunActive ? 'Tunnel ●' : 'Tunnel';
+    btnTun.onclick = () => activateTunnelTarget(p.id);
 
     const btnPort = document.createElement('button');
     btnPort.className = 'btn btn-table';
     btnPort.textContent = 'Port';
-    if (p.local_port_enabled) btnPort.style.color = '#10b981';
+    if (p.local_port_enabled) btnPort.style.color = '#22c55e';
     btnPort.onclick = () => openPortModal(p);
 
     const btnCopy = document.createElement('button');
     btnCopy.className = 'btn btn-table';
     btnCopy.textContent = '📋';
-    btnCopy.title = 'Copy shareable URI link';
+    btnCopy.title = 'Copy URI';
     btnCopy.onclick = async () => {
       try {
         const res = await api(`/api/profiles/${encodeURIComponent(p.id)}/uri`);
         await navigator.clipboard.writeText(res.uri);
-        showToast('Copied config URI to clipboard');
+        showToast('Copied config URI');
       } catch (e) {
         showToast(e.message);
       }
@@ -785,54 +1085,310 @@ function renderProxyTable() {
     btnEdit.textContent = 'Edit';
     btnEdit.onclick = () => openProxyModal(p);
 
-    actWrap.append(btnTun, btnPort, btnCopy, btnEdit);
+    const btnDel = document.createElement('button');
+    btnDel.className = 'btn btn-danger btn-table';
+    btnDel.textContent = '✕';
+    btnDel.onclick = async () => {
+      await api(`/api/profiles/${p.id}`, { method: 'DELETE' });
+      await refreshState();
+    };
 
-    if (activeLb) {
-      const btnRem = document.createElement('button');
-      btnRem.className = 'btn btn-danger btn-table';
-      btnRem.textContent = '− LB';
-      btnRem.title = `Remove from ${activeLb.name}`;
-      btnRem.onclick = async () => {
-        const nextIds = activeLb.proxy_ids.filter((id) => id !== p.id);
-        if (nextIds.length === 0) {
-          showToast('A Load Balancer group needs at least 1 config (or Delete the group)');
-          return;
-        }
+    actWrap.append(btnTun, btnPort, btnCopy, btnEdit, btnDel);
+    tdAct.appendChild(actWrap);
+
+    tr.append(tdChk, tdIdx, tdType, tdAddr, tdName, tdLat, tdTraf, tdAct);
+    tbody.appendChild(tr);
+  }
+}
+
+// ==========================================================================
+// DEDICATED "⚡ LOAD BALANCERS" HUB VIEW (All LBs + All Configs Across Groups)
+// ==========================================================================
+function renderLbHubView() {
+  const { config } = appState;
+  const q = $('proxy-filter').value.trim().toLowerCase();
+  const lbs = (config.load_balancers || []).filter(
+    (lb) => !q || `${lb.name} ${getGroupName(lb.group_id)}`.toLowerCase().includes(q)
+  );
+
+  // 1. Top Table: All Load Balancer Proxies
+  const lbTbody = $('all-lbs-tbody');
+  lbTbody.innerHTML = '';
+
+  if (lbs.length === 0) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td colspan="8" style="text-align:center; padding:24px; color:var(--text-muted)">No Load Balancers yet. Select configs across any groups below and click "⚡ Create Load Balancer"!</td>`;
+    lbTbody.appendChild(tr);
+  } else {
+    lbs.forEach((lb, idx) => {
+      const isTunActive = config.mode === 'fixed' && config.active_proxy_id === lb.id;
+      const isExpanded = expandedLbIds.has(lb.id);
+      const tr = document.createElement('tr');
+      tr.className = `lb-proxy-row${isTunActive ? ' active-row' : ''}`;
+      tr.onclick = (ev) => {
+        if (ev.target.closest('button, input, select')) return;
+        if (isExpanded) expandedLbIds.delete(lb.id);
+        else expandedLbIds.add(lb.id);
+        renderLbHubView();
+      };
+      tr.ondblclick = (ev) => {
+        if (ev.target.closest('button, input, select')) return;
+        activateTunnelTarget(lb.id);
+      };
+
+      const tdIdx = document.createElement('td');
+      tdIdx.innerHTML = `<span class="idx-cell"><span class="lb-expand-caret">${isExpanded ? '▾' : '▸'}</span><span class="dot" style="background:${lb.color}"></span><span class="mono">${isTunActive ? '✓' : idx + 1}</span></span>`;
+
+      const tdScope = document.createElement('td');
+      const scopeBadge = document.createElement('span');
+      scopeBadge.className = 'grp-badge';
+      scopeBadge.textContent = lb.auto_generated
+        ? `Auto · ${getGroupName(lb.group_id)}`
+        : getGroupName(lb.group_id);
+      tdScope.appendChild(scopeBadge);
+
+      const tdStrat = document.createElement('td');
+      const stratSel = document.createElement('select');
+      stratSel.className = 'select select-sm';
+      stratSel.style.height = '24px';
+      stratSel.innerHTML = `
+        <option value="round_robin">Round-Robin</option>
+        <option value="least_connections">Least-Conns</option>
+        <option value="urltest">URLTest</option>
+      `;
+      stratSel.value = lb.strategy;
+      stratSel.onclick = (ev) => ev.stopPropagation();
+      stratSel.onchange = async () => {
         await api('/api/load-balancers', {
           method: 'POST',
-          body: {
-            id: activeLb.id,
-            name: activeLb.name,
-            color: activeLb.color,
-            enabled: activeLb.enabled,
-            strategy: activeLb.strategy,
-            proxy_ids: nextIds
-          }
+          body: { id: lb.id, strategy: stratSel.value, proxy_ids: lb.proxy_ids }
         });
+        showToast('Strategy updated');
         await refreshState();
       };
-      actWrap.appendChild(btnRem);
-    } else {
-      const btnDel = document.createElement('button');
-      btnDel.className = 'btn btn-danger btn-table';
-      btnDel.textContent = '✕';
-      btnDel.onclick = async () => {
-        await api(`/api/profiles/${p.id}`, { method: 'DELETE' });
-        await refreshState();
-      };
-      actWrap.appendChild(btnDel);
-    }
+      tdStrat.appendChild(stratSel);
 
-    tdAct.appendChild(actWrap);
-    tr.append(tdIdx, tdType, tdAddr, tdName, tdLat, tdAct);
-    tbody.appendChild(tr);
+      const tdName = document.createElement('td');
+      tdName.className = 'name-cell';
+      const nWrap = document.createElement('div');
+      nWrap.style.cssText = 'display:flex; align-items:center; gap:6px;';
+      const nTxt = document.createElement('span');
+      nTxt.textContent = lb.name;
+      const bRen = document.createElement('button');
+      bRen.type = 'button';
+      bRen.className = 'btn btn-ghost btn-table';
+      bRen.textContent = '✎';
+      bRen.title = 'Edit Load Balancer Name';
+      bRen.onclick = (ev) => {
+        ev.stopPropagation();
+        openRenameLbModal(lb);
+      };
+      nWrap.append(nTxt, bRen);
+      tdName.appendChild(nWrap);
+
+      const tdMem = document.createElement('td');
+      tdMem.className = 'mono';
+      tdMem.textContent = `${lb.proxy_ids.length} configs`;
+
+      const tdLat = document.createElement('td');
+      tdLat.className = 'latency-cell mono';
+      const { best, anyPending } = getLbBestLatency(lb);
+      if (anyPending) {
+        tdLat.classList.add('lat-idle');
+        tdLat.textContent = '...';
+      } else if (best !== null) {
+        tdLat.classList.add(best < 260 ? 'lat-fast' : 'lat-good');
+        tdLat.textContent = `${best} ms`;
+      } else {
+        tdLat.classList.add('lat-idle');
+        tdLat.textContent = 'Test';
+      }
+      tdLat.onclick = (ev) => {
+        ev.stopPropagation();
+        testLoadBalancerMembers(lb);
+      };
+
+      const tdTraf = document.createElement('td');
+      tdTraf.className = 'mono';
+      tdTraf.setAttribute('data-traffic-lbid', lb.id);
+      const [lu, ld] = getLbTraffic(lb);
+      tdTraf.textContent = formatTrafficPair(lu, ld);
+
+      const tdAct = document.createElement('td');
+      const actWrap = document.createElement('div');
+      actWrap.className = 'row-actions';
+
+      const btnTun = document.createElement('button');
+      btnTun.className = isTunActive ? 'btn btn-primary btn-table' : 'btn btn-table';
+      btnTun.textContent = isTunActive ? 'Tunnel ●' : 'Tunnel';
+      btnTun.onclick = (ev) => {
+        ev.stopPropagation();
+        activateTunnelTarget(lb.id);
+      };
+
+      const btnEdit = document.createElement('button');
+      btnEdit.className = 'btn btn-table';
+      btnEdit.textContent = 'Edit';
+      btnEdit.onclick = (ev) => {
+        ev.stopPropagation();
+        openLbModal(lb);
+      };
+
+      actWrap.append(btnTun, btnEdit);
+      if (!lb.auto_generated) {
+        const btnDel = document.createElement('button');
+        btnDel.className = 'btn btn-danger btn-table';
+        btnDel.textContent = '✕';
+        btnDel.onclick = async (ev) => {
+          ev.stopPropagation();
+          await api(`/api/load-balancers/${encodeURIComponent(lb.id)}`, { method: 'DELETE' });
+          await refreshState();
+        };
+        actWrap.appendChild(btnDel);
+      }
+      tdAct.appendChild(actWrap);
+
+      tr.append(tdIdx, tdScope, tdStrat, tdName, tdMem, tdLat, tdTraf, tdAct);
+      lbTbody.appendChild(tr);
+
+      if (isExpanded) {
+        appendExpandedLbMemberRows(lbTbody, lb, 8, true);
+      }
+    });
+  }
+
+  // 2. Bottom Section: Batch Group Pills + All Configs Regardless of Group
+  renderGroupTogglePills('x-group-pills', crossSelectedIds, () => {
+    syncCrossAutoName();
+    renderLbHubView();
   });
+  syncCrossAutoName();
+
+  const allProfiles = config.profiles.filter((p) => {
+    if (!q) return true;
+    return `${p.name} ${p.server}:${p.port} ${p.protocol} ${getGroupName(effectiveGroupId(p))}`
+      .toLowerCase()
+      .includes(q);
+  });
+
+  $('x-sel-cnt').textContent = String(crossSelectedIds.size);
+  $('x-chk-all').checked =
+    allProfiles.length > 0 && allProfiles.every((p) => crossSelectedIds.has(p.id));
+
+  const xTbody = $('x-all-configs-tbody');
+  xTbody.innerHTML = '';
+
+  allProfiles.forEach((p, idx) => {
+    const tr = document.createElement('tr');
+    tr.setAttribute('data-pid', p.id);
+    tr.style.setProperty('--row-color', p.color);
+    tr.style.cursor = 'pointer';
+
+    const checked = crossSelectedIds.has(p.id);
+    if (checked) tr.style.background = 'var(--lb-soft)';
+
+    const toggleRow = () => {
+      if (crossSelectedIds.has(p.id)) crossSelectedIds.delete(p.id);
+      else crossSelectedIds.add(p.id);
+      syncCrossAutoName();
+      renderLbHubView();
+    };
+
+    tr.onclick = (ev) => {
+      if (ev.target.closest('input, button')) return;
+      toggleRow();
+    };
+
+    const tdChk = document.createElement('td');
+    tdChk.style.textAlign = 'center';
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.checked = checked;
+    chk.onchange = toggleRow;
+    tdChk.appendChild(chk);
+
+    const tdIdx = document.createElement('td');
+    tdIdx.innerHTML = `<span class="idx-cell"><span class="dot" style="background:${p.color}"></span><span class="mono">${idx + 1}</span></span>`;
+
+    const tdGrp = document.createElement('td');
+    const gb = document.createElement('span');
+    gb.className = 'grp-badge';
+    gb.textContent = getGroupName(effectiveGroupId(p));
+    tdGrp.appendChild(gb);
+
+    const tdType = document.createElement('td');
+    tdType.innerHTML = `<span class="proto-tag">${protoLabel(p.protocol)}</span>`;
+
+    const tdAddr = document.createElement('td');
+    tdAddr.className = 'mono';
+    tdAddr.textContent = p.protocol === 'white_dns' ? (p.wdns_domains || p.server) : `${p.server}:${p.port}`;
+
+    const tdName = document.createElement('td');
+    tdName.className = 'name-cell';
+    tdName.textContent = p.name;
+
+    const tdLat = document.createElement('td');
+    tdLat.className = 'latency-cell mono';
+    const lat = latencyMap.get(p.id);
+    if (lat?.ok) {
+      tdLat.classList.add(lat.delay_ms < 260 ? 'lat-fast' : 'lat-good');
+      tdLat.textContent = `${lat.delay_ms} ms`;
+    } else {
+      tdLat.classList.add('lat-idle');
+      tdLat.textContent = lat?.pending ? '...' : 'Test';
+    }
+    tdLat.onclick = (ev) => {
+      ev.stopPropagation();
+      testSingleProxy(p.id);
+    };
+
+    const tdTraf = document.createElement('td');
+    tdTraf.className = 'mono';
+    tdTraf.setAttribute('data-traffic-pid', p.id);
+    const [pu, pd] = getProfileTraffic(p.id);
+    tdTraf.textContent = formatTrafficPair(pu, pd);
+
+    tr.append(tdChk, tdIdx, tdGrp, tdType, tdAddr, tdName, tdLat, tdTraf);
+    xTbody.appendChild(tr);
+  });
+}
+
+function syncCrossAutoName() {
+  if (!crossNameTouched) {
+    $('x-lb-name').value = suggestSmartLbName([...crossSelectedIds]);
+  }
+}
+
+function renderGroupTogglePills(containerId, targetSet, onChanged) {
+  const box = $(containerId);
+  box.innerHTML = '';
+  for (const g of getOrderedGroups()) {
+    const gIds = appState.config.profiles
+      .filter((p) => effectiveGroupId(p) === g.id)
+      .map((p) => p.id);
+    if (gIds.length === 0) continue;
+    const allSelected = gIds.every((id) => targetSet.has(id));
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `grp-pill-btn${allSelected ? ' active' : ''}`;
+    btn.textContent = `${allSelected ? '✓' : '+'} ${g.name} (${gIds.length})`;
+    btn.title = `Batch toggle all configs in "${g.name}"`;
+    btn.onclick = () => {
+      if (allSelected) {
+        for (const id of gIds) targetSet.delete(id);
+      } else {
+        for (const id of gIds) targetSet.add(id);
+      }
+      onChanged();
+    };
+    box.appendChild(btn);
+  }
 }
 
 async function testSingleProxy(id) {
   const targetId = $('test-target-select').value;
   latencyMap.set(id, { pending: true });
-  renderProxyTable();
+  renderCurrentProxiesView();
   try {
     const res = await api(`/api/profiles/${id}/test`, {
       method: 'POST',
@@ -842,7 +1398,7 @@ async function testSingleProxy(id) {
   } catch (e) {
     latencyMap.set(id, { ok: false, error: e.message });
   }
-  renderProxyTable();
+  renderCurrentProxiesView();
 }
 
 function openPortModal(p) {
@@ -854,7 +1410,42 @@ function openPortModal(p) {
 }
 
 // ==========================================================================
-// LOAD BALANCER GROUP MODAL
+// RENAME MODAL (For Groups, Subscriptions, and Load Balancers!)
+// ==========================================================================
+function openRenameGroupModal(groupId, currentName) {
+  $('rn-title').textContent = 'Rename Group';
+  $('rn-label').textContent = 'Group Name';
+  $('rn-input').value = currentName;
+  renameAction = async (newName) => {
+    await api('/api/groups', { method: 'POST', body: { id: groupId, name: newName } });
+    showToast(`Renamed group to "${newName}"`);
+  };
+  $('rename-modal').classList.remove('hidden');
+  setTimeout(() => $('rn-input').select(), 30);
+}
+
+function openRenameLbModal(lb) {
+  $('rn-title').textContent = 'Rename Load Balancer';
+  $('rn-label').textContent = 'Load Balancer Name';
+  $('rn-input').value = lb.name;
+  renameAction = async (newName) => {
+    await api('/api/load-balancers', {
+      method: 'POST',
+      body: {
+        id: lb.id,
+        name: newName,
+        name_customized: true,
+        proxy_ids: lb.proxy_ids
+      }
+    });
+    showToast(`Renamed Load Balancer to "${newName}"`);
+  };
+  $('rename-modal').classList.remove('hidden');
+  setTimeout(() => $('rn-input').select(), 30);
+}
+
+// ==========================================================================
+// LOAD BALANCER CREATE / EDIT MODAL
 // ==========================================================================
 function getTakenColors(excludeId = null) {
   const taken = new Set();
@@ -895,8 +1486,14 @@ function renderLbModalMembers() {
   list.innerHTML = '';
   $('lbm-sel-count').textContent = String(lbmSelectedIds.size);
 
+  if (!editingLbId && !lbmNameTouched) {
+    $('lbm-name').value = suggestSmartLbName([...lbmSelectedIds]);
+  }
+
+  renderGroupTogglePills('lbm-group-pills', lbmSelectedIds, renderLbModalMembers);
+
   const profiles = (appState.config.profiles || []).filter(
-    (p) => !q || `${p.name} ${p.server}:${p.port} ${p.protocol}`.toLowerCase().includes(q)
+    (p) => !q || `${p.name} ${p.server}:${p.port} ${p.protocol} ${getGroupName(effectiveGroupId(p))}`.toLowerCase().includes(q)
   );
 
   if (profiles.length === 0) {
@@ -910,38 +1507,52 @@ function renderLbModalMembers() {
     row.className = `lbm-member-row${checked ? ' checked' : ''}`;
     const lat = latencyMap.get(p.id);
     const ping = lat?.ok ? `${lat.delay_ms} ms` : protoLabel(p.protocol);
-    row.innerHTML = `<span style="display:flex;align-items:center;gap:8px;overflow:hidden"><input type="checkbox"><span class="dot" style="background:${p.color}"></span><span class="pname" style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span></span><span class="mono" style="font-size:11px;color:var(--text-muted)">${ping}</span>`;
+    const gname = getGroupName(effectiveGroupId(p));
+    row.innerHTML = `<span style="display:flex;align-items:center;gap:7px;overflow:hidden"><input type="checkbox"><span class="dot" style="background:${p.color}"></span><span class="grp-badge"></span><span class="pname" style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span></span><span class="mono" style="font-size:11px;color:var(--text-muted)">${ping}</span>`;
+    row.querySelector('.grp-badge').textContent = gname;
     row.querySelector('.pname').textContent = p.name;
     const chk = row.querySelector('input');
     chk.checked = checked;
     chk.onchange = () => {
       if (chk.checked) lbmSelectedIds.add(p.id);
       else lbmSelectedIds.delete(p.id);
-      row.classList.toggle('checked', chk.checked);
-      $('lbm-sel-count').textContent = String(lbmSelectedIds.size);
+      renderLbModalMembers();
     };
     list.appendChild(row);
   }
 }
 
-function openLbModal(lb = null) {
+function openLbModal(lb = null, presetIds = null) {
   closeAllHeaderMenus();
   if ((appState.config.profiles || []).length === 0) {
-    showToast('Add or import proxy configs first before creating a Load Balancer group');
+    showToast('Add or import proxy configs first');
     return;
   }
   editingLbId = lb?.id || null;
-  const lbIdx = (appState.config.load_balancers || []).length + 1;
-  $('lbm-title').textContent = lb ? `⚡ Edit Load Balancer: ${lb.name}` : '⚡ New Load Balancer Group';
-  $('lbm-name').value = lb?.name || `Load Balancer ${lbIdx}`;
+  lbmNameTouched = Boolean(lb);
+  $('lbm-title').textContent = lb
+    ? `⚡ Edit Load Balancer: ${lb.name}`
+    : '⚡ Create Load Balancer Proxy';
   $('lbm-strategy').value = lb?.strategy || 'round_robin';
   $('lbm-search').value = '';
 
   if (lb) {
     lbmSelectedIds = new Set(lb.proxy_ids);
+    $('lbm-name').value = lb.name;
+    $('lbm-members-section').classList.toggle('hidden', Boolean(lb.auto_generated));
   } else {
-    const working = appState.config.profiles.filter((p) => latencyMap.get(p.id)?.ok).map((p) => p.id);
-    lbmSelectedIds = new Set(working);
+    $('lbm-members-section').classList.remove('hidden');
+    if (presetIds && presetIds.length > 0) {
+      lbmSelectedIds = new Set(presetIds);
+    } else if (activeGroupTab !== '__lbs__') {
+      const grpIds = appState.config.profiles
+        .filter((p) => effectiveGroupId(p) === activeGroupTab)
+        .map((p) => p.id);
+      lbmSelectedIds = new Set(grpIds);
+    } else {
+      lbmSelectedIds = new Set();
+    }
+    $('lbm-name').value = suggestSmartLbName([...lbmSelectedIds]);
   }
 
   const taken = getTakenColors(editingLbId);
@@ -952,51 +1563,103 @@ function openLbModal(lb = null) {
   $('lb-modal').classList.remove('hidden');
 }
 
-async function saveLbModal(activateTunnel) {
-  const proxyIds = [...lbmSelectedIds];
-  if (proxyIds.length === 0) {
-    showToast('Select at least 1 config for this Load Balancer group');
-    return;
-  }
-  const existing = (appState.config.load_balancers || []).find((x) => x.id === editingLbId);
-  try {
-    const res = await api('/api/load-balancers', {
-      method: 'POST',
-      body: {
-        id: editingLbId || '',
-        name: $('lbm-name').value.trim() || 'Load Balancer',
-        color: $('lbm-color').value,
-        enabled: existing ? existing.enabled : true,
-        strategy: $('lbm-strategy').value,
-        proxy_ids: proxyIds,
-        activate_tunnel: activateTunnel
-      }
-    });
-    $('lb-modal').classList.add('hidden');
-    if (res.load_balancer?.id && activePage === 'proxies') {
-      activeGroupTab = res.load_balancer.id;
+// ==========================================================================
+// GROUPS & SUBSCRIPTIONS MANAGER MODAL
+// ==========================================================================
+function renderGroupsModalList() {
+  const groups = getOrderedGroups();
+  const listEl = $('groups-list');
+  listEl.innerHTML = '';
+
+  for (const g of groups) {
+    const gProfiles = appState.config.profiles.filter((p) => effectiveGroupId(p) === g.id);
+    const card = document.createElement('div');
+    card.className = 'sub-card';
+
+    const top = document.createElement('div');
+    top.style.cssText = 'display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;';
+
+    const left = document.createElement('div');
+    const kindLabel = g.kind === 'sub' ? 'Subscription' : g.kind === 'default' ? 'Default Group' : 'Local Group';
+    left.innerHTML = `<div><strong></strong> <span class="mini-badge">${gProfiles.length} configs</span> <span class="mini-badge">${kindLabel}</span><div class="mono sub-url-line" style="font-size:11px;color:var(--text-muted);word-break:break-all;margin-top:2px"></div></div>`;
+    left.querySelector('strong').textContent = g.name;
+    if (g.kind === 'sub' && g.sub) {
+      left.querySelector('.sub-url-line').textContent = g.sub.url;
     }
-    if (res.error) showToast(res.error);
-    else showToast(activateTunnel ? `⚡ Tunneling via ${res.load_balancer.name}` : `Saved group "${res.load_balancer.name}"`);
-    await refreshState();
-  } catch (e) {
-    showToast(e.message);
+
+    const btns = document.createElement('div');
+    btns.className = 'row-actions';
+
+    const btnRen = document.createElement('button');
+    btnRen.className = 'btn btn-table';
+    btnRen.textContent = '✎ Rename';
+    btnRen.onclick = () => openRenameGroupModal(g.id, g.name);
+    btns.appendChild(btnRen);
+
+    if (gProfiles.length > 0) {
+      const btnBatchLb = document.createElement('button');
+      btnBatchLb.className = 'btn btn-lb btn-table';
+      btnBatchLb.textContent = '⚡ + LB';
+      btnBatchLb.title = `Create a custom Load Balancer from "${g.name}"`;
+      btnBatchLb.onclick = async () => {
+        const res = await api('/api/load-balancers', {
+          method: 'POST',
+          body: {
+            group_id: g.id,
+            proxy_ids: gProfiles.map((p) => p.id)
+          }
+        });
+        showToast(`Created "${res.load_balancer?.name}"`);
+        await refreshState();
+      };
+      btns.appendChild(btnBatchLb);
+    }
+
+    if (g.kind === 'sub' && g.sub) {
+      const btnUpd = document.createElement('button');
+      btnUpd.className = 'btn btn-table';
+      btnUpd.textContent = '↻ Update';
+      btnUpd.onclick = async () => {
+        btnUpd.disabled = true;
+        const res = await api(`/api/subscriptions/${g.id}/refresh`, { method: 'POST' });
+        btnUpd.disabled = false;
+        showToast(res.ok ? `Updated (${res.nodes_count} nodes)` : res.error);
+        await refreshState();
+      };
+      btns.appendChild(btnUpd);
+    }
+
+    if (g.kind !== 'default') {
+      const btnDel = document.createElement('button');
+      btnDel.className = 'btn btn-danger btn-table';
+      btnDel.textContent = 'Delete';
+      btnDel.onclick = async () => {
+        await api(`/api/groups/${encodeURIComponent(g.id)}`, { method: 'DELETE' });
+        if (activeGroupTab === g.id) activeGroupTab = 'default';
+        await refreshState();
+      };
+      btns.appendChild(btnDel);
+    }
+
+    top.append(left, btns);
+    card.appendChild(top);
+    listEl.appendChild(card);
   }
 }
 
 // ==========================================================================
-// AUTO-SWITCH RULES (With Named Load Balancer Groups + Individual Proxies)
+// AUTO-SWITCH RULES
 // ==========================================================================
 function fillTargetSelect(selectEl) {
   selectEl.innerHTML = '';
   const lbs = appState.config.load_balancers || [];
   if (lbs.length > 0) {
     const grpLb = document.createElement('optgroup');
-    grpLb.label = '⚡ Load Balancer Groups';
+    grpLb.label = '⚡ Load Balancer Proxies';
     for (const lb of lbs) {
       const opt = document.createElement('option');
       opt.value = lb.id;
-      opt.textContent = `⚡ ${lb.name} (${lb.proxy_ids.length} nodes${lb.enabled ? '' : ' · Paused'})`;
+      opt.textContent = `⚡ ${lb.name}`;
       grpLb.appendChild(opt);
     }
     selectEl.appendChild(grpLb);
@@ -1008,7 +1671,7 @@ function fillTargetSelect(selectEl) {
     for (const p of appState.config.profiles) {
       const opt = document.createElement('option');
       opt.value = p.id;
-      opt.textContent = `${p.name} (${protoLabel(p.protocol)})`;
+      opt.textContent = `[${getGroupName(effectiveGroupId(p))}] ${p.name} (${protoLabel(p.protocol)})`;
       grpPx.appendChild(opt);
     }
     selectEl.appendChild(grpPx);
@@ -1038,10 +1701,10 @@ function renderRules() {
   const allOptions = [...$('nr-target').querySelectorAll('option')];
   if (prevTarget && allOptions.some((o) => o.value === prevTarget)) {
     $('nr-target').value = prevTarget;
-  } else if (lbs[0]) {
-    $('nr-target').value = lbs[0].id;
   } else if (config.profiles[0]) {
     $('nr-target').value = config.profiles[0].id;
+  } else if (lbs[0]) {
+    $('nr-target').value = lbs[0].id;
   }
 
   const q = $('rules-filter').value.trim().toLowerCase();
@@ -1125,11 +1788,9 @@ function renderRules() {
     tsel.value = r.target;
     const matchLb = lbs.find((x) => x.id === r.target);
     const matchProf = config.profiles.find((p) => p.id === r.target);
-    if (matchLb) {
-      tsel.style.borderLeft = `3px solid ${matchLb.color}`;
-    } else if (matchProf) {
-      tsel.style.borderLeft = `3px solid ${matchProf.color}`;
-    }
+    if (matchLb) tsel.style.borderLeft = `3px solid ${matchLb.color}`;
+    else if (matchProf) tsel.style.borderLeft = `3px solid ${matchProf.color}`;
+
     tsel.onchange = () => {
       const next = [...config.rules];
       next[i] = { ...r, target: tsel.value };
@@ -1178,6 +1839,9 @@ function moveRule(i, delta) {
   saveRules(next);
 }
 
+// ==========================================================================
+// ACTIVITY & LOGS
+// ==========================================================================
 function renderConnections() {
   const q = $('activity-filter').value.trim().toLowerCase();
   const tbody = $('logs-tbody');
@@ -1199,16 +1863,8 @@ function renderConnections() {
     const outProf = profMap.get(item.outbound);
     const outLb = lbs.find((x) => x.id === item.outbound || `${x.id}-urltest` === item.outbound);
 
-    const outLabel = outLb
-      ? `⚡ ${outLb.name}`
-      : outProf
-      ? outProf.name
-      : item.outbound;
-    const outColor = outLb
-      ? outLb.color
-      : outProf
-      ? outProf.color
-      : '#64748b';
+    const outLabel = outLb ? `⚡ ${outLb.name}` : outProf ? outProf.name : item.outbound;
+    const outColor = outLb ? outLb.color : outProf ? outProf.color : '#64748b';
 
     const tdTime = document.createElement('td');
     tdTime.className = 'mono';
@@ -1220,9 +1876,7 @@ function renderConnections() {
 
     const tdHost = document.createElement('td');
     tdHost.className = 'mono';
-    tdHost.textContent = item.host
-      ? `${item.host}:${item.dst_port}`
-      : `${item.dst_ip}:${item.dst_port}`;
+    tdHost.textContent = item.host ? `${item.host}:${item.dst_port}` : `${item.dst_ip}:${item.dst_port}`;
 
     const tdRule = document.createElement('td');
     tdRule.textContent = item.rule || 'final';
@@ -1285,8 +1939,7 @@ function renderCoreLogs() {
 }
 
 async function quickRule(matchType, pattern) {
-  const firstLb = (appState.config.load_balancers || []).find((x) => x.enabled);
-  const target = firstLb?.id || appState.config.profiles[0]?.id || 'direct';
+  const target = appState.config.profiles[0]?.id || 'direct';
   await api('/api/rules/quick', {
     method: 'POST',
     body: {
@@ -1349,54 +2002,6 @@ function renderTargetsModalList() {
   }
 }
 
-function renderSubsModalList() {
-  const subs = appState.config.subscriptions || [];
-  const profiles = appState.config.profiles || [];
-  const listEl = $('subs-list');
-  listEl.innerHTML = '';
-
-  if (subs.length === 0) {
-    listEl.innerHTML = '<div class="muted" style="text-align:center;padding:18px">No subscriptions added yet.</div>';
-    return;
-  }
-
-  for (const s of subs) {
-    const card = document.createElement('div');
-    card.className = 'sub-card';
-    const nodeCount = profiles.filter((p) => p.subscription_id === s.id).length;
-
-    const top = document.createElement('div');
-    top.style.cssText = 'display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;';
-    top.innerHTML = `<div><strong></strong> <span class="mini-badge">${nodeCount} nodes</span><div class="mono" style="font-size:11px;color:var(--text-muted);word-break:break-all"></div></div>`;
-    top.querySelector('strong').textContent = s.name;
-    top.querySelector('.mono').textContent = s.url;
-
-    const btns = document.createElement('div');
-    btns.className = 'row-actions';
-    const btnUpd = document.createElement('button');
-    btnUpd.className = 'btn btn-table';
-    btnUpd.textContent = 'Update';
-    btnUpd.onclick = async () => {
-      btnUpd.disabled = true;
-      const res = await api(`/api/subscriptions/${s.id}/refresh`, { method: 'POST' });
-      btnUpd.disabled = false;
-      showToast(res.ok ? `Updated (${res.nodes_count} nodes)` : res.error);
-      await refreshState();
-    };
-    const btnDel = document.createElement('button');
-    btnDel.className = 'btn btn-danger btn-table';
-    btnDel.textContent = 'Delete';
-    btnDel.onclick = async () => {
-      await api(`/api/subscriptions/${s.id}`, { method: 'DELETE' });
-      await refreshState();
-    };
-    btns.append(btnUpd, btnDel);
-    top.appendChild(btns);
-    card.appendChild(top);
-    listEl.appendChild(card);
-  }
-}
-
 function renderSettings() {
   const c = appState.config;
   $('set-mixed-port').value = c.mixed_port;
@@ -1414,10 +2019,32 @@ function updateModalProtoFields() {
 }
 
 function openProxyModal(p = null) {
+  closeAllHeaderMenus();
   editingProxyId = p?.id || null;
   $('pm-title').textContent = p ? `Edit: ${p.name}` : 'Add Proxy / Tunnel Config';
   $('pm-name').value = p?.name || '';
   $('pm-proto').value = p?.protocol || 'vless';
+
+  // Populate local group selector (Default + Custom Groups)
+  const grpSel = $('pm-group');
+  grpSel.innerHTML = '';
+  const defOpt = document.createElement('option');
+  defOpt.value = '';
+  defOpt.textContent = appState.config.default_group_name || 'Default';
+  grpSel.appendChild(defOpt);
+  for (const g of appState.config.custom_groups || []) {
+    const opt = document.createElement('option');
+    opt.value = g.id;
+    opt.textContent = g.name;
+    grpSel.appendChild(opt);
+  }
+  if (p?.subscription_id) {
+    $('pm-group-field').classList.add('hidden');
+  } else {
+    $('pm-group-field').classList.remove('hidden');
+    grpSel.value = p ? (p.group_id || '') : (activeGroupTab.startsWith('grp_') ? activeGroupTab : '');
+  }
+
   $('pm-server').value = p?.server || '';
   $('pm-port').value = p?.port || 443;
   $('pm-uuid').value = p?.uuid || '';
@@ -1462,10 +2089,12 @@ function openProxyModal(p = null) {
   $('proxy-modal').classList.remove('hidden');
 }
 
-// Navigation
+// ==========================================================================
+// NAVIGATION & EVENT HANDLERS
+// ==========================================================================
 function switchPage(page) {
   activePage = page;
-  document.querySelectorAll('.nav-tab').forEach((b) =>
+  document.querySelectorAll('.top-tile[data-page]').forEach((b) =>
     b.classList.toggle('active', b.getAttribute('data-page') === page)
   );
   ['proxies', 'autoswitch', 'activity', 'settings'].forEach((p) =>
@@ -1473,36 +2102,145 @@ function switchPage(page) {
   );
 }
 
-document.querySelectorAll('.nav-tab').forEach((btn) => {
+document.querySelectorAll('.top-tile[data-page]').forEach((btn) => {
   btn.onclick = () => switchPage(btn.getAttribute('data-page'));
 });
 
-// Header Dropdown Triggers
-$('dd-mode-btn').onclick = () => toggleHeaderMenu('dd-mode-menu');
+$('btn-open-groups').onclick = () => $('groups-modal').classList.remove('hidden');
 $('dd-tools-btn').onclick = () => toggleHeaderMenu('dd-tools-menu');
+$('mp-tunnel').onclick = () => toggleHeaderMenu('dd-tunnel-menu');
 
-$('mi-mode-direct').onclick = async () => {
-  closeAllHeaderMenus();
+$('mp-direct').onclick = async () => {
   await api('/api/mode', { method: 'POST', body: { mode: 'direct' } });
   await refreshState();
 };
 
-$('mi-mode-auto-sys').onclick = async () => {
-  closeAllHeaderMenus();
-  const res = await api('/api/mode', { method: 'POST', body: { mode: 'auto_switch', auto_switch_tun: false } });
-  if (res.error) showToast(res.error);
-  await refreshState();
-};
-
-$('mi-mode-auto-tun').onclick = async () => {
-  closeAllHeaderMenus();
+$('mp-autoswitch').onclick = async () => {
   try {
-    const res = await api('/api/mode', { method: 'POST', body: { mode: 'auto_switch', auto_switch_tun: true } });
+    const res = await api('/api/mode', { method: 'POST', body: { mode: 'auto_switch' } });
     if (res.error) showToast(res.error);
   } catch (e) {
     showToast(e.message);
   }
   await refreshState();
+};
+
+$('chk-autoswitch-tun').onchange = async () => {
+  try {
+    const res = await api('/api/mode', {
+      method: 'POST',
+      body: { auto_switch_tun: $('chk-autoswitch-tun').checked }
+    });
+    if (res.error) showToast(res.error);
+  } catch (e) {
+    showToast(e.message);
+  }
+  await refreshState();
+};
+
+$('btn-power-toggle').onclick = async () => {
+  const nextMode = appState.config.mode === 'direct' ? 'auto_switch' : 'direct';
+  try {
+    const res = await api('/api/mode', { method: 'POST', body: { mode: nextMode } });
+    if (res.error) showToast(res.error);
+  } catch (e) {
+    showToast(e.message);
+  }
+  await refreshState();
+};
+
+// Select-All & Create LB from Group Selection
+$('chk-select-all-group').onchange = () => {
+  const proxies = getGroupProxies(activeGroupTab);
+  if ($('chk-select-all-group').checked) {
+    for (const p of proxies) groupSelectedIds.add(p.id);
+  } else {
+    for (const p of proxies) groupSelectedIds.delete(p.id);
+  }
+  updateGroupSelectionButtonLabel();
+  renderStandardGroupTable();
+};
+
+$('btn-lb-from-selection').onclick = async () => {
+  if (groupSelectedIds.size > 0) {
+    const ids = [...groupSelectedIds];
+    try {
+      const res = await api('/api/load-balancers', {
+        method: 'POST',
+        body: {
+          group_id: activeGroupTab,
+          proxy_ids: ids
+        }
+      });
+      groupSelectedIds.clear();
+      showToast(`Created "${res.load_balancer?.name}"`);
+      await refreshState();
+    } catch (e) {
+      showToast(e.message);
+    }
+  } else {
+    openLbModal(null);
+  }
+};
+
+// Cross-Group Builder Handlers inside "⚡ Load Balancers" Tab
+$('x-lb-name').oninput = () => {
+  crossNameTouched = $('x-lb-name').value.trim().length > 0;
+};
+
+$('x-chk-all').onchange = () => {
+  if ($('x-chk-all').checked) {
+    for (const p of appState.config.profiles) crossSelectedIds.add(p.id);
+  } else {
+    crossSelectedIds.clear();
+  }
+  syncCrossAutoName();
+  renderLbHubView();
+};
+
+$('x-btn-working').onclick = () => {
+  const working = appState.config.profiles.filter((p) => latencyMap.get(p.id)?.ok).map((p) => p.id);
+  if (working.length === 0) {
+    showToast('Run "⚡ Test" first so Xetun knows which configs are reachable');
+    return;
+  }
+  crossSelectedIds = new Set(working);
+  syncCrossAutoName();
+  renderLbHubView();
+};
+
+$('x-btn-clear').onclick = () => {
+  crossSelectedIds.clear();
+  crossNameTouched = false;
+  syncCrossAutoName();
+  renderLbHubView();
+};
+
+$('btn-create-cross-lb').onclick = async () => {
+  const ids = [...crossSelectedIds];
+  if (ids.length === 0) {
+    showToast('Select configs from the table below (or click a Group pill) first');
+    return;
+  }
+  const enteredName = $('x-lb-name').value.trim();
+  try {
+    const res = await api('/api/load-balancers', {
+      method: 'POST',
+      body: {
+        name: enteredName,
+        name_customized: crossNameTouched && enteredName.length > 0,
+        strategy: $('x-lb-strategy').value,
+        proxy_ids: ids
+      }
+    });
+    crossSelectedIds.clear();
+    crossNameTouched = false;
+    $('x-lb-name').value = '';
+    showToast(`Created Load Balancer "${res.load_balancer?.name}"`);
+    await refreshState();
+  } catch (e) {
+    showToast(e.message);
+  }
 };
 
 // Sorting
@@ -1514,7 +2252,7 @@ document.querySelectorAll('.sortable').forEach((th) => {
       sortField = f;
       sortAsc = true;
     }
-    renderProxyTable();
+    renderCurrentProxiesView();
   };
 });
 
@@ -1548,13 +2286,10 @@ $('btn-activity-clear').onclick = async () => {
   }
 };
 
-// Proxies, LB Groups & Test Controls
-$('btn-add-proxy').onclick = () => openProxyModal(null);
-$('btn-open-uri').onclick = () => $('uri-modal').classList.remove('hidden');
-$('btn-open-subs').onclick = () => $('subs-modal').classList.remove('hidden');
-[$('btn-new-lb'), $('btn-autoswitch-new-lb'), $('dd-btn-new-lb')].forEach(
-  (b) => (b.onclick = () => openLbModal(null))
-);
+// Toolbar & Tools Menu Triggers
+[$('btn-add-proxy'), $('dd-btn-add-proxy')].forEach((b) => (b.onclick = () => openProxyModal(null)));
+[$('btn-open-uri'), $('dd-btn-import-uri')].forEach((b) => (b.onclick = () => { closeAllHeaderMenus(); $('uri-modal').classList.remove('hidden'); }));
+$('dd-btn-new-lb').onclick = () => openLbModal(null);
 [$('btn-open-targets'), $('btn-settings-targets'), $('dd-btn-targets')].forEach(
   (b) => (b.onclick = () => { closeAllHeaderMenus(); $('targets-modal').classList.remove('hidden'); })
 );
@@ -1595,12 +2330,14 @@ $('btn-add-target').onclick = async () => {
 };
 
 $('btn-test-all').onclick = async () => {
-  const visible = getVisibleProxies();
+  const toTest = activeGroupTab === '__lbs__'
+    ? appState.config.profiles
+    : getGroupProxies(activeGroupTab);
   const targetId = $('test-target-select').value;
-  for (const p of visible) latencyMap.set(p.id, { pending: true });
-  renderProxyTable();
+  for (const p of toTest) latencyMap.set(p.id, { pending: true });
+  renderCurrentProxiesView();
   await Promise.all(
-    visible.map(async (p) => {
+    toTest.map(async (p) => {
       try {
         const res = await api(`/api/profiles/${p.id}/test`, {
           method: 'POST',
@@ -1610,37 +2347,115 @@ $('btn-test-all').onclick = async () => {
       } catch (e) {
         latencyMap.set(p.id, { ok: false, error: e.message });
       }
-      renderProxyTable();
+      renderCurrentProxiesView();
     })
   );
 };
 
 // LB Modal Handlers
 [$('lbm-close'), $('lbm-cancel')].forEach((b) => (b.onclick = () => $('lb-modal').classList.add('hidden')));
+$('lbm-name').oninput = () => { lbmNameTouched = $('lbm-name').value.trim().length > 0; };
 $('lbm-search').oninput = renderLbModalMembers;
 $('lbm-color').oninput = () => renderSwatchesInto('lbm-swatches', 'lbm-color', $('lbm-color').value, editingLbId);
 $('lbm-select-working').onclick = () => {
   const working = (appState.config.profiles || [])
     .filter((p) => latencyMap.get(p.id)?.ok)
-    .sort((a, b) => latencyMap.get(a.id).delay_ms - latencyMap.get(b.id).delay_ms)
     .map((p) => p.id);
   if (working.length === 0) {
-    showToast('Run "⚡ Test All" first so Xetun knows which configs are reachable');
+    showToast('Run "⚡ Test" first so Xetun knows which configs are reachable');
     return;
   }
   lbmSelectedIds = new Set(working);
-  renderLbModalMembers();
-};
-$('lbm-select-all').onclick = () => {
-  for (const p of appState.config.profiles || []) lbmSelectedIds.add(p.id);
   renderLbModalMembers();
 };
 $('lbm-clear-all').onclick = () => {
   lbmSelectedIds.clear();
   renderLbModalMembers();
 };
-$('lbm-save').onclick = () => saveLbModal(false);
-$('lbm-save-tunnel').onclick = () => saveLbModal(true);
+$('lbm-save').onclick = async () => {
+  const existing = (appState.config.load_balancers || []).find((x) => x.id === editingLbId);
+  const proxyIds = existing?.auto_generated ? existing.proxy_ids : [...lbmSelectedIds];
+  if (proxyIds.length === 0) {
+    showToast('Select at least 1 config');
+    return;
+  }
+  const enteredName = $('lbm-name').value.trim();
+  try {
+    await api('/api/load-balancers', {
+      method: 'POST',
+      body: {
+        id: editingLbId || '',
+        name: enteredName,
+        name_customized: lbmNameTouched && enteredName.length > 0,
+        color: $('lbm-color').value,
+        strategy: $('lbm-strategy').value,
+        proxy_ids: proxyIds
+      }
+    });
+    $('lb-modal').classList.add('hidden');
+    showToast('Load Balancer saved');
+    await refreshState();
+  } catch (e) {
+    showToast(e.message);
+  }
+};
+
+// Rename Modal Handlers
+[$('rn-close'), $('rn-cancel')].forEach((b) => (b.onclick = () => $('rename-modal').classList.add('hidden')));
+$('rn-save').onclick = async () => {
+  const val = $('rn-input').value.trim();
+  if (!val || !renameAction) return;
+  try {
+    await renameAction(val);
+    $('rename-modal').classList.add('hidden');
+    await refreshState();
+  } catch (e) {
+    showToast(e.message);
+  }
+};
+$('rn-input').onkeydown = (e) => {
+  if (e.key === 'Enter') $('rn-save').click();
+};
+
+// Groups Modal Handlers
+$('gm-close').onclick = () => $('groups-modal').classList.add('hidden');
+$('btn-create-group').onclick = async () => {
+  const name = $('new-grp-name').value.trim();
+  if (!name) return;
+  const res = await api('/api/groups', { method: 'POST', body: { name } });
+  $('new-grp-name').value = '';
+  activeGroupTab = res.group_id || 'default';
+  showToast(`Created group "${name}"`);
+  await refreshState();
+};
+
+$('btn-add-sub').onclick = async () => {
+  const name = $('sub-name').value.trim();
+  const url = $('sub-url').value.trim();
+  const auto_update_hours = Number($('sub-interval').value);
+  if (!url) return;
+  const btn = $('btn-add-sub');
+  btn.disabled = true;
+  btn.textContent = 'Fetching...';
+  try {
+    const res = await api('/api/subscriptions', {
+      method: 'POST',
+      body: { name: name || 'Subscription', url, auto_update_hours }
+    });
+    if (res.ok) {
+      $('sub-name').value = '';
+      $('sub-url').value = '';
+      showToast(`Subscription added (${res.nodes_count} nodes)`);
+    } else {
+      showToast(res.error || 'Failed fetching subscription');
+    }
+  } catch (e) {
+    showToast(e.message);
+  }
+  btn.disabled = false;
+  btn.textContent = 'Add & Fetch';
+  await refreshState();
+};
 
 // Appearance & Desktop Shortcut
 document.querySelectorAll('[data-skin-choice]').forEach((btn) => {
@@ -1676,30 +2491,17 @@ async function handleCreateDesktopShortcut() {
 $('dd-btn-desktop').onclick = handleCreateDesktopShortcut;
 $('btn-settings-desktop').onclick = handleCreateDesktopShortcut;
 
-// Power Ring Toggle
-$('btn-power-toggle').onclick = async () => {
-  const nextMode = appState.config.mode === 'direct' ? 'auto_switch' : 'direct';
-  try {
-    const res = await api('/api/mode', { method: 'POST', body: { mode: nextMode } });
-    if (res.error) showToast(res.error);
-  } catch (e) {
-    showToast(e.message);
-  }
-  await refreshState();
-};
-
 $('proxy-filter').oninput = () => {
-  renderProxyTable();
+  renderCurrentProxiesView();
   prevActiveSig = '';
-  updateLiveRingAndStatus();
+  updateLiveTelemetryDom();
 };
 $('rules-filter').oninput = renderRules;
 
-// Modals
+// Other Modals
 [$('pm-close'), $('pm-cancel')].forEach((b) => (b.onclick = () => $('proxy-modal').classList.add('hidden')));
 [$('ptm-close'), $('ptm-cancel')].forEach((b) => (b.onclick = () => $('port-modal').classList.add('hidden')));
 [$('um-close'), $('um-cancel')].forEach((b) => (b.onclick = () => $('uri-modal').classList.add('hidden')));
-$('sm-close').onclick = () => $('subs-modal').classList.add('hidden');
 $('tm-close').onclick = () => $('targets-modal').classList.add('hidden');
 $('am-close').onclick = () => $('app-modal').classList.add('hidden');
 
@@ -1712,11 +2514,13 @@ $('pm-save').onclick = async () => {
   const serverHost = proto === 'white_dns'
     ? (wdnsDomains.split(',')[0] || '').trim()
     : $('pm-server').value.trim();
+  const chosenGroup = $('pm-group').value || null;
 
   const payload = {
     id: editingProxyId || '',
     name: $('pm-name').value.trim() || `${protoLabel(proto)} ${serverHost}`,
     protocol: proto,
+    group_id: chosenGroup,
     server: serverHost,
     port: proto === 'white_dns' ? 53 : Number($('pm-port').value) || 443,
     uuid: $('pm-uuid').value.trim(),
@@ -1791,7 +2595,13 @@ $('btn-import-uri').onclick = async () => {
   const uris = $('uri-input').value.trim();
   if (!uris) return;
   try {
-    const res = await api('/api/profiles/import-uri', { method: 'POST', body: { uris } });
+    const res = await api('/api/profiles/import-uri', {
+      method: 'POST',
+      body: {
+        uris,
+        group_id: activeGroupTab.startsWith('grp_') ? activeGroupTab : null
+      }
+    });
     $('uri-input').value = '';
     $('uri-modal').classList.add('hidden');
     showToast(`Imported ${res.added_count} config(s)`);
@@ -1811,34 +2621,6 @@ $('btn-import-whitedns').onclick = async () => {
   } catch (e) {
     showToast(e.message);
   }
-};
-
-$('btn-add-sub').onclick = async () => {
-  const name = $('sub-name').value.trim();
-  const url = $('sub-url').value.trim();
-  const auto_update_hours = Number($('sub-interval').value);
-  if (!url) return;
-  const btn = $('btn-add-sub');
-  btn.disabled = true;
-  btn.textContent = 'Fetching...';
-  try {
-    const res = await api('/api/subscriptions', {
-      method: 'POST',
-      body: { name: name || 'Subscription', url, auto_update_hours }
-    });
-    if (res.ok) {
-      $('sub-name').value = '';
-      $('sub-url').value = '';
-      showToast(`Subscription added (${res.nodes_count} nodes)`);
-    } else {
-      showToast(res.error || 'Failed fetching subscription');
-    }
-  } catch (e) {
-    showToast(e.message);
-  }
-  btn.disabled = false;
-  btn.textContent = 'Add & Fetch';
-  await refreshState();
 };
 
 $('btn-add-rule').onclick = async () => {
@@ -1892,7 +2674,7 @@ function renderAppPicker() {
     if (a.running) {
       const b = document.createElement('span');
       b.className = 'mini-badge';
-      b.style.color = '#10b981';
+      b.style.color = '#22c55e';
       b.textContent = 'Running';
       row.appendChild(b);
     }
@@ -1986,7 +2768,7 @@ function connectWs() {
       } else if (msg.type === 'telemetry' && msg.telemetry) {
         liveTelemetry = msg.telemetry;
         renderFooterTraffic();
-        updateLiveRingAndStatus();
+        updateLiveTelemetryDom();
       } else if (msg.type === 'core_log' && msg.line) {
         coreLogs.push(msg.line);
         if (coreLogs.length > 250) coreLogs.shift();

@@ -641,7 +641,7 @@ pub fn generate_singbox_config_with_runtime(
         }
     }
 
-    let active_lbs = cfg.active_load_balancers();
+    let active_lbs = cfg.referenced_load_balancers();
     let test_url = cfg.active_test_target().url;
 
     for lb in &active_lbs {
@@ -1144,7 +1144,7 @@ impl SingBoxProcess {
         let mut lb_member_ports: HashMap<String, u16> = HashMap::new();
         let mut lb_listen_ports: HashMap<String, u16> = HashMap::new();
 
-        for lb in cfg.active_load_balancers() {
+        for lb in cfg.referenced_load_balancers() {
             if lb.strategy != "urltest" {
                 let mut group_members = Vec::new();
                 for pid in &lb.proxy_ids {
@@ -1336,6 +1336,7 @@ mod tests {
             enabled: true,
             strategy: "round_robin".into(),
             proxy_ids: vec!["p_vless".into(), "p_hy2".into(), "p_wdns".into()],
+            ..Default::default()
         }];
 
         cfg.rules = vec![

@@ -19,9 +19,10 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, RwLock};
 
 use crate::config::{
-    detect_os_prefers_dark, next_available_color_with_lbs, normalize_config, save_config,
-    validate_dedicated_port, validate_unique_entity_color, LoadBalanceGroup, OperatingMode,
-    ProxyProfile, RoutingRule, Subscription, TestTarget, XetunConfig,
+    detect_os_prefers_dark, generate_smart_lb_name, infer_lb_group_id, next_available_color_with_lbs,
+    normalize_config, save_config, validate_dedicated_port, validate_unique_entity_color,
+    CustomGroup, LoadBalanceGroup, OperatingMode, ProxyProfile, RoutingRule, Subscription,
+    TestTarget, XetunConfig,
 };
 use crate::desktop_shortcut::{create_desktop_shortcut, desktop_shortcut_exists};
 use crate::ring_log::{discover_linux_apps, RingLogStore};
@@ -199,6 +200,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/ping", get(api_ping))
         .route("/api/state", get(api_get_state))
         .route("/api/mode", post(api_set_mode))
+        .route("/api/groups", post(api_upsert_group))
+        .route("/api/groups/:id", delete(api_delete_group))
         .route("/api/load-balancers", post(api_upsert_load_balancer))
         .route("/api/load-balancers/:id", delete(api_delete_load_balancer))
         .route("/api/test-targets", post(api_save_test_targets))
@@ -341,9 +344,98 @@ async fn api_set_mode(
 }
 
 #[derive(Deserialize)]
-struct UpsertLoadBalancerReq {
+struct UpsertGroupReq {
     id: Option<String>,
     name: String,
+}
+
+async fn api_upsert_group(
+    State(state): State<AppState>,
+    Json(body): Json<UpsertGroupReq>,
+) -> impl IntoResponse {
+    let clean_name = body.name.trim().to_string();
+    if clean_name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Group name cannot be empty." })),
+        )
+            .into_response();
+    }
+
+    let group_id = {
+        let mut cfg = state.config.write().await;
+        let req_id = body.id.as_deref().map(str::trim).unwrap_or("");
+
+        let gid = if req_id == "default" {
+            cfg.default_group_name = clean_name;
+            "default".to_string()
+        } else if let Some(sub) = cfg.subscriptions.iter_mut().find(|s| s.id == req_id) {
+            sub.name = clean_name;
+            req_id.to_string()
+        } else if let Some(grp) = cfg.custom_groups.iter_mut().find(|g| g.id == req_id) {
+            grp.name = clean_name;
+            req_id.to_string()
+        } else {
+            let new_grp = CustomGroup {
+                id: format!("grp_{}", &uuid::Uuid::new_v4().to_string()[..8]),
+                name: clean_name,
+            };
+            let id_str = new_grp.id.clone();
+            cfg.custom_groups.push(new_grp);
+            id_str
+        };
+
+        normalize_config(&mut cfg);
+        let _ = save_config(&cfg);
+        gid
+    };
+
+    state.refresh_tray().await;
+    let cfg = state.config.read().await.clone();
+    let _ = state.state_tx.send(json!({
+        "type": "state_changed",
+        "config": cfg,
+        "last_error": null
+    }));
+    Json(json!({ "ok": true, "group_id": group_id, "config": cfg })).into_response()
+}
+
+async fn api_delete_group(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if id == "default" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "The Default group cannot be deleted (you can rename it)." })),
+        )
+            .into_response();
+    }
+
+    {
+        let mut cfg = state.config.write().await;
+        cfg.subscriptions.retain(|s| s.id != id);
+        cfg.custom_groups.retain(|g| g.id != id);
+        cfg.profiles.retain(|p| {
+            p.subscription_id.as_deref() != Some(id.as_str())
+                && p.group_id.as_deref() != Some(id.as_str())
+        });
+        cfg.load_balancers.retain(|lb| lb.group_id != id);
+        normalize_config(&mut cfg);
+        let _ = save_config(&cfg);
+    }
+
+    let _ = state.apply_runtime().await;
+    let cfg = state.config.read().await.clone();
+    Json(json!({ "ok": true, "config": cfg })).into_response()
+}
+
+#[derive(Deserialize)]
+struct UpsertLoadBalancerReq {
+    id: Option<String>,
+    name: Option<String>,
+    name_customized: Option<bool>,
+    group_id: Option<String>,
     color: Option<String>,
     enabled: Option<bool>,
     strategy: Option<String>,
@@ -358,7 +450,7 @@ async fn api_upsert_load_balancer(
     if body.proxy_ids.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Select at least 1 proxy config for the Load Balancer group." })),
+            Json(json!({ "ok": false, "error": "Select at least 1 proxy config for the Load Balancer." })),
         )
             .into_response();
     }
@@ -370,7 +462,7 @@ async fn api_upsert_load_balancer(
         }
     }
 
-    let saved_lb = {
+    let saved_id = {
         let mut cfg = state.config.write().await;
         let existing_id = body
             .id
@@ -381,7 +473,17 @@ async fn api_upsert_load_balancer(
 
         let raw_color = body.color.unwrap_or_default();
         let chosen_color = if raw_color.trim().is_empty() {
-            next_available_color_with_lbs(&cfg.profiles, &cfg.load_balancers, existing_id.as_deref())
+            if let Some(ref eid) = existing_id {
+                cfg.load_balancers
+                    .iter()
+                    .find(|x| &x.id == eid)
+                    .map(|x| x.color.clone())
+                    .unwrap_or_else(|| {
+                        next_available_color_with_lbs(&cfg.profiles, &cfg.load_balancers, Some(eid))
+                    })
+            } else {
+                next_available_color_with_lbs(&cfg.profiles, &cfg.load_balancers, None)
+            }
         } else {
             match validate_unique_entity_color(
                 &cfg.profiles,
@@ -397,46 +499,70 @@ async fn api_upsert_load_balancer(
             }
         };
 
-        let clean_name = if body.name.trim().is_empty() {
-            "Load Balancer".to_string()
-        } else {
-            body.name.trim().to_string()
-        };
-        let strategy = body.strategy.unwrap_or_else(|| "round_robin".to_string());
-        let enabled = if want_tunnel {
-            true
-        } else {
-            body.enabled.unwrap_or(true)
-        };
+        let raw_name = body.name.unwrap_or_default().trim().to_string();
+        let auto_named = generate_smart_lb_name(&cfg, &body.proxy_ids);
+        let inferred_group = infer_lb_group_id(&cfg, &body.proxy_ids);
 
-        let lb_obj = if let Some(eid) = existing_id {
+        let lb_id = if let Some(eid) = existing_id {
             let slot = cfg.load_balancers.iter_mut().find(|x| x.id == eid).unwrap();
-            slot.name = clean_name;
+            if !raw_name.is_empty() {
+                if slot.name != raw_name {
+                    slot.name_customized = body.name_customized.unwrap_or(true);
+                }
+                slot.name = raw_name;
+            }
             slot.color = chosen_color;
-            slot.enabled = enabled;
-            slot.strategy = strategy;
-            slot.proxy_ids = body.proxy_ids;
-            slot.clone()
+            slot.enabled = if want_tunnel {
+                true
+            } else {
+                body.enabled.unwrap_or(slot.enabled)
+            };
+            if let Some(st) = body.strategy {
+                slot.strategy = st;
+            }
+            if !slot.auto_generated {
+                slot.proxy_ids = body.proxy_ids;
+                slot.group_id = body
+                    .group_id
+                    .filter(|g| !g.trim().is_empty())
+                    .unwrap_or(inferred_group);
+            }
+            slot.id.clone()
         } else {
             let mut raw_id = body.id.unwrap_or_default().trim().to_string();
             if raw_id.is_empty() || !raw_id.starts_with("lb_") {
                 raw_id = format!("lb_{}", &uuid::Uuid::new_v4().to_string()[..8]);
             }
+            let final_name = if raw_name.is_empty() {
+                auto_named
+            } else {
+                raw_name.clone()
+            };
             let lb = LoadBalanceGroup {
-                id: raw_id,
-                name: clean_name,
+                id: raw_id.clone(),
+                name: final_name,
+                name_customized: !raw_name.is_empty() && body.name_customized.unwrap_or(false),
+                group_id: body
+                    .group_id
+                    .filter(|g| !g.trim().is_empty())
+                    .unwrap_or(inferred_group),
+                auto_generated: false,
                 color: chosen_color,
-                enabled,
-                strategy,
+                enabled: if want_tunnel {
+                    true
+                } else {
+                    body.enabled.unwrap_or(true)
+                },
+                strategy: body.strategy.unwrap_or_else(|| "round_robin".to_string()),
                 proxy_ids: body.proxy_ids,
             };
-            cfg.load_balancers.push(lb.clone());
-            lb
+            cfg.load_balancers.push(lb);
+            raw_id
         };
 
         if want_tunnel {
             cfg.mode = OperatingMode::Fixed;
-            cfg.active_proxy_id = lb_obj.id.clone();
+            cfg.active_proxy_id = lb_id.clone();
         }
 
         normalize_config(&mut cfg);
@@ -444,11 +570,12 @@ async fn api_upsert_load_balancer(
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e })))
                 .into_response();
         }
-        lb_obj
+        lb_id
     };
 
     let res = state.apply_runtime().await;
     let cfg = state.config.read().await.clone();
+    let saved_lb = cfg.load_balancers.iter().find(|x| x.id == saved_id).cloned();
     Json(json!({
         "ok": res.is_ok(),
         "error": res.err(),
@@ -464,6 +591,17 @@ async fn api_delete_load_balancer(
 ) -> impl IntoResponse {
     {
         let mut cfg = state.config.write().await;
+        if cfg
+            .load_balancers
+            .iter()
+            .any(|lb| lb.id == id && lb.auto_generated)
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "Auto group Load Balancer stays active automatically while the group has > 2 configs." })),
+            )
+                .into_response();
+        }
         cfg.load_balancers.retain(|lb| lb.id != id);
         normalize_config(&mut cfg);
         let _ = save_config(&cfg);
@@ -475,6 +613,7 @@ async fn api_delete_load_balancer(
         "error": res.err(),
         "config": cfg
     }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -556,6 +695,7 @@ async fn api_upsert_profile(
 #[derive(Deserialize)]
 struct UriImportReq {
     uris: String,
+    group_id: Option<String>,
 }
 
 async fn api_import_uri(
@@ -564,7 +704,14 @@ async fn api_import_uri(
 ) -> impl IntoResponse {
     let (added, errors) = {
         let mut cfg = state.config.write().await;
-        let (parsed, errs) = parse_bulk_text_configs(&body.uris, &cfg.profiles);
+        let (mut parsed, errs) = parse_bulk_text_configs(&body.uris, &cfg.profiles);
+        if let Some(gid) = body.group_id.as_deref().map(str::trim) {
+            if gid.starts_with("grp_") && cfg.custom_groups.iter().any(|g| g.id == gid) {
+                for p in &mut parsed {
+                    p.group_id = Some(gid.to_string());
+                }
+            }
+        }
         if !parsed.is_empty() {
             cfg.profiles.extend(parsed.clone());
             normalize_config(&mut cfg);
