@@ -282,6 +282,13 @@ impl Default for TestTarget {
 pub fn default_test_targets() -> Vec<TestTarget> {
     vec![
         TestTarget {
+            id: "tt_sens_gemini".to_string(),
+            name: "Gemini · gemini.google.com".to_string(),
+            url: "https://gemini.google.com".to_string(),
+            category: "sensitive".to_string(),
+            timeout_ms: 7000,
+        },
+        TestTarget {
             id: "tt_normal_google".to_string(),
             name: "Normal · Google 204".to_string(),
             url: "https://www.gstatic.com/generate_204".to_string(),
@@ -306,13 +313,6 @@ pub fn default_test_targets() -> Vec<TestTarget> {
             id: "tt_sens_openai".to_string(),
             name: "Sensitive · ChatGPT / OpenAI".to_string(),
             url: "https://chatgpt.com/cdn-cgi/trace".to_string(),
-            category: "sensitive".to_string(),
-            timeout_ms: 7000,
-        },
-        TestTarget {
-            id: "tt_sens_gemini".to_string(),
-            name: "Sensitive · Google Gemini".to_string(),
-            url: "https://gemini.google.com".to_string(),
             category: "sensitive".to_string(),
             timeout_ms: 7000,
         },
@@ -616,11 +616,12 @@ pub fn validate_dedicated_port(
 }
 
 pub fn normalize_config(cfg: &mut XetunConfig) {
-    if cfg.schema_version < 2 {
+    let prev_schema = cfg.schema_version;
+    if cfg.schema_version < 3 {
         if cfg.theme_mode.is_empty() {
             cfg.theme_mode = "system".to_string();
         }
-        cfg.schema_version = 2;
+        cfg.schema_version = 3;
     }
 
     if !matches!(cfg.ui_skin.as_str(), "manjaro" | "win11" | "macos") {
@@ -642,7 +643,23 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
 
     if cfg.test_targets.is_empty() {
         cfg.test_targets = default_test_targets();
+    } else if !cfg
+        .test_targets
+        .iter()
+        .any(|t| t.url.contains("gemini.google.com"))
+    {
+        cfg.test_targets.insert(
+            0,
+            TestTarget {
+                id: "tt_sens_gemini".to_string(),
+                name: "Gemini · gemini.google.com".to_string(),
+                url: "https://gemini.google.com".to_string(),
+                category: "sensitive".to_string(),
+                timeout_ms: 7000,
+            },
+        );
     }
+
     for t in &mut cfg.test_targets {
         if t.id.trim().is_empty() {
             t.id = format!("tt_{}", &Uuid::new_v4().to_string()[..8]);
@@ -651,6 +668,17 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
             t.timeout_ms = 5000;
         }
     }
+
+    if prev_schema < 3 && cfg.active_test_target_id == "tt_normal_google" {
+        if let Some(gem) = cfg
+            .test_targets
+            .iter()
+            .find(|t| t.url.contains("gemini.google.com"))
+        {
+            cfg.active_test_target_id = gem.id.clone();
+        }
+    }
+
     if !cfg
         .test_targets
         .iter()
@@ -711,6 +739,21 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
     let mut seen_lb = HashSet::new();
     cfg.load_balance_ids
         .retain(|id| valid_ids.contains(id) && seen_lb.insert(id.clone()));
+
+    let lb_referenced = cfg.active_proxy_id == LOAD_BALANCE_TARGET
+        || cfg.auto_fallback_target == LOAD_BALANCE_TARGET
+        || cfg
+            .rules
+            .iter()
+            .any(|r| r.enabled && r.target == LOAD_BALANCE_TARGET);
+
+    if lb_referenced && !cfg.profiles.is_empty() {
+        cfg.load_balance_enabled = true;
+        if cfg.load_balance_ids.is_empty() {
+            cfg.load_balance_ids = cfg.profiles.iter().take(3).map(|p| p.id.clone()).collect();
+        }
+    }
+
     if cfg.load_balance_ids.is_empty() {
         cfg.load_balance_enabled = false;
     }

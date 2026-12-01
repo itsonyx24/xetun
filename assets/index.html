@@ -8,7 +8,7 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- Fixed Zero-Shift Top Header -->
+    <!-- Compact Zero-Shift Top Header with Clickable Dropdown Menus -->
     <header class="top-header">
       <div class="header-left">
         <button class="power-ring-btn" id="btn-power-toggle" title="Quick Toggle: Direct / Active">
@@ -41,27 +41,99 @@
       </div>
 
       <div class="header-right">
-        <div class="mode-pills">
-          <button class="pill-btn" id="btn-mode-direct">Direct</button>
-          <button class="pill-btn" id="btn-mode-auto">Auto-Switch</button>
-          <button class="pill-btn" id="btn-mode-fixed">Tunnel (TUN)</button>
+        <!-- 1. Compact Mode Selector Menu -->
+        <div class="dd-wrap" id="wrap-mode">
+          <button type="button" class="dd-trigger mode-trigger" id="dd-mode-btn">
+            <span class="dot" id="dd-mode-dot" style="background:#52525b"></span>
+            <span class="dd-mode-text" id="dd-mode-label">Direct</span>
+            <span class="dd-caret">▾</span>
+          </button>
+          <div class="dd-menu hidden" id="dd-mode-menu" style="width:280px">
+            <div class="dd-section-title">Operating Mode</div>
+            <button type="button" class="dd-item" id="mi-mode-direct">
+              <span>Direct (Off)</span>
+              <span class="dd-check" id="chk-mi-direct"></span>
+            </button>
+            <button type="button" class="dd-item" id="mi-mode-auto-sys">
+              <span>Auto-Switch (System Proxy)</span>
+              <span class="dd-check" id="chk-mi-auto-sys"></span>
+            </button>
+            <button type="button" class="dd-item" id="mi-mode-auto-tun">
+              <span>Auto-Switch + TUN (All Apps)</span>
+              <span class="dd-check" id="chk-mi-auto-tun"></span>
+            </button>
+            <button type="button" class="dd-item" id="mi-mode-lb-tun">
+              <span>⚡ Tunnel (TUN) → Load Balance</span>
+              <span class="dd-check" id="chk-mi-lb-tun"></span>
+            </button>
+            <div class="dd-divider"></div>
+            <div class="dd-section-title">Single Proxy Tunnel (TUN)</div>
+            <div class="dd-scroll-list" id="dd-tunnel-proxies"></div>
+          </div>
         </div>
 
-        <label class="tun-check" title="Force all apps (even Firefox/Chrome with custom DNS/No Proxy) into Auto-Switch via TUN">
-          <input type="checkbox" id="chk-auto-tun">
-          <span>TUN</span>
-          <span class="mini-badge" id="tun-auth-badge">1x auth</span>
-        </label>
+        <!-- 2. Compact Load Balance Quick Menu -->
+        <div class="dd-wrap" id="wrap-lb">
+          <button type="button" class="dd-trigger" id="dd-lb-btn">
+            <span id="dd-lb-label">⚡ LB: Off</span>
+            <span class="dd-caret">▾</span>
+          </button>
+          <div class="dd-menu hidden" id="dd-lb-menu" style="width:310px">
+            <div style="display:flex; justify-content:space-between; align-items:center; padding:6px 10px;">
+              <strong>⚡ Speed Load Balancer</strong>
+              <label class="switch">
+                <input type="checkbox" id="dd-chk-lb">
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div style="padding:4px 10px 8px;">
+              <select id="dd-lb-strategy" class="select select-xs">
+                <option value="round_robin">Multi-Stream Speed Boost (Round-Robin)</option>
+                <option value="least_connections">Smart Least-Load (Least Conns)</option>
+                <option value="urltest">Lowest-Ping Failover (URLTest)</option>
+              </select>
+            </div>
+            <div class="dd-section-title">Select Configs in Pool</div>
+            <div class="dd-scroll-list" id="dd-lb-proxies"></div>
+            <div class="dd-divider"></div>
+            <div style="display:flex; gap:6px; padding:6px 10px;">
+              <button type="button" class="btn btn-xs" id="dd-btn-lb-fast" style="flex:1">Select Working</button>
+              <button type="button" class="btn btn-primary btn-xs" id="dd-btn-lb-tun" style="flex:1">Tunnel LB</button>
+            </div>
+          </div>
+        </div>
 
-        <select id="fixed-proxy-select" class="select select-xs fixed-proxy-slot invisible-slot" title="Active Tunnel Node or Load Balance Pool"></select>
-
-        <button class="btn btn-xs" id="btn-desktop-shortcut" title="Create Xetun shortcut on your Desktop">
-          <span id="desktop-btn-label">+ Desktop</span>
-        </button>
-
-        <button class="btn btn-xs" id="btn-cycle-theme" title="Cycle Appearance: System Auto / Dark / Light">
-          <span id="theme-label">Auto</span>
-        </button>
+        <!-- 3. Compact Tools & Theme Menu -->
+        <div class="dd-wrap" id="wrap-tools">
+          <button type="button" class="dd-trigger" id="dd-tools-btn">
+            <span>⚙ Menu</span>
+            <span class="dd-caret">▾</span>
+          </button>
+          <div class="dd-menu hidden" id="dd-tools-menu" style="width:240px">
+            <div class="dd-section-title">OS Theme Skin</div>
+            <div class="dd-pill-row">
+              <button type="button" class="btn btn-xs" data-skin-choice="manjaro">Manjaro</button>
+              <button type="button" class="btn btn-xs" data-skin-choice="win11">Win 11</button>
+              <button type="button" class="btn btn-xs" data-skin-choice="macos">macOS</button>
+            </div>
+            <div class="dd-section-title" style="margin-top:6px">Appearance</div>
+            <div class="dd-pill-row">
+              <button type="button" class="btn btn-xs" data-tmode="system">Auto OS</button>
+              <button type="button" class="btn btn-xs" data-tmode="dark">Dark</button>
+              <button type="button" class="btn btn-xs" data-tmode="light">Light</button>
+            </div>
+            <div class="dd-divider"></div>
+            <button type="button" class="dd-item" id="dd-btn-desktop">
+              <span id="desktop-btn-label">+ Add Shortcut to Desktop</span>
+            </button>
+            <button type="button" class="dd-item" id="dd-btn-targets">
+              <span>🎯 Manage Test URLs</span>
+            </button>
+            <button type="button" class="dd-item" id="dd-btn-export">
+              <span>💾 Export JSON Backup</span>
+            </button>
+          </div>
+        </div>
       </div>
     </header>
 
@@ -76,8 +148,8 @@
           <button class="btn btn-sm" id="btn-open-subs">Subscriptions (<span id="cnt-subs">0</span>)</button>
           <div class="test-group">
             <button class="btn btn-accent-soft btn-sm" id="btn-test-all" title="Test latency of visible configs against selected target URL">⚡ Test All</button>
-            <select id="test-target-select" class="select select-sm test-target-sel" title="Select Test Target URL (Normal / Media / Sensitive Services)"></select>
-            <button class="btn btn-xs" id="btn-open-targets" title="Manage Test URLs (Normal & Sensitive Services)">⚙ URLs</button>
+            <select id="test-target-select" class="select select-sm test-target-sel" title="Select Test Target URL (Gemini / Normal / Media / Sensitive)"></select>
+            <button class="btn btn-xs" id="btn-open-targets" title="Manage Test URLs">⚙</button>
           </div>
         </div>
         <div class="toolbar-right">
@@ -96,7 +168,7 @@
             <span class="lb-title">⚡ Speed Load Balancer</span>
             <span class="mini-badge lb-badge" id="lb-count-badge">0 selected</span>
           </div>
-          <select id="lb-strategy-select" class="select select-xs" title="Load Balancing Strategy">
+          <select id="lb-strategy-select" class="select select-xs" style="width:245px" title="Load Balancing Strategy">
             <option value="round_robin">Multi-Stream Speed Boost (Round-Robin)</option>
             <option value="least_connections">Smart Least-Load (Least Connections)</option>
             <option value="urltest">Lowest-Ping Auto Failover (URLTest)</option>
@@ -109,12 +181,10 @@
         </div>
       </div>
 
-      <!-- Group Tabs (All / Manual / Protocol Filters / Subscriptions) -->
       <div class="group-bar">
         <div class="group-tabs" id="group-tabs"></div>
       </div>
 
-      <!-- Subscription Usage & Expiry Strip -->
       <div class="sub-strip hidden" id="sub-strip">
         <div class="sub-strip-left">
           <span class="sub-strip-name" id="sub-strip-name"></span>
@@ -126,7 +196,7 @@
           <span id="sub-strip-expire"></span>
         </div>
         <div class="sub-strip-right">
-          <select id="sub-strip-interval" class="select select-xs">
+          <select id="sub-strip-interval" class="select select-xs" style="width:115px">
             <option value="0">Auto: Off</option>
             <option value="1">Auto: 1h</option>
             <option value="3">Auto: 3h</option>
@@ -139,7 +209,6 @@
         </div>
       </div>
 
-      <!-- Proxies Data Table -->
       <div class="table-scroll">
         <table class="data-table">
           <thead>
@@ -158,15 +227,16 @@
       </div>
     </main>
 
-    <!-- PAGE 2: AUTO-SWITCH -->
+    <!-- PAGE 2: AUTO-SWITCH (With Direct Load Balance Integration!) -->
     <main class="page-panel hidden" id="page-autoswitch">
       <div class="info-banner">
-        <div>
-          <strong>Auto-Switch Smart Router:</strong> Rules evaluate top-to-bottom. Route specific apps or domains to any single proxy or to <strong>⚡ Load Balance Pool</strong> — unmatched traffic goes to Fallback.
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <span><strong>Auto-Switch Router:</strong> Route apps (e.g. <code>chrome</code>, <code>firefox</code> — covers all variants automatically) or domains to any proxy or <strong>⚡ Load Balance Pool</strong>.</span>
+          <button type="button" class="btn btn-xs" id="btn-autoswitch-lb-cfg">⚡ Configure LB Pool (<span id="as-lb-cnt">0</span>)</button>
         </div>
         <div class="fallback-inline">
           <span>Fallback:</span>
-          <select id="fallback-select" class="select select-xs" style="width:195px"></select>
+          <select id="fallback-select" class="select select-xs" style="width:205px"></select>
         </div>
       </div>
 
@@ -182,7 +252,7 @@
           <option value="process_path">Binary Path</option>
         </select>
         <div class="pattern-wrap">
-          <input id="nr-pattern" class="input mono" type="text" placeholder="firefox, chrome, youtube.com, or 1.1.1.1">
+          <input id="nr-pattern" class="input mono" type="text" placeholder="chrome, firefox, youtube.com, or 1.1.1.1">
           <button class="btn btn-sm" id="btn-pick-app">Pick App</button>
         </div>
         <select id="nr-target" class="select"></select>
@@ -199,7 +269,7 @@
       </div>
     </main>
 
-    <!-- PAGE 3: ACTIVITY (1,000 Connections + Core & WhiteDNS Logs) -->
+    <!-- PAGE 3: ACTIVITY -->
     <main class="page-panel hidden" id="page-activity">
       <div class="page-toolbar">
         <div class="seg-control">
@@ -236,7 +306,6 @@
     <!-- PAGE 4: SETTINGS -->
     <main class="page-panel hidden" id="page-settings">
       <div class="settings-grid">
-        <!-- Card 1: Themes & Desktop -->
         <div class="card">
           <h3>OS Theme & Appearance</h3>
           <p class="muted">Choose your preferred desktop aesthetic and sync Dark/Light mode automatically with your OS or set manually.</p>
@@ -283,10 +352,9 @@
           </div>
         </div>
 
-        <!-- Card 2: Multi-Purpose Test URLs -->
         <div class="card">
           <h3>Latency & Service Test Targets</h3>
-          <p class="muted">Configure test URLs for normal connectivity checks vs sensitive services (ChatGPT, Gemini, Banking, Streaming).</p>
+          <p class="muted">Defaults to <code>gemini.google.com</code>. Switch between sensitive AI/Web endpoints and fast 204 checks.</p>
           <div class="field" style="margin-bottom:10px">
             <label>Active Test Target</label>
             <select id="set-active-target" class="select"></select>
@@ -294,7 +362,6 @@
           <button class="btn btn-primary btn-sm" id="btn-settings-targets">Manage Test URLs</button>
         </div>
 
-        <!-- Card 3: Engine Ports & DNS -->
         <div class="card">
           <h3>Engine Ports & DNS</h3>
           <div class="form-grid">
@@ -312,7 +379,7 @@
             </div>
             <label class="checkbox-row">
               <input type="checkbox" id="set-bypass-lan">
-              <span>Bypass Private / LAN IPs (10.0.0.0/8, 192.168.0.0/16, localhost)</span>
+              <span>Bypass Private / LAN IPs (192.168.0.0/16, 172.16.0.0/12, localhost)</span>
             </label>
             <div>
               <button class="btn btn-primary btn-sm" id="btn-save-settings">Save Network Settings</button>
@@ -320,7 +387,6 @@
           </div>
         </div>
 
-        <!-- Card 4: Backup & Migration -->
         <div class="card">
           <h3>Backup & Migration</h3>
           <p class="muted">Supports Xetun JSON backups, sing-box JSON, CrimsonProxy JSON, and SwitchyOmega <code>.bak</code> files.</p>
@@ -351,7 +417,7 @@
     </footer>
   </div>
 
-  <!-- Modal: Universal Add / Edit Proxy (All 15 Protocols + WhiteDNS!) -->
+  <!-- Modal: Universal Add / Edit Proxy -->
   <div class="modal-backdrop hidden" id="proxy-modal">
     <div class="modal modal-lg">
       <div class="modal-header">
@@ -394,7 +460,7 @@
             <input id="pm-port" class="input mono" type="number" min="1" max="65535" placeholder="443">
           </div>
 
-          <!-- WhiteDNS Specific Fields -->
+          <!-- WhiteDNS -->
           <div class="field proto-field" data-protos="white_dns" style="grid-column: 1 / -1">
             <label>Tunnel NS Domain(s) (comma-separated, e.g. t1.example.com, t2.example.com)</label>
             <input id="pm-wdns-domains" class="input mono" type="text" placeholder="t.example.com">
@@ -428,7 +494,7 @@
             <textarea id="pm-wdns-resolvers" class="textarea mono" rows="3" placeholder="auto (uses ISP DHCP DNS + 217.218.127.127, 178.22.122.100, 8.8.8.8, 1.1.1.1...)"></textarea>
           </div>
 
-          <!-- VLESS / VMess / TUIC Auth -->
+          <!-- Auth -->
           <div class="field proto-field" data-protos="vless,vmess,tuic">
             <label>UUID</label>
             <input id="pm-uuid" class="input mono" type="text" placeholder="00000000-0000-0000-0000-000000000000">
@@ -498,7 +564,7 @@
             <input id="pm-ws-host" class="input mono" type="text">
           </div>
 
-          <!-- Hysteria / Hysteria2 / TUIC -->
+          <!-- Hysteria / TUIC -->
           <div class="field proto-field" data-protos="hysteria2,hysteria">
             <label>Obfs Type (e.g. salamander)</label>
             <input id="pm-obfs" class="input mono" type="text" placeholder="salamander">
@@ -609,7 +675,7 @@
     </div>
   </div>
 
-  <!-- Modal: Universal Import (URIs / Base64 / WireGuard .conf / sing-box JSON / WhiteDNS) -->
+  <!-- Modal: Universal Import -->
   <div class="modal-backdrop hidden" id="uri-modal">
     <div class="modal" style="max-width:600px">
       <div class="modal-header">
@@ -638,18 +704,18 @@
   <div class="modal-backdrop hidden" id="targets-modal">
     <div class="modal" style="max-width:660px">
       <div class="modal-header">
-        <h2>Test URL Targets (Normal &amp; Sensitive Services)</h2>
+        <h2>Test URL Targets (Gemini, Sensitive &amp; Normal)</h2>
         <button class="btn btn-ghost btn-xs" id="tm-close">✕</button>
       </div>
       <div class="modal-body">
-        <p class="muted">Add custom test endpoints so you can verify normal connectivity as well as strict/sensitive services (e.g. ChatGPT, Gemini, Banking, Streaming) before switching.</p>
+        <p class="muted">Add custom test endpoints so you can verify sensitive services (e.g. <code>gemini.google.com</code>, ChatGPT, Banking) as well as standard 204 checks.</p>
         <div class="target-form-grid" style="margin-bottom:14px">
           <input id="tt-name" class="input" type="text" placeholder="Label (e.g. Sensitive · Claude AI)">
           <input id="tt-url" class="input mono" type="text" placeholder="https://claude.ai">
           <select id="tt-cat" class="select">
+            <option value="sensitive">Sensitive</option>
             <option value="normal">Normal</option>
             <option value="media">Media</option>
-            <option value="sensitive">Sensitive</option>
           </select>
           <button class="btn btn-primary" id="btn-add-target">+ Add</button>
         </div>
@@ -692,7 +758,7 @@
         <button class="btn btn-ghost btn-xs" id="am-close">✕</button>
       </div>
       <div class="modal-body">
-        <input id="am-search" class="input" type="text" placeholder="Search running or installed apps (e.g. firefox, chrome, telegram, code)..." style="margin-bottom:10px">
+        <input id="am-search" class="input" type="text" placeholder="Search running or installed apps (e.g. chrome, firefox, telegram, code)..." style="margin-bottom:10px">
         <div class="app-list" id="am-list"></div>
       </div>
     </div>

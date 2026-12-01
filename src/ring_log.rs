@@ -287,6 +287,47 @@ fn parse_clash_connection(c: &Value) -> Option<RequestLogEntry> {
     })
 }
 
+fn canonicalize_app_id(raw_bin: &str) -> Option<(String, Option<&'static str>)> {
+    let lower = raw_bin.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.starts_with("kworker")
+        || lower.starts_with("irq/")
+        || lower == "chrome_crashpad"
+        || lower == "chrome-sandbox"
+        || lower == "crashhelper"
+    {
+        return None;
+    }
+
+    match lower.as_str() {
+        "chrome"
+        | "google-chrome"
+        | "google-chrome-stable"
+        | "google-chrome-beta"
+        | "google-chrome-unstable" => Some(("chrome".to_string(), Some("Google Chrome (All Variants)"))),
+        "firefox"
+        | "firefox-bin"
+        | "firefox-esr"
+        | "firefox-developer-edition"
+        | "firefox-nightly" => Some(("firefox".to_string(), Some("Mozilla Firefox (All Variants)"))),
+        "brave" | "brave-browser" | "brave-browser-stable" => {
+            Some(("brave".to_string(), Some("Brave Browser (All Variants)")))
+        }
+        "msedge"
+        | "microsoft-edge"
+        | "microsoft-edge-stable"
+        | "microsoft-edge-beta"
+        | "microsoft-edge-dev" => Some(("msedge".to_string(), Some("Microsoft Edge (All Variants)"))),
+        "chromium" | "chromium-browser" => {
+            Some(("chromium".to_string(), Some("Chromium Browser")))
+        }
+        "telegram" | "telegram-desktop" => {
+            Some(("telegram-desktop".to_string(), Some("Telegram Desktop")))
+        }
+        _ => Some((raw_bin.trim().to_string(), None)),
+    }
+}
+
 pub fn discover_linux_apps() -> Vec<AppEntry> {
     let mut map: BTreeMap<String, AppEntry> = BTreeMap::new();
 
@@ -299,18 +340,20 @@ pub fn discover_linux_apps() -> Vec<AppEntry> {
             }
             let comm_path = entry.path().join("comm");
             if let Ok(comm) = fs::read_to_string(comm_path) {
-                let proc_name = comm.trim().to_string();
-                if proc_name.is_empty()
-                    || proc_name.starts_with("kworker")
-                    || proc_name.starts_with("irq/")
-                {
-                    continue;
+                if let Some((canon_id, canon_disp)) = canonicalize_app_id(&comm) {
+                    map.entry(canon_id.clone())
+                        .and_modify(|e| {
+                            e.running = true;
+                            if let Some(d) = canon_disp {
+                                e.display_name = d.to_string();
+                            }
+                        })
+                        .or_insert_with(|| AppEntry {
+                            process_name: canon_id.clone(),
+                            display_name: canon_disp.unwrap_or(canon_id.as_str()).to_string(),
+                            running: true,
+                        });
                 }
-                map.entry(proc_name.clone()).or_insert_with(|| AppEntry {
-                    process_name: proc_name.clone(),
-                    display_name: proc_name,
-                    running: true,
-                });
             }
         }
     }
@@ -350,13 +393,18 @@ pub fn discover_linux_apps() -> Vec<AppEntry> {
                     }
                     if !no_display {
                         if let (Some(disp), Some(bin)) = (app_name, exec_bin) {
-                            map.entry(bin.clone())
-                                .and_modify(|e| e.display_name = disp.clone())
-                                .or_insert(AppEntry {
-                                    process_name: bin,
-                                    display_name: disp,
-                                    running: false,
-                                });
+                            if let Some((canon_id, canon_disp)) = canonicalize_app_id(&bin) {
+                                let final_disp = canon_disp
+                                    .map(|s| s.to_string())
+                                    .unwrap_or(disp);
+                                map.entry(canon_id.clone())
+                                    .and_modify(|e| e.display_name = final_disp.clone())
+                                    .or_insert(AppEntry {
+                                        process_name: canon_id,
+                                        display_name: final_disp,
+                                        running: false,
+                                    });
+                            }
                         }
                     }
                 }

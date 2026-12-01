@@ -29,6 +29,14 @@ const SKIN_LABELS = {
   macos: 'macOS'
 };
 
+const MULTI_VARIANT_APPS = new Set([
+  'chrome', 'google-chrome', 'google-chrome-stable', 'google-chrome-beta', 'google-chrome-unstable',
+  'firefox', 'firefox-bin', 'firefox-esr', 'firefox-developer-edition', 'firefox-nightly',
+  'brave', 'brave-browser', 'brave-browser-stable',
+  'msedge', 'microsoft-edge', 'microsoft-edge-stable',
+  'chromium', 'chromium-browser', 'telegram', 'telegram-desktop'
+]);
+
 let appState = null;
 let logs = [];
 let coreLogs = [];
@@ -37,7 +45,7 @@ let activePage = 'proxies';
 let activeGroupTab = 'all';
 let activeActivityTab = 'connections';
 let latencyMap = new Map();
-let sortField = null; // 'latency' | 'name' | 'protocol'
+let sortField = null;
 let sortAsc = true;
 let editingProxyId = null;
 let portModalProxyId = null;
@@ -82,10 +90,28 @@ function protoLabel(proto) {
   return PROTO_LABELS[proto] || String(proto || '').toUpperCase();
 }
 
+function closeAllHeaderMenus(exceptId = null) {
+  ['dd-mode-menu', 'dd-lb-menu', 'dd-tools-menu'].forEach((id) => {
+    if (id !== exceptId) $(id)?.classList.add('hidden');
+  });
+}
+
+function toggleHeaderMenu(menuId) {
+  const el = $(menuId);
+  const willOpen = el.classList.contains('hidden');
+  closeAllHeaderMenus(menuId);
+  el.classList.toggle('hidden', !willOpen);
+}
+
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.dd-wrap') && !e.target.closest('#btn-autoswitch-lb-cfg')) {
+    closeAllHeaderMenus();
+  }
+});
+
 function resolveEffectiveTheme(themeMode, backendPrefersDark) {
   if (themeMode === 'light') return 'light';
   if (themeMode === 'dark') return 'dark';
-  // System sync: combine OS backend detection (KDE/GNOME) + WebView prefers-color-scheme
   if (typeof backendPrefersDark === 'boolean') {
     return backendPrefersDark ? 'dark' : 'light';
   }
@@ -102,9 +128,7 @@ function applyAppearance(cfg, sysDark) {
 
   document.documentElement.setAttribute('data-skin', skin);
   document.documentElement.setAttribute('data-theme', resolved);
-
   $('header-skin-tag').textContent = SKIN_LABELS[skin] || 'Manjaro';
-  $('theme-label').textContent = tmode === 'system' ? `Auto (${resolved === 'dark' ? '☾' : '☀'})` : tmode === 'dark' ? '☾ Dark' : '☀ Light';
 
   document.querySelectorAll('[data-skin-choice]').forEach((el) => {
     el.classList.toggle('active', el.getAttribute('data-skin-choice') === skin);
@@ -139,7 +163,7 @@ async function refreshState() {
 }
 
 function renderAll() {
-  const { config, last_error, tun_capable, system_prefers_dark, desktop_shortcut_exists, whitedns_desktop_available } = appState;
+  const { config, last_error, system_prefers_dark, desktop_shortcut_exists, whitedns_desktop_available } = appState;
   applyAppearance(config, system_prefers_dark);
 
   $('cnt-proxies').textContent = String(config.profiles.length);
@@ -147,13 +171,13 @@ function renderAll() {
   $('cnt-rules').textContent = String(config.rules.length);
   $('cnt-logs').textContent = String(logs.length);
 
-  // Desktop shortcut status
-  $('desktop-btn-label').textContent = desktop_shortcut_exists ? '✓ Desktop' : '+ Desktop';
+  $('desktop-btn-label').textContent = desktop_shortcut_exists
+    ? '✓ Desktop Shortcut Installed'
+    : '+ Add Shortcut to Desktop';
   $('set-shortcut-status').textContent = desktop_shortcut_exists
     ? '✓ Shortcut is installed on Desktop & Application Menu (click to update)'
     : 'Create launcher icon on Desktop & Application Menu';
 
-  // WhiteDNS Desktop auto-detect banner
   $('wdns-detect-banner').classList.toggle('hidden', !whitedns_desktop_available);
 
   const errEl = $('error-banner');
@@ -164,17 +188,18 @@ function renderAll() {
     errEl.classList.add('hidden');
   }
 
-  // Dual-color indicator
   const lbIds = config.load_balance_ids || [];
   const lbActive = Boolean(config.load_balance_enabled && lbIds.length > 0);
   const activeProxy = config.profiles.find((p) => p.id === config.active_proxy_id);
   let outerColor = '#3f3f46';
   let innerColor = '#52525b';
   let statusText = 'Direct (Off)';
+  let modeShort = 'Direct';
 
   if (config.mode === 'auto_switch') {
     outerColor = '#dc2626';
     innerColor = last_error ? '#f59e0b' : '#10b981';
+    modeShort = config.auto_switch_tun ? 'Auto-Switch (TUN)' : 'Auto-Switch (Sys)';
     statusText = config.auto_switch_tun
       ? `Auto-Switch (TUN)${lbActive ? ` · LB (${lbIds.length})` : ''}`
       : `Auto-Switch (SysProxy)${lbActive ? ` · LB (${lbIds.length})` : ''}`;
@@ -182,53 +207,37 @@ function renderAll() {
     if (lbActive && config.active_proxy_id === 'load_balance') {
       outerColor = '#8b5cf6';
       innerColor = last_error ? '#f59e0b' : '#10b981';
+      modeShort = `Tunnel: ⚡ LB (${lbIds.length})`;
       statusText = `Tunnel (TUN) → ⚡ Load Balance (${lbIds.length} nodes)`;
     } else if (activeProxy) {
       outerColor = activeProxy.color;
       innerColor = last_error ? '#f59e0b' : '#10b981';
+      modeShort = `Tunnel: ${activeProxy.name}`;
       statusText = `Tunnel (TUN) → ${activeProxy.name}`;
     }
   }
 
   $('tray-preview').style.borderColor = outerColor;
   $('tray-preview-inner').style.background = innerColor;
+  $('dd-mode-dot').style.background = outerColor;
+  $('dd-mode-label').textContent = modeShort;
   $('footer-dot').style.background = outerColor;
   $('footer-status').textContent = statusText;
 
-  $('btn-mode-direct').classList.toggle('active', config.mode === 'direct');
-  $('btn-mode-auto').classList.toggle('active', config.mode === 'auto_switch');
-  $('btn-mode-fixed').classList.toggle('active', config.mode === 'fixed');
+  // Render Mode Popover Menu
+  renderModeMenu(config, lbIds, lbActive);
 
-  $('chk-auto-tun').checked = Boolean(config.auto_switch_tun);
-  const authBadge = $('tun-auth-badge');
-  authBadge.textContent = tun_capable ? 'Ready' : '1x auth';
-  authBadge.style.color = tun_capable ? '#10b981' : '#f59e0b';
-
-  // Fixed header Tunnel selector (never shifts header width!)
-  const fixedSel = $('fixed-proxy-select');
-  fixedSel.innerHTML = '';
-  if (lbActive) {
-    const lbOpt = document.createElement('option');
-    lbOpt.value = 'load_balance';
-    lbOpt.textContent = `⚡ Load Balance (${lbIds.length})`;
-    fixedSel.appendChild(lbOpt);
-  }
-  for (const p of config.profiles) {
-    const opt = document.createElement('option');
-    opt.value = p.id;
-    opt.textContent = `${p.name} (${protoLabel(p.protocol)})`;
-    fixedSel.appendChild(opt);
-  }
-  if (config.active_proxy_id) fixedSel.value = config.active_proxy_id;
-  fixedSel.classList.toggle('invisible-slot', config.mode !== 'fixed' || (config.profiles.length === 0 && !lbActive));
-
-  // Load Balance Bar
+  // Render LB Popover Menu & Proxies LB Bar
+  $('dd-lb-label').textContent = lbActive ? `⚡ LB: ON (${lbIds.length})` : '⚡ LB: Off';
+  $('dd-chk-lb').checked = Boolean(config.load_balance_enabled);
+  $('dd-lb-strategy').value = config.load_balance_strategy || 'round_robin';
   $('chk-lb-enabled').checked = Boolean(config.load_balance_enabled);
   $('lb-bar').classList.toggle('lb-active', lbActive);
   $('lb-count-badge').textContent = `${lbIds.length} selected`;
+  $('as-lb-cnt').textContent = String(lbIds.length);
   $('lb-strategy-select').value = config.load_balance_strategy || 'round_robin';
+  renderLbMenuProxies(config, lbIds);
 
-  // Test Target Dropdowns
   renderTestTargetSelectors();
 
   const dedicatedCount = config.profiles.filter((p) => p.local_port_enabled && p.local_port).length;
@@ -247,6 +256,72 @@ function renderAll() {
   renderSubsModalList();
   renderTargetsModalList();
   renderSettings();
+}
+
+function renderModeMenu(config, lbIds, lbActive) {
+  const isDirect = config.mode === 'direct';
+  const isAutoSys = config.mode === 'auto_switch' && !config.auto_switch_tun;
+  const isAutoTun = config.mode === 'auto_switch' && config.auto_switch_tun;
+  const isLbTun = config.mode === 'fixed' && lbActive && config.active_proxy_id === 'load_balance';
+
+  $('mi-mode-direct').classList.toggle('active', isDirect);
+  $('chk-mi-direct').textContent = isDirect ? '✓' : '';
+
+  $('mi-mode-auto-sys').classList.toggle('active', isAutoSys);
+  $('chk-mi-auto-sys').textContent = isAutoSys ? '✓' : '';
+
+  $('mi-mode-auto-tun').classList.toggle('active', isAutoTun);
+  $('chk-mi-auto-tun').textContent = isAutoTun ? '✓' : '';
+
+  $('mi-mode-lb-tun').classList.toggle('active', isLbTun);
+  $('chk-mi-lb-tun').textContent = isLbTun ? '✓' : '';
+
+  const list = $('dd-tunnel-proxies');
+  list.innerHTML = '';
+  for (const p of config.profiles) {
+    const active = config.mode === 'fixed' && config.active_proxy_id === p.id;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `dd-item${active ? ' active' : ''}`;
+    const lat = latencyMap.get(p.id);
+    const pingTxt = lat?.ok ? `${lat.delay_ms}ms` : protoLabel(p.protocol);
+    btn.innerHTML = `<span style="display:flex;align-items:center;gap:6px;overflow:hidden;text-overflow:ellipsis"><span class="dot" style="background:${p.color}"></span><span class="pname"></span></span><span class="mono" style="font-size:11px;color:var(--text-muted)">${active ? '✓' : pingTxt}</span>`;
+    btn.querySelector('.pname').textContent = p.name;
+    btn.onclick = async () => {
+      closeAllHeaderMenus();
+      try {
+        const res = await api('/api/mode', { method: 'POST', body: { mode: 'fixed', active_proxy_id: p.id } });
+        if (res.error) showToast(res.error);
+      } catch (e) {
+        showToast(e.message);
+      }
+      await refreshState();
+    };
+    list.appendChild(btn);
+  }
+}
+
+function renderLbMenuProxies(config, lbIds) {
+  const lbSet = new Set(lbIds);
+  const box = $('dd-lb-proxies');
+  box.innerHTML = '';
+  if (config.profiles.length === 0) {
+    box.innerHTML = '<div class="muted" style="padding:8px 10px;margin:0">No configs added yet.</div>';
+    return;
+  }
+  for (const p of config.profiles) {
+    const lbl = document.createElement('label');
+    lbl.className = 'dd-item';
+    lbl.style.cursor = 'pointer';
+    const lat = latencyMap.get(p.id);
+    const ping = lat?.ok ? `${lat.delay_ms}ms` : '';
+    lbl.innerHTML = `<span style="display:flex;align-items:center;gap:7px;overflow:hidden"><input type="checkbox"><span class="dot" style="background:${p.color}"></span><span class="pname"></span></span><span class="mono" style="font-size:11px;color:var(--text-muted)">${ping}</span>`;
+    lbl.querySelector('.pname').textContent = p.name;
+    const chk = lbl.querySelector('input');
+    chk.checked = lbSet.has(p.id);
+    chk.onchange = () => toggleProfileInLb(p.id, chk.checked);
+    box.appendChild(lbl);
+  }
 }
 
 function renderTestTargetSelectors() {
@@ -429,7 +504,6 @@ function renderProxyTable() {
     const tdIdx = document.createElement('td');
     tdIdx.innerHTML = `<span class="dot" style="background:${p.color}; margin-right:6px"></span><span class="mono">${isTunnelActive ? '✓' : idx + 1}</span>`;
 
-    // LB Checkbox cell
     const tdLb = document.createElement('td');
     const lbChk = document.createElement('input');
     lbChk.type = 'checkbox';
@@ -555,7 +629,7 @@ async function toggleProfileInLb(id, checked) {
     method: 'POST',
     body: {
       ids,
-      enabled: ids.length > 0 ? appState.config.load_balance_enabled : false
+      enabled: ids.length > 0 ? true : false
     }
   });
   await refreshState();
@@ -585,13 +659,16 @@ function openPortModal(p) {
   $('port-modal').classList.remove('hidden');
 }
 
+// Always offer ⚡ Load Balance Pool in Auto-Switch target selects!
 function fillTargetSelect(selectEl) {
   selectEl.innerHTML = '';
   const lbIds = appState.config.load_balance_ids || [];
-  if (appState.config.load_balance_enabled && lbIds.length > 0) {
+  if (appState.config.profiles.length > 0) {
     const lbOpt = document.createElement('option');
     lbOpt.value = 'load_balance';
-    lbOpt.textContent = `⚡ Load Balance Pool (${lbIds.length} nodes)`;
+    lbOpt.textContent = lbIds.length > 0
+      ? `⚡ Load Balance Pool (${lbIds.length} nodes)`
+      : '⚡ Load Balance Pool (Auto)';
     selectEl.appendChild(lbOpt);
   }
   for (const p of appState.config.profiles) {
@@ -618,6 +695,8 @@ function renderRules() {
   fillTargetSelect($('nr-target'));
   if (prevTarget && [...$('nr-target').options].some((o) => o.value === prevTarget)) {
     $('nr-target').value = prevTarget;
+  } else if (config.profiles[0]) {
+    $('nr-target').value = config.load_balance_enabled ? 'load_balance' : config.profiles[0].id;
   }
 
   const q = $('rules-filter').value.trim().toLowerCase();
@@ -683,7 +762,9 @@ function renderRules() {
     const tbadge = document.createElement('span');
     tbadge.className = 'proto-pill';
     tbadge.style.textAlign = 'center';
-    tbadge.textContent = typeNames[r.match_type] || r.match_type;
+    const isMulti = r.match_type === 'process_name' && MULTI_VARIANT_APPS.has((r.pattern || '').trim().toLowerCase());
+    tbadge.textContent = isMulti ? 'App · All Variants' : (typeNames[r.match_type] || r.match_type);
+    if (isMulti) tbadge.style.borderColor = 'var(--accent)';
 
     const pat = document.createElement('input');
     pat.className = 'input input-xs mono';
@@ -707,6 +788,7 @@ function renderRules() {
     tsel.onchange = () => {
       const next = [...config.rules];
       next[i] = { ...r, target: tsel.value };
+      if (tsel.value === 'load_balance') showToast('Rule routed to ⚡ Load Balance Pool');
       saveRules(next);
     };
 
@@ -1061,7 +1143,7 @@ function openProxyModal(p = null) {
   $('proxy-modal').classList.remove('hidden');
 }
 
-// 4-Page Navigation
+// Navigation
 function switchPage(page) {
   activePage = page;
   document.querySelectorAll('.nav-tab').forEach((b) =>
@@ -1076,7 +1158,42 @@ document.querySelectorAll('.nav-tab').forEach((btn) => {
   btn.onclick = () => switchPage(btn.getAttribute('data-page'));
 });
 
-// Table Column Sorting
+// Header Dropdown Triggers
+$('dd-mode-btn').onclick = () => toggleHeaderMenu('dd-mode-menu');
+$('dd-lb-btn').onclick = () => toggleHeaderMenu('dd-lb-menu');
+$('dd-tools-btn').onclick = () => toggleHeaderMenu('dd-tools-menu');
+$('btn-autoswitch-lb-cfg').onclick = () => toggleHeaderMenu('dd-lb-menu');
+
+$('mi-mode-direct').onclick = async () => {
+  closeAllHeaderMenus();
+  await api('/api/mode', { method: 'POST', body: { mode: 'direct' } });
+  await refreshState();
+};
+
+$('mi-mode-auto-sys').onclick = async () => {
+  closeAllHeaderMenus();
+  const res = await api('/api/mode', { method: 'POST', body: { mode: 'auto_switch', auto_switch_tun: false } });
+  if (res.error) showToast(res.error);
+  await refreshState();
+};
+
+$('mi-mode-auto-tun').onclick = async () => {
+  closeAllHeaderMenus();
+  try {
+    const res = await api('/api/mode', { method: 'POST', body: { mode: 'auto_switch', auto_switch_tun: true } });
+    if (res.error) showToast(res.error);
+  } catch (e) {
+    showToast(e.message);
+  }
+  await refreshState();
+};
+
+$('mi-mode-lb-tun').onclick = async () => {
+  closeAllHeaderMenus();
+  await activateLbTunnel();
+};
+
+// Sorting
 document.querySelectorAll('.sortable').forEach((th) => {
   th.onclick = () => {
     const f = th.getAttribute('data-sort');
@@ -1123,8 +1240,8 @@ $('btn-activity-clear').onclick = async () => {
 $('btn-add-proxy').onclick = () => openProxyModal(null);
 $('btn-open-uri').onclick = () => $('uri-modal').classList.remove('hidden');
 $('btn-open-subs').onclick = () => $('subs-modal').classList.remove('hidden');
-[$('btn-open-targets'), $('btn-settings-targets')].forEach(
-  (b) => (b.onclick = () => $('targets-modal').classList.remove('hidden'))
+[$('btn-open-targets'), $('btn-settings-targets'), $('dd-btn-targets')].forEach(
+  (b) => (b.onclick = () => { closeAllHeaderMenus(); $('targets-modal').classList.remove('hidden'); })
 );
 
 $('test-target-select').onchange = async () => {
@@ -1184,28 +1301,30 @@ $('btn-test-all').onclick = async () => {
 };
 
 // Load Balancer Controls
-$('chk-lb-enabled').onchange = async () => {
-  const want = $('chk-lb-enabled').checked;
+async function setLbEnabled(want) {
   if (want && appState.config.profiles.length === 0) {
-    $('chk-lb-enabled').checked = false;
     showToast('Add at least one proxy config first');
+    await refreshState();
     return;
   }
   await api('/api/load-balance', { method: 'POST', body: { enabled: want } });
   showToast(want ? 'Load Balancer enabled' : 'Load Balancer disabled');
   await refreshState();
-};
+}
 
-$('lb-strategy-select').onchange = async () => {
-  await api('/api/load-balance', {
-    method: 'POST',
-    body: { strategy: $('lb-strategy-select').value }
-  });
+$('chk-lb-enabled').onchange = () => setLbEnabled($('chk-lb-enabled').checked);
+$('dd-chk-lb').onchange = () => setLbEnabled($('dd-chk-lb').checked);
+
+async function setLbStrategy(val) {
+  await api('/api/load-balance', { method: 'POST', body: { strategy: val } });
   showToast('Load Balance strategy updated');
   await refreshState();
-};
+}
 
-$('btn-lb-select-fast').onclick = async () => {
+$('lb-strategy-select').onchange = () => setLbStrategy($('lb-strategy-select').value);
+$('dd-lb-strategy').onchange = () => setLbStrategy($('dd-lb-strategy').value);
+
+async function selectWorkingIntoLb() {
   const working = appState.config.profiles
     .filter((p) => latencyMap.get(p.id)?.ok)
     .sort((a, b) => latencyMap.get(a.id).delay_ms - latencyMap.get(b.id).delay_ms)
@@ -1221,19 +1340,25 @@ $('btn-lb-select-fast').onclick = async () => {
   });
   showToast(`Added ${working.length} working configs into Load Balancer`);
   await refreshState();
-};
+}
+
+$('btn-lb-select-fast').onclick = selectWorkingIntoLb;
+$('dd-btn-lb-fast').onclick = selectWorkingIntoLb;
 
 $('btn-lb-clear').onclick = async () => {
   await api('/api/load-balance', { method: 'POST', body: { ids: [], enabled: false } });
   await refreshState();
 };
 
-$('btn-lb-tunnel').onclick = async () => {
+async function activateLbTunnel() {
   let ids = appState.config.load_balance_ids || [];
   if (ids.length === 0) {
     ids = appState.config.profiles.filter((p) => latencyMap.get(p.id)?.ok).map((p) => p.id);
     if (ids.length === 0) {
-      showToast('Check at least 2 configs in the LB column first');
+      ids = appState.config.profiles.slice(0, 3).map((p) => p.id);
+    }
+    if (ids.length === 0) {
+      showToast('Add proxy configs first');
       return;
     }
   }
@@ -1248,19 +1373,12 @@ $('btn-lb-tunnel').onclick = async () => {
     showToast(e.message);
   }
   await refreshState();
-};
+}
+
+$('btn-lb-tunnel').onclick = activateLbTunnel;
+$('dd-btn-lb-tun').onclick = () => { closeAllHeaderMenus(); activateLbTunnel(); };
 
 // Appearance & Desktop Shortcut
-$('btn-cycle-theme').onclick = async () => {
-  const order = ['system', 'dark', 'light'];
-  const cur = appState.config.theme_mode || 'system';
-  const next = order[(order.indexOf(cur) + 1) % order.length];
-  const res = await api('/api/appearance', { method: 'POST', body: { theme_mode: next } });
-  appState.config.theme_mode = res.theme_mode;
-  appState.system_prefers_dark = res.system_prefers_dark;
-  applyAppearance(appState.config, res.system_prefers_dark);
-};
-
 document.querySelectorAll('[data-skin-choice]').forEach((btn) => {
   btn.onclick = async () => {
     const skin = btn.getAttribute('data-skin-choice');
@@ -1282,6 +1400,7 @@ document.querySelectorAll('[data-tmode]').forEach((btn) => {
 });
 
 async function handleCreateDesktopShortcut() {
+  closeAllHeaderMenus();
   try {
     const res = await api('/api/desktop-shortcut', { method: 'POST' });
     showToast(`✓ Added to Desktop: ${res.path}`);
@@ -1290,72 +1409,14 @@ async function handleCreateDesktopShortcut() {
     showToast(e.message);
   }
 }
-$('btn-desktop-shortcut').onclick = handleCreateDesktopShortcut;
+$('dd-btn-desktop').onclick = handleCreateDesktopShortcut;
 $('btn-settings-desktop').onclick = handleCreateDesktopShortcut;
 
-// Mode Controls
+// Power Ring Toggle
 $('btn-power-toggle').onclick = async () => {
   const nextMode = appState.config.mode === 'direct' ? 'auto_switch' : 'direct';
   try {
     const res = await api('/api/mode', { method: 'POST', body: { mode: nextMode } });
-    if (res.error) showToast(res.error);
-  } catch (e) {
-    showToast(e.message);
-  }
-  await refreshState();
-};
-
-$('btn-mode-direct').onclick = async () => {
-  await api('/api/mode', { method: 'POST', body: { mode: 'direct' } });
-  await refreshState();
-};
-
-$('btn-mode-auto').onclick = async () => {
-  try {
-    const res = await api('/api/mode', { method: 'POST', body: { mode: 'auto_switch' } });
-    if (res.error) showToast(res.error);
-  } catch (e) {
-    showToast(e.message);
-  }
-  await refreshState();
-};
-
-$('btn-mode-fixed').onclick = async () => {
-  const lbOn = appState.config.load_balance_enabled && (appState.config.load_balance_ids || []).length > 0;
-  if (appState.config.profiles.length === 0 && !lbOn) {
-    showToast('Add a proxy config first');
-    return;
-  }
-  const pid = appState.config.active_proxy_id || (lbOn ? 'load_balance' : appState.config.profiles[0].id);
-  try {
-    const res = await api('/api/mode', { method: 'POST', body: { mode: 'fixed', active_proxy_id: pid } });
-    if (res.error) showToast(res.error);
-  } catch (e) {
-    showToast(e.message);
-  }
-  await refreshState();
-};
-
-$('fixed-proxy-select').onchange = async () => {
-  try {
-    const res = await api('/api/mode', {
-      method: 'POST',
-      body: { mode: 'fixed', active_proxy_id: $('fixed-proxy-select').value }
-    });
-    if (res.error) showToast(res.error);
-  } catch (e) {
-    showToast(e.message);
-  }
-  await refreshState();
-};
-
-$('chk-auto-tun').onchange = async () => {
-  const wantTun = $('chk-auto-tun').checked;
-  try {
-    const res = await api('/api/mode', {
-      method: 'POST',
-      body: { mode: 'auto_switch', auto_switch_tun: wantTun }
-    });
     if (res.error) showToast(res.error);
   } catch (e) {
     showToast(e.message);
@@ -1590,9 +1651,12 @@ $('btn-save-settings').onclick = async () => {
   await refreshState();
 };
 
-$('btn-export-json').onclick = () => {
+function triggerBackupExport() {
+  closeAllHeaderMenus();
   window.location.href = `/api/export?token=${encodeURIComponent(TOKEN)}`;
-};
+}
+$('btn-export-json').onclick = triggerBackupExport;
+$('dd-btn-export').onclick = triggerBackupExport;
 
 function loadImport(file) {
   if (!file) return;
@@ -1629,9 +1693,9 @@ async function commitImport(replace) {
 $('btn-imp-merge').onclick = () => commitImport(false);
 $('btn-imp-replace').onclick = () => commitImport(true);
 
-// Keyboard UX Shortcuts (Ctrl+F focuses active search, Esc closes modals)
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
+    closeAllHeaderMenus();
     document.querySelectorAll('.modal-backdrop').forEach((m) => m.classList.add('hidden'));
   } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
     e.preventDefault();

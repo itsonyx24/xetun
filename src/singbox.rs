@@ -484,28 +484,135 @@ fn dns_transport_for_target(cfg: &XetunConfig, target_id: &str) -> &'static str 
     }
 }
 
-fn expand_process_names(pat: &str) -> Vec<String> {
-    match pat.to_ascii_lowercase().as_str() {
-        "google-chrome-stable" | "google-chrome" | "chrome" => vec![
-            "chrome".to_string(),
-            "google-chrome".to_string(),
-            "google-chrome-stable".to_string(),
-        ],
-        "firefox" | "firefox-esr" | "firefox-bin" => vec![
-            "firefox".to_string(),
-            "firefox-esr".to_string(),
-            "firefox-bin".to_string(),
-        ],
-        "brave-browser" | "brave" => vec!["brave".to_string(), "brave-browser".to_string()],
-        "microsoft-edge-stable" | "microsoft-edge" | "msedge" => vec![
-            "msedge".to_string(),
-            "microsoft-edge".to_string(),
-            "microsoft-edge-stable".to_string(),
-        ],
-        "chromium" | "chromium-browser" => {
-            vec!["chromium".to_string(), "chromium-browser".to_string()]
+fn build_process_match_rule(pat: &str) -> Value {
+    match pat.trim().to_ascii_lowercase().as_str() {
+        "google-chrome-stable"
+        | "google-chrome"
+        | "google-chrome-beta"
+        | "google-chrome-unstable"
+        | "chrome"
+        | "chrome.exe" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": [
+                        "chrome",
+                        "chrome.exe",
+                        "google-chrome",
+                        "google-chrome-stable",
+                        "google-chrome-beta",
+                        "google-chrome-unstable"
+                    ]
+                },
+                {
+                    "process_path_regex": [
+                        "^/opt/google/chrome(-beta|-unstable)?/chrome$",
+                        "^/app/extra/chrome$"
+                    ]
+                }
+            ]
+        }),
+        "firefox"
+        | "firefox.exe"
+        | "firefox-esr"
+        | "firefox-bin"
+        | "firefox-developer-edition"
+        | "firefox-nightly" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": [
+                        "firefox",
+                        "firefox.exe",
+                        "firefox-bin",
+                        "firefox-esr",
+                        "firefox-developer-edition",
+                        "firefox-nightly"
+                    ]
+                },
+                {
+                    "process_path_regex": [
+                        "^/usr/lib/firefox(-esr|-developer-edition|-nightly)?/firefox(-bin)?$",
+                        "^/app/lib/firefox/firefox(-bin)?$"
+                    ]
+                }
+            ]
+        }),
+        "brave-browser" | "brave-browser-stable" | "brave" | "brave.exe" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": ["brave", "brave.exe", "brave-browser", "brave-browser-stable"]
+                },
+                {
+                    "process_path_regex": ["^/opt/brave\\.com/brave(-beta|-nightly)?/brave$"]
+                }
+            ]
+        }),
+        "microsoft-edge-stable"
+        | "microsoft-edge-beta"
+        | "microsoft-edge-dev"
+        | "microsoft-edge"
+        | "msedge"
+        | "msedge.exe" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": [
+                        "msedge",
+                        "msedge.exe",
+                        "microsoft-edge",
+                        "microsoft-edge-stable",
+                        "microsoft-edge-beta",
+                        "microsoft-edge-dev"
+                    ]
+                },
+                {
+                    "process_path_regex": ["^/opt/microsoft/msedge(-beta|-dev)?/msedge$"]
+                }
+            ]
+        }),
+        "chromium" | "chromium-browser" | "chromium.exe" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": ["chromium", "chromium-browser", "chromium.exe"]
+                },
+                {
+                    "process_path_regex": [
+                        "^/usr/lib/chromium(-browser)?/chromium(-browser)?$",
+                        "^/snap/chromium/.*"
+                    ]
+                }
+            ]
+        }),
+        "telegram" | "telegram-desktop" | "telegram.exe" => json!({
+            "process_name": ["Telegram", "telegram-desktop", "Telegram.exe"]
+        }),
+        _ => json!({ "process_name": [pat.trim()] }),
+    }
+}
+
+fn combine_rule_condition(base_rule: &Value, extra_cond: Value) -> Value {
+    if base_rule.get("type").and_then(|v| v.as_str()) == Some("logical") {
+        json!({
+            "type": "logical",
+            "mode": "and",
+            "rules": [base_rule.clone(), extra_cond]
+        })
+    } else {
+        let mut merged = base_rule.clone();
+        if let (Some(dst), Some(src)) = (merged.as_object_mut(), extra_cond.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
         }
-        _ => vec![pat.to_string()],
+        merged
     }
 }
 
@@ -601,7 +708,11 @@ pub fn generate_singbox_config_with_runtime(
             || (cfg.mode == OperatingMode::AutoSwitch && cfg.auto_switch_tun);
 
         if uses_tun {
-            let mut tun_in = json!({
+            // Intentionally omit `route_exclude_address` on tun-in so:
+            // 1) DNS queries sent to router LAN IPs (e.g. 192.168.x.1:53) enter xetun0 and hit hijack-dns,
+            // 2) ISP-poisoned IPs inside 10.10.34.0/24 enter xetun0 and get cleanly re-resolved!
+            // Genuine LAN traffic is routed to `direct` inside `route.rules` after DNS hijack & poison recovery.
+            let tun_in = json!({
                 "type": "tun",
                 "tag": "tun-in",
                 "interface_name": "xetun0",
@@ -610,14 +721,6 @@ pub fn generate_singbox_config_with_runtime(
                 "strict_route": false,
                 "stack": "gvisor"
             });
-            if cfg.bypass_lan {
-                tun_in["route_exclude_address"] = json!([
-                    "10.0.0.0/8",
-                    "172.16.0.0/12",
-                    "192.168.0.0/16",
-                    "fc00::/7"
-                ]);
-            }
             inbounds.insert(0, tun_in);
         }
     }
@@ -647,13 +750,25 @@ pub fn generate_singbox_config_with_runtime(
         (lb_active && t == LOAD_BALANCE_TARGET) || cfg.profiles.iter().any(|p| p.id == t)
     };
 
-    // DNS setup
+    let first_rule_target = cfg
+        .rules
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| r.target.as_str())
+        .find(|t| valid_target(t))
+        .map(|s| s.to_string());
+
+    // DNS setup — prefer active working proxy target for dns-remote
     let remote_detour = if cfg.mode == OperatingMode::Fixed && valid_target(&cfg.active_proxy_id) {
         Some(cfg.active_proxy_id.clone())
     } else if valid_target(&cfg.auto_fallback_target) {
         Some(cfg.auto_fallback_target.clone())
+    } else if let Some(rt_target) = first_rule_target {
+        Some(rt_target)
     } else if lb_active {
         Some(LOAD_BALANCE_TARGET.to_string())
+    } else if valid_target(&cfg.active_proxy_id) {
+        Some(cfg.active_proxy_id.clone())
     } else {
         cfg.profiles.first().map(|p| p.id.clone())
     };
@@ -675,7 +790,8 @@ pub fn generate_singbox_config_with_runtime(
         }));
     }
 
-    let dns_final = if !rt.probe_only && cfg.mode == OperatingMode::Fixed && dns_servers.len() > 1 {
+    let has_remote_dns = dns_servers.len() > 1;
+    let dns_final = if !rt.probe_only && cfg.mode == OperatingMode::Fixed && has_remote_dns {
         "dns-remote"
     } else {
         "dns-direct"
@@ -686,23 +802,37 @@ pub fn generate_singbox_config_with_runtime(
     // Internal Load-Balancer member sockets jump straight to their assigned proxy outbound
     route_rules.extend(lb_internal_rules);
 
-    route_rules.extend([
-        json!({ "protocol": "dns", "action": "hijack-dns" }),
-        json!({
-            "process_name": [
-                "sing-box", "xetun", "masterdns-client", "xray", "v2ray", "mihomo", "clash",
-                "hysteria", "tuic", "frpc", "frps", "Throne", "ThroneCore",
-                "nekobox", "nekoray", "ssh", "sshd", "openvpn", "tailscaled"
-            ],
-            "outbound": "direct"
-        }),
-        json!({ "ip_cidr": ["127.0.0.0/8", "::1/128"], "outbound": "direct" }),
-        json!({
+    // Bypass VPN/proxy daemons BEFORE hijack-dns so local DNS tunnel tools (WhiteDNS) never get hijacked
+    route_rules.push(json!({
+        "process_name": [
+            "sing-box", "xetun", "masterdns-client", "xray", "v2ray", "mihomo", "clash",
+            "hysteria", "tuic", "frpc", "frps", "Throne", "ThroneCore",
+            "nekobox", "nekoray", "ssh", "sshd", "openvpn", "tailscaled"
+        ],
+        "outbound": "direct"
+    }));
+
+    // Hijack all port-53 / DNS queries (including router LAN DNS like 192.168.x.1:53)
+    route_rules.push(json!({ "port": [53], "action": "hijack-dns" }));
+    route_rules.push(json!({ "protocol": "dns", "action": "hijack-dns" }));
+    route_rules.push(json!({ "ip_cidr": ["127.0.0.0/8", "::1/128"], "outbound": "direct" }));
+
+    if has_remote_dns {
+        route_rules.push(json!({
             "ip_cidr": ["10.10.34.0/24", "2001:4188:2:600::/48"],
             "action": "resolve",
+            "server": "dns-remote",
             "strategy": "ipv4_only"
-        }),
-    ]);
+        }));
+    }
+
+    if cfg.bypass_lan {
+        route_rules.push(json!({
+            "ip_cidr": ["192.168.0.0/16", "172.16.0.0/12", "169.254.0.0/16", "100.64.0.0/10"],
+            "outbound": "direct"
+        }));
+    }
+
     route_rules.extend(dedicated_route_rules);
 
     let mut final_outbound = "direct".to_string();
@@ -718,7 +848,6 @@ pub fn generate_singbox_config_with_runtime(
                             "action": "reject"
                         }));
                     }
-                    // When Load Balance is in multi-stream SOCKS5 mode, route non-443 UDP natively via lb-urltest
                     if cfg.active_proxy_id == LOAD_BALANCE_TARGET
                         && cfg.load_balance_strategy != "urltest"
                         && rt.lb_listen_port.is_some()
@@ -742,9 +871,7 @@ pub fn generate_singbox_config_with_runtime(
                     }
 
                     let mut rule_obj = match r.match_type {
-                        RuleMatchType::ProcessName => {
-                            json!({ "process_name": expand_process_names(pat) })
-                        }
+                        RuleMatchType::ProcessName => build_process_match_rule(pat),
                         RuleMatchType::ProcessPath => json!({ "process_path": [pat] }),
                         RuleMatchType::DomainSuffix => {
                             let cleaned = pat.trim_start_matches("*.").trim_start_matches('.');
@@ -790,7 +917,7 @@ pub fn generate_singbox_config_with_runtime(
                             .any(|s| s["tag"] == format!("dns-{}", r.target))
                         {
                             format!("dns-{}", r.target)
-                        } else if dns_servers.len() > 1 {
+                        } else if has_remote_dns {
                             "dns-remote".to_string()
                         } else {
                             "dns-direct".to_string()
@@ -819,9 +946,10 @@ pub fn generate_singbox_config_with_runtime(
                             && r.match_type != RuleMatchType::Port
                             && !target_supports_udp_reliable(cfg, &r.target)
                         {
-                            let mut quic_reject = rule_obj.clone();
-                            quic_reject["network"] = json!("udp");
-                            quic_reject["port"] = json!([443]);
+                            let mut quic_reject = combine_rule_condition(
+                                &rule_obj,
+                                json!({ "network": "udp", "port": [443] }),
+                            );
                             quic_reject["action"] = json!("reject");
                             route_rules.push(quic_reject);
                         }
@@ -829,8 +957,8 @@ pub fn generate_singbox_config_with_runtime(
                             && cfg.load_balance_strategy != "urltest"
                             && rt.lb_listen_port.is_some()
                         {
-                            let mut udp_lb = rule_obj.clone();
-                            udp_lb["network"] = json!("udp");
+                            let mut udp_lb =
+                                combine_rule_condition(&rule_obj, json!({ "network": "udp" }));
                             udp_lb["outbound"] = json!("lb-urltest");
                             route_rules.push(udp_lb);
                         }
