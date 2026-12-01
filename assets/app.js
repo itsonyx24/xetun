@@ -2,7 +2,7 @@ const TOKEN = new URLSearchParams(window.location.search).get('token') || '';
 const PALETTE = [
   '#2563eb', '#0891b2', '#059669', '#ea580c', '#d97706',
   '#db2777', '#4f46e5', '#65a30d', '#0d9488', '#c026d3',
-  '#0284c7', '#e11d48', '#9333ea', '#ca8a04'
+  '#0284c7', '#e11d48', '#8b5cf6', '#ca8a04'
 ];
 
 const PROTO_LABELS = {
@@ -40,7 +40,14 @@ const MULTI_VARIANT_APPS = new Set([
 let appState = null;
 let logs = [];
 let coreLogs = [];
-let liveTelemetry = { active_connections: 0, total_upload: 0, total_download: 0, up_bytes_per_sec: 0, down_bytes_per_sec: 0 };
+let liveTelemetry = {
+  active_connections: 0,
+  total_upload: 0,
+  total_download: 0,
+  up_bytes_per_sec: 0,
+  down_bytes_per_sec: 0,
+  active_outbounds: []
+};
 let activePage = 'proxies';
 let activeGroupTab = 'all';
 let activeActivityTab = 'connections';
@@ -48,9 +55,13 @@ let latencyMap = new Map();
 let sortField = null;
 let sortAsc = true;
 let editingProxyId = null;
+let editingLbId = null;
+let lbmSelectedIds = new Set();
 let portModalProxyId = null;
 let pendingImportJson = null;
 let appsCache = null;
+let prevRingCss = '';
+let prevActiveSig = '';
 
 const $ = (id) => document.getElementById(id);
 
@@ -91,7 +102,7 @@ function protoLabel(proto) {
 }
 
 function closeAllHeaderMenus(exceptId = null) {
-  ['dd-mode-menu', 'dd-lb-menu', 'dd-tools-menu'].forEach((id) => {
+  ['dd-mode-menu', 'dd-tools-menu'].forEach((id) => {
     if (id !== exceptId) $(id)?.classList.add('hidden');
   });
 }
@@ -104,7 +115,7 @@ function toggleHeaderMenu(menuId) {
 }
 
 document.addEventListener('click', (e) => {
-  if (!e.target.closest('.dd-wrap') && !e.target.closest('#btn-autoswitch-lb-cfg')) {
+  if (!e.target.closest('.dd-wrap')) {
     closeAllHeaderMenus();
   }
 });
@@ -144,6 +155,97 @@ if (window.matchMedia) {
       applyAppearance(appState.config, ev.matches);
     }
   });
+}
+
+function buildRingCss(colors) {
+  if (!colors || colors.length === 0) return '#3f3f46';
+  if (colors.length === 1) return colors[0];
+  const step = 360 / colors.length;
+  const stops = colors.map((c, idx) => {
+    const start = (idx * step).toFixed(1);
+    const end = ((idx + 1) * step).toFixed(1);
+    return `${c} ${start}deg ${end}deg`;
+  });
+  return `conic-gradient(from 0deg, ${stops.join(', ')})`;
+}
+
+// Ultra-lightweight real-time outer ring & live flow updater (<0.05ms DOM touch)
+function updateLiveRingAndStatus() {
+  if (!appState) return;
+  const { config, last_error } = appState;
+  const lbs = config.load_balancers || [];
+  const activeProxy = config.profiles.find((p) => p.id === config.active_proxy_id);
+  const activeLb = lbs.find((lb) => lb.enabled && lb.id === config.active_proxy_id);
+
+  let outerColors = ['#3f3f46'];
+  let innerColor = '#52525b';
+  let statusText = 'Direct (Off)';
+  let modeShort = 'Direct';
+  const activeOutbounds = liveTelemetry.active_outbounds || [];
+  const activeProfileIds = new Set();
+
+  if (config.mode === 'auto_switch') {
+    innerColor = last_error ? '#f59e0b' : '#10b981';
+    const flowColors = [];
+    const flowNames = [];
+
+    for (const tag of activeOutbounds) {
+      const p = config.profiles.find((x) => x.id === tag);
+      if (p) {
+        activeProfileIds.add(p.id);
+        if (!flowColors.includes(p.color)) flowColors.push(p.color);
+        if (!flowNames.includes(p.name)) flowNames.push(p.name);
+      } else {
+        const lb = lbs.find((x) => x.id === tag || `${x.id}-urltest` === tag);
+        if (lb) {
+          if (!flowColors.includes(lb.color)) flowColors.push(lb.color);
+          const lbl = `⚡ ${lb.name}`;
+          if (!flowNames.includes(lbl)) flowNames.push(lbl);
+        }
+      }
+    }
+
+    outerColors = flowColors.length > 0 ? flowColors : ['#dc2626'];
+    modeShort = config.auto_switch_tun ? 'Auto-Switch (TUN)' : 'Auto-Switch (Sys)';
+    const baseMode = config.auto_switch_tun ? 'Auto-Switch (TUN)' : 'Auto-Switch (SysProxy)';
+    statusText = flowNames.length > 0
+      ? `${baseMode} · Live: ${flowNames.slice(0, 3).join(' + ')}`
+      : baseMode;
+  } else if (config.mode === 'fixed') {
+    innerColor = last_error ? '#f59e0b' : '#10b981';
+    if (activeLb) {
+      outerColors = [activeLb.color];
+      modeShort = `Tunnel: ⚡ ${activeLb.name}`;
+      statusText = `Tunnel (TUN) → ⚡ ${activeLb.name} (${activeLb.proxy_ids.length} nodes)`;
+      for (const tag of activeOutbounds) {
+        if (config.profiles.some((x) => x.id === tag)) activeProfileIds.add(tag);
+      }
+    } else if (activeProxy) {
+      outerColors = [activeProxy.color];
+      modeShort = `Tunnel: ${activeProxy.name}`;
+      statusText = `Tunnel (TUN) → ${activeProxy.name}`;
+      if (activeOutbounds.includes(activeProxy.id)) activeProfileIds.add(activeProxy.id);
+    }
+  }
+
+  const ringCss = buildRingCss(outerColors);
+  if (ringCss !== prevRingCss) {
+    prevRingCss = ringCss;
+    $('tray-preview').style.background = ringCss;
+    $('dd-mode-dot').style.background = outerColors[0] || '#52525b';
+    $('footer-dot').style.background = outerColors[0] || '#52525b';
+  }
+  $('tray-preview-inner').style.background = innerColor;
+  $('dd-mode-label').textContent = modeShort;
+  $('footer-status').textContent = statusText;
+
+  const sig = `${config.mode}|${[...activeProfileIds].join(',')}`;
+  if (sig !== prevActiveSig) {
+    prevActiveSig = sig;
+    document.querySelectorAll('#proxies-tbody tr[data-pid]').forEach((tr) => {
+      tr.classList.toggle('live-flow-row', activeProfileIds.has(tr.getAttribute('data-pid')));
+    });
+  }
 }
 
 async function refreshState() {
@@ -188,56 +290,9 @@ function renderAll() {
     errEl.classList.add('hidden');
   }
 
-  const lbIds = config.load_balance_ids || [];
-  const lbActive = Boolean(config.load_balance_enabled && lbIds.length > 0);
-  const activeProxy = config.profiles.find((p) => p.id === config.active_proxy_id);
-  let outerColor = '#3f3f46';
-  let innerColor = '#52525b';
-  let statusText = 'Direct (Off)';
-  let modeShort = 'Direct';
-
-  if (config.mode === 'auto_switch') {
-    outerColor = '#dc2626';
-    innerColor = last_error ? '#f59e0b' : '#10b981';
-    modeShort = config.auto_switch_tun ? 'Auto-Switch (TUN)' : 'Auto-Switch (Sys)';
-    statusText = config.auto_switch_tun
-      ? `Auto-Switch (TUN)${lbActive ? ` · LB (${lbIds.length})` : ''}`
-      : `Auto-Switch (SysProxy)${lbActive ? ` · LB (${lbIds.length})` : ''}`;
-  } else if (config.mode === 'fixed') {
-    if (lbActive && config.active_proxy_id === 'load_balance') {
-      outerColor = '#8b5cf6';
-      innerColor = last_error ? '#f59e0b' : '#10b981';
-      modeShort = `Tunnel: ⚡ LB (${lbIds.length})`;
-      statusText = `Tunnel (TUN) → ⚡ Load Balance (${lbIds.length} nodes)`;
-    } else if (activeProxy) {
-      outerColor = activeProxy.color;
-      innerColor = last_error ? '#f59e0b' : '#10b981';
-      modeShort = `Tunnel: ${activeProxy.name}`;
-      statusText = `Tunnel (TUN) → ${activeProxy.name}`;
-    }
-  }
-
-  $('tray-preview').style.borderColor = outerColor;
-  $('tray-preview-inner').style.background = innerColor;
-  $('dd-mode-dot').style.background = outerColor;
-  $('dd-mode-label').textContent = modeShort;
-  $('footer-dot').style.background = outerColor;
-  $('footer-status').textContent = statusText;
-
-  // Render Mode Popover Menu
-  renderModeMenu(config, lbIds, lbActive);
-
-  // Render LB Popover Menu & Proxies LB Bar
-  $('dd-lb-label').textContent = lbActive ? `⚡ LB: ON (${lbIds.length})` : '⚡ LB: Off';
-  $('dd-chk-lb').checked = Boolean(config.load_balance_enabled);
-  $('dd-lb-strategy').value = config.load_balance_strategy || 'round_robin';
-  $('chk-lb-enabled').checked = Boolean(config.load_balance_enabled);
-  $('lb-bar').classList.toggle('lb-active', lbActive);
-  $('lb-count-badge').textContent = `${lbIds.length} selected`;
-  $('as-lb-cnt').textContent = String(lbIds.length);
-  $('lb-strategy-select').value = config.load_balance_strategy || 'round_robin';
-  renderLbMenuProxies(config, lbIds);
-
+  prevRingCss = '';
+  prevActiveSig = '';
+  renderModeMenu(config);
   renderTestTargetSelectors();
 
   const dedicatedCount = config.profiles.filter((p) => p.local_port_enabled && p.local_port).length;
@@ -248,8 +303,9 @@ function renderAll() {
 
   renderFooterTraffic();
   renderGroupTabs();
-  renderSubStrip();
+  renderGroupStrips();
   renderProxyTable();
+  updateLiveRingAndStatus();
   renderRules();
   renderConnections();
   renderCoreLogs();
@@ -258,11 +314,10 @@ function renderAll() {
   renderSettings();
 }
 
-function renderModeMenu(config, lbIds, lbActive) {
+function renderModeMenu(config) {
   const isDirect = config.mode === 'direct';
   const isAutoSys = config.mode === 'auto_switch' && !config.auto_switch_tun;
   const isAutoTun = config.mode === 'auto_switch' && config.auto_switch_tun;
-  const isLbTun = config.mode === 'fixed' && lbActive && config.active_proxy_id === 'load_balance';
 
   $('mi-mode-direct').classList.toggle('active', isDirect);
   $('chk-mi-direct').textContent = isDirect ? '✓' : '';
@@ -273,8 +328,34 @@ function renderModeMenu(config, lbIds, lbActive) {
   $('mi-mode-auto-tun').classList.toggle('active', isAutoTun);
   $('chk-mi-auto-tun').textContent = isAutoTun ? '✓' : '';
 
-  $('mi-mode-lb-tun').classList.toggle('active', isLbTun);
-  $('chk-mi-lb-tun').textContent = isLbTun ? '✓' : '';
+  const enabledLbs = (config.load_balancers || []).filter((lb) => lb.enabled && lb.proxy_ids.length > 0);
+  const lbSec = $('dd-lb-section');
+  const lbList = $('dd-tunnel-lbs');
+  lbList.innerHTML = '';
+  if (enabledLbs.length > 0) {
+    lbSec.classList.remove('hidden');
+    for (const lb of enabledLbs) {
+      const active = config.mode === 'fixed' && config.active_proxy_id === lb.id;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `dd-item${active ? ' active' : ''}`;
+      btn.innerHTML = `<span style="display:flex;align-items:center;gap:6px;overflow:hidden;text-overflow:ellipsis"><span class="dot" style="background:${lb.color}"></span><span class="pname"></span></span><span class="mono" style="font-size:11px;color:var(--text-muted)">${active ? '✓' : `${lb.proxy_ids.length} nodes`}</span>`;
+      btn.querySelector('.pname').textContent = `⚡ ${lb.name}`;
+      btn.onclick = async () => {
+        closeAllHeaderMenus();
+        try {
+          const res = await api('/api/mode', { method: 'POST', body: { mode: 'fixed', active_proxy_id: lb.id } });
+          if (res.error) showToast(res.error);
+        } catch (e) {
+          showToast(e.message);
+        }
+        await refreshState();
+      };
+      lbList.appendChild(btn);
+    }
+  } else {
+    lbSec.classList.add('hidden');
+  }
 
   const list = $('dd-tunnel-proxies');
   list.innerHTML = '';
@@ -298,29 +379,6 @@ function renderModeMenu(config, lbIds, lbActive) {
       await refreshState();
     };
     list.appendChild(btn);
-  }
-}
-
-function renderLbMenuProxies(config, lbIds) {
-  const lbSet = new Set(lbIds);
-  const box = $('dd-lb-proxies');
-  box.innerHTML = '';
-  if (config.profiles.length === 0) {
-    box.innerHTML = '<div class="muted" style="padding:8px 10px;margin:0">No configs added yet.</div>';
-    return;
-  }
-  for (const p of config.profiles) {
-    const lbl = document.createElement('label');
-    lbl.className = 'dd-item';
-    lbl.style.cursor = 'pointer';
-    const lat = latencyMap.get(p.id);
-    const ping = lat?.ok ? `${lat.delay_ms}ms` : '';
-    lbl.innerHTML = `<span style="display:flex;align-items:center;gap:7px;overflow:hidden"><input type="checkbox"><span class="dot" style="background:${p.color}"></span><span class="pname"></span></span><span class="mono" style="font-size:11px;color:var(--text-muted)">${ping}</span>`;
-    lbl.querySelector('.pname').textContent = p.name;
-    const chk = lbl.querySelector('input');
-    chk.checked = lbSet.has(p.id);
-    chk.onchange = () => toggleProfileInLb(p.id, chk.checked);
-    box.appendChild(lbl);
   }
 }
 
@@ -350,108 +408,232 @@ function renderFooterTraffic() {
 
 function renderGroupTabs() {
   const subs = appState.config.subscriptions || [];
-  const validSpecial = ['all', 'manual', 'lb'];
-  if (!validSpecial.includes(activeGroupTab) && !subs.some((s) => s.id === activeGroupTab)) {
-    activeGroupTab = 'all';
-  }
+  const lbs = appState.config.load_balancers || [];
+
+  const isValid =
+    activeGroupTab === 'all' ||
+    activeGroupTab === 'manual' ||
+    subs.some((s) => s.id === activeGroupTab) ||
+    lbs.some((lb) => lb.id === activeGroupTab);
+  if (!isValid) activeGroupTab = 'all';
 
   const tabsEl = $('group-tabs');
   tabsEl.innerHTML = '';
 
-  const lbCount = (appState.config.load_balance_ids || []).length;
   const defs = [
-    { id: 'all', label: `All (${appState.config.profiles.length})` },
-    { id: 'manual', label: 'Manual' },
-    { id: 'lb', label: `⚡ LB Pool (${lbCount})` },
-    ...subs.map((s) => ({ id: s.id, label: s.name }))
+    { id: 'all', label: `All (${appState.config.profiles.length})`, kind: 'std' },
+    { id: 'manual', label: 'Manual', kind: 'std' },
+    ...subs.map((s) => ({ id: s.id, label: s.name, kind: 'sub' })),
+    ...lbs.map((lb) => ({
+      id: lb.id,
+      label: `⚡ ${lb.name} (${lb.proxy_ids.length})`,
+      color: lb.color,
+      enabled: lb.enabled,
+      kind: 'lb'
+    }))
   ];
 
   for (const d of defs) {
     const btn = document.createElement('button');
-    btn.className = `group-tab${activeGroupTab === d.id ? ' active' : ''}`;
-    btn.textContent = d.label;
+    btn.type = 'button';
+    btn.className = `group-tab${d.kind === 'lb' ? ' lb-tab' : ''}${activeGroupTab === d.id ? ' active' : ''}`;
+    if (d.kind === 'lb') {
+      const dot = document.createElement('span');
+      dot.className = 'dot';
+      dot.style.background = d.enabled ? d.color : '#52525b';
+      dot.style.width = '8px';
+      dot.style.height = '8px';
+      btn.appendChild(dot);
+    }
+    btn.appendChild(document.createTextNode(d.label));
     btn.onclick = () => {
       activeGroupTab = d.id;
       renderGroupTabs();
-      renderSubStrip();
+      renderGroupStrips();
       renderProxyTable();
+      prevActiveSig = '';
+      updateLiveRingAndStatus();
     };
     tabsEl.appendChild(btn);
   }
+
+  const addLbBtn = document.createElement('button');
+  addLbBtn.type = 'button';
+  addLbBtn.className = 'group-tab group-tab-add';
+  addLbBtn.title = 'Create a new Load Balancer group';
+  addLbBtn.textContent = '+ LB Group';
+  addLbBtn.onclick = () => openLbModal(null);
+  tabsEl.appendChild(addLbBtn);
 }
 
-function renderSubStrip() {
+function renderGroupStrips() {
   const subs = appState.config.subscriptions || [];
+  const lbs = appState.config.load_balancers || [];
   const sub = subs.find((s) => s.id === activeGroupTab);
-  const strip = $('sub-strip');
-  if (!sub) {
-    strip.classList.add('hidden');
-    return;
-  }
-  strip.classList.remove('hidden');
-  $('sub-strip-name').textContent = sub.name;
+  const lb = lbs.find((x) => x.id === activeGroupTab);
 
-  const used = (sub.upload_bytes || 0) + (sub.download_bytes || 0);
-  const barWrap = $('sub-strip-bar-wrap');
-  if (sub.total_bytes && sub.total_bytes > 0) {
-    const pct = Math.min(100, (used / sub.total_bytes) * 100);
-    barWrap.classList.remove('hidden');
-    $('sub-strip-bar-fill').style.width = `${pct.toFixed(1)}%`;
-    $('sub-strip-usage').textContent = `${formatBytes(used)} / ${formatBytes(sub.total_bytes)} · ${pct.toFixed(0)}%`;
+  // 1. Subscription Strip
+  const subStrip = $('sub-strip');
+  if (sub) {
+    subStrip.classList.remove('hidden');
+    $('sub-strip-name').textContent = sub.name;
+
+    const used = (sub.upload_bytes || 0) + (sub.download_bytes || 0);
+    const barWrap = $('sub-strip-bar-wrap');
+    if (sub.total_bytes && sub.total_bytes > 0) {
+      const pct = Math.min(100, (used / sub.total_bytes) * 100);
+      barWrap.classList.remove('hidden');
+      $('sub-strip-bar-fill').style.width = `${pct.toFixed(1)}%`;
+      $('sub-strip-usage').textContent = `${formatBytes(used)} / ${formatBytes(sub.total_bytes)} · ${pct.toFixed(0)}%`;
+    } else {
+      barWrap.classList.add('hidden');
+      $('sub-strip-usage').textContent = used > 0 ? `Used: ${formatBytes(used)}` : 'Traffic: N/A';
+    }
+
+    if (sub.expire_timestamp) {
+      const diffMs = sub.expire_timestamp * 1000 - Date.now();
+      const days = Math.floor(diffMs / 86400000);
+      const hours = Math.max(0, Math.floor((diffMs % 86400000) / 3600000));
+      $('sub-strip-expire').textContent = diffMs >= 0 ? `⏳ ${days}d ${hours}h left` : 'Expired';
+    } else {
+      $('sub-strip-expire').textContent = 'Unlimited';
+    }
+
+    $('sub-strip-interval').value = String(sub.auto_update_hours ?? 0);
+    $('sub-strip-interval').onchange = async () => {
+      await api('/api/subscriptions', {
+        method: 'POST',
+        body: {
+          id: sub.id,
+          name: sub.name,
+          url: sub.url,
+          auto_update_hours: Number($('sub-strip-interval').value)
+        }
+      });
+      showToast('Auto-update interval saved');
+      await refreshState();
+    };
+
+    $('sub-strip-refresh').onclick = async () => {
+      $('sub-strip-refresh').disabled = true;
+      const res = await api(`/api/subscriptions/${sub.id}/refresh`, { method: 'POST' });
+      $('sub-strip-refresh').disabled = false;
+      showToast(res.ok ? `Updated (${res.nodes_count} nodes)` : res.error || 'Update failed');
+      await refreshState();
+    };
+
+    $('sub-strip-delete').onclick = async () => {
+      await api(`/api/subscriptions/${sub.id}`, { method: 'DELETE' });
+      activeGroupTab = 'all';
+      showToast('Subscription deleted');
+      await refreshState();
+    };
   } else {
-    barWrap.classList.add('hidden');
-    $('sub-strip-usage').textContent = used > 0 ? `Used: ${formatBytes(used)}` : 'Traffic: N/A';
+    subStrip.classList.add('hidden');
   }
 
-  if (sub.expire_timestamp) {
-    const diffMs = sub.expire_timestamp * 1000 - Date.now();
-    const days = Math.floor(diffMs / 86400000);
-    const hours = Math.max(0, Math.floor((diffMs % 86400000) / 3600000));
-    $('sub-strip-expire').textContent = diffMs >= 0 ? `⏳ ${days}d ${hours}h left` : 'Expired';
-  } else {
-    $('sub-strip-expire').textContent = 'Unlimited';
-  }
+  // 2. Load Balancer Group Strip
+  const lbStrip = $('lb-strip');
+  if (lb) {
+    lbStrip.classList.remove('hidden');
+    $('lb-strip-enabled').checked = Boolean(lb.enabled);
+    $('lb-strip-dot').style.background = lb.color;
+    $('lb-strip-name').textContent = `⚡ ${lb.name}`;
+    $('lb-strip-count').textContent = `${lb.proxy_ids.length} nodes`;
+    $('lb-strip-strategy').value = lb.strategy || 'round_robin';
 
-  $('sub-strip-interval').value = String(sub.auto_update_hours ?? 0);
-  $('sub-strip-interval').onchange = async () => {
-    await api('/api/subscriptions', {
-      method: 'POST',
-      body: {
-        id: sub.id,
-        name: sub.name,
-        url: sub.url,
-        auto_update_hours: Number($('sub-strip-interval').value)
+    const isTunActive = appState.config.mode === 'fixed' && appState.config.active_proxy_id === lb.id;
+    const tunBtn = $('lb-strip-tunnel');
+    tunBtn.className = isTunActive ? 'btn btn-primary btn-sm' : 'btn btn-sm';
+    tunBtn.textContent = isTunActive ? 'Tunnel ●' : 'Activate Tunnel';
+
+    $('lb-strip-enabled').onchange = async () => {
+      await api('/api/load-balancers', {
+        method: 'POST',
+        body: {
+          id: lb.id,
+          name: lb.name,
+          color: lb.color,
+          enabled: $('lb-strip-enabled').checked,
+          strategy: lb.strategy,
+          proxy_ids: lb.proxy_ids
+        }
+      });
+      showToast($('lb-strip-enabled').checked ? `${lb.name} enabled` : `${lb.name} paused`);
+      await refreshState();
+    };
+
+    $('lb-strip-strategy').onchange = async () => {
+      await api('/api/load-balancers', {
+        method: 'POST',
+        body: {
+          id: lb.id,
+          name: lb.name,
+          color: lb.color,
+          enabled: lb.enabled,
+          strategy: $('lb-strip-strategy').value,
+          proxy_ids: lb.proxy_ids
+        }
+      });
+      showToast('Balancing strategy updated');
+      await refreshState();
+    };
+
+    $('lb-strip-edit').onclick = () => openLbModal(lb);
+
+    tunBtn.onclick = async () => {
+      try {
+        if (isTunActive) {
+          await api('/api/mode', { method: 'POST', body: { mode: 'direct' } });
+        } else {
+          const res = await api('/api/load-balancers', {
+            method: 'POST',
+            body: {
+              id: lb.id,
+              name: lb.name,
+              color: lb.color,
+              enabled: true,
+              strategy: lb.strategy,
+              proxy_ids: lb.proxy_ids,
+              activate_tunnel: true
+            }
+          });
+          if (res.error) showToast(res.error);
+          else showToast(`⚡ Tunneling via ${lb.name}`);
+        }
+      } catch (e) {
+        showToast(e.message);
       }
-    });
-    showToast('Auto-update interval saved');
-    await refreshState();
-  };
+      await refreshState();
+    };
 
-  $('sub-strip-refresh').onclick = async () => {
-    $('sub-strip-refresh').disabled = true;
-    const res = await api(`/api/subscriptions/${sub.id}/refresh`, { method: 'POST' });
-    $('sub-strip-refresh').disabled = false;
-    showToast(res.ok ? `Updated (${res.nodes_count} nodes)` : res.error || 'Update failed');
-    await refreshState();
-  };
-
-  $('sub-strip-delete').onclick = async () => {
-    await api(`/api/subscriptions/${sub.id}`, { method: 'DELETE' });
-    activeGroupTab = 'all';
-    showToast('Subscription deleted');
-    await refreshState();
-  };
+    $('lb-strip-delete').onclick = async () => {
+      await api(`/api/load-balancers/${encodeURIComponent(lb.id)}`, { method: 'DELETE' });
+      activeGroupTab = 'all';
+      showToast(`Deleted Load Balancer "${lb.name}"`);
+      await refreshState();
+    };
+  } else {
+    lbStrip.classList.add('hidden');
+  }
 }
 
 function getVisibleProxies() {
   const q = $('proxy-filter').value.trim().toLowerCase();
-  const lbSet = new Set(appState.config.load_balance_ids || []);
-  const filtered = appState.config.profiles.filter((p) => {
-    if (activeGroupTab === 'manual' && p.subscription_id) return false;
-    if (activeGroupTab === 'lb' && !lbSet.has(p.id)) return false;
-    if (!['all', 'manual', 'lb'].includes(activeGroupTab) && p.subscription_id !== activeGroupTab) {
-      return false;
-    }
+  const lbs = appState.config.load_balancers || [];
+  const activeLb = lbs.find((x) => x.id === activeGroupTab);
+
+  let baseList = appState.config.profiles;
+  if (activeLb) {
+    const profMap = new Map(appState.config.profiles.map((p) => [p.id, p]));
+    baseList = activeLb.proxy_ids.map((id) => profMap.get(id)).filter(Boolean);
+  } else if (activeGroupTab === 'manual') {
+    baseList = baseList.filter((p) => !p.subscription_id);
+  } else if (activeGroupTab !== 'all') {
+    baseList = baseList.filter((p) => p.subscription_id === activeGroupTab);
+  }
+
+  const filtered = baseList.filter((p) => {
     if (q && !`${p.name} ${p.server}:${p.port} ${p.protocol} ${p.wdns_domains || ''}`.toLowerCase().includes(q)) {
       return false;
     }
@@ -484,33 +666,28 @@ function renderProxyTable() {
   const tbody = $('proxies-tbody');
   tbody.innerHTML = '';
 
-  const lbSet = new Set(config.load_balance_ids || []);
+  const activeLb = (config.load_balancers || []).find((x) => x.id === activeGroupTab);
   const visible = getVisibleProxies();
 
   if (visible.length === 0) {
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td colspan="7" style="text-align:center; padding:34px; color:var(--text-muted)">No configs in this view. Click "+ Add Config", "Import URI / Conf", or "Subscriptions".</td>`;
+    const msg = activeLb
+      ? 'No configs in this Load Balancer group yet. Click "Edit Group / Members" above.'
+      : 'No configs in this view. Click "+ Add Config", "Import URI", or "Subscriptions".';
+    tr.innerHTML = `<td colspan="6" style="text-align:center; padding:34px; color:var(--text-muted)">${msg}</td>`;
     tbody.appendChild(tr);
     return;
   }
 
   visible.forEach((p, idx) => {
     const isTunnelActive = config.mode === 'fixed' && config.active_proxy_id === p.id;
-    const inLb = lbSet.has(p.id);
     const tr = document.createElement('tr');
+    tr.setAttribute('data-pid', p.id);
+    tr.style.setProperty('--row-color', p.color);
     if (isTunnelActive) tr.classList.add('active-row');
-    if (inLb) tr.classList.add('lb-member-row');
 
     const tdIdx = document.createElement('td');
-    tdIdx.innerHTML = `<span class="dot" style="background:${p.color}; margin-right:6px"></span><span class="mono">${isTunnelActive ? '✓' : idx + 1}</span>`;
-
-    const tdLb = document.createElement('td');
-    const lbChk = document.createElement('input');
-    lbChk.type = 'checkbox';
-    lbChk.checked = inLb;
-    lbChk.title = 'Include this config in Load Balancer pool';
-    lbChk.onchange = () => toggleProfileInLb(p.id, lbChk.checked);
-    tdLb.appendChild(lbChk);
+    tdIdx.innerHTML = `<span class="idx-cell"><span class="dot" style="background:${p.color}"></span><span class="mono">${isTunnelActive ? '✓' : idx + 1}</span></span>`;
 
     const tdType = document.createElement('td');
     const ptag = document.createElement('span');
@@ -536,6 +713,7 @@ function renderProxyTable() {
     }
 
     const tdName = document.createElement('td');
+    tdName.className = 'name-cell';
     tdName.textContent = p.name;
 
     const tdLat = document.createElement('td');
@@ -559,10 +737,11 @@ function renderProxyTable() {
     tdLat.onclick = () => testSingleProxy(p.id);
 
     const tdAct = document.createElement('td');
-    tdAct.style.cssText = 'display:flex; gap:4px; align-items:center;';
+    const actWrap = document.createElement('div');
+    actWrap.className = 'row-actions';
 
     const btnTun = document.createElement('button');
-    btnTun.className = isTunnelActive ? 'btn btn-primary btn-xs' : 'btn btn-xs';
+    btnTun.className = isTunnelActive ? 'btn btn-primary btn-table' : 'btn btn-table';
     btnTun.textContent = isTunnelActive ? 'Tunnel ●' : 'Tunnel';
     btnTun.onclick = async () => {
       try {
@@ -582,13 +761,13 @@ function renderProxyTable() {
     };
 
     const btnPort = document.createElement('button');
-    btnPort.className = 'btn btn-xs';
+    btnPort.className = 'btn btn-table';
     btnPort.textContent = 'Port';
     if (p.local_port_enabled) btnPort.style.color = '#10b981';
     btnPort.onclick = () => openPortModal(p);
 
     const btnCopy = document.createElement('button');
-    btnCopy.className = 'btn btn-xs';
+    btnCopy.className = 'btn btn-table';
     btnCopy.textContent = '📋';
     btnCopy.title = 'Copy shareable URI link';
     btnCopy.onclick = async () => {
@@ -602,37 +781,52 @@ function renderProxyTable() {
     };
 
     const btnEdit = document.createElement('button');
-    btnEdit.className = 'btn btn-xs';
+    btnEdit.className = 'btn btn-table';
     btnEdit.textContent = 'Edit';
     btnEdit.onclick = () => openProxyModal(p);
 
-    const btnDel = document.createElement('button');
-    btnDel.className = 'btn btn-danger btn-xs';
-    btnDel.textContent = '✕';
-    btnDel.onclick = async () => {
-      await api(`/api/profiles/${p.id}`, { method: 'DELETE' });
-      await refreshState();
-    };
+    actWrap.append(btnTun, btnPort, btnCopy, btnEdit);
 
-    tdAct.append(btnTun, btnPort, btnCopy, btnEdit, btnDel);
-    tr.append(tdIdx, tdLb, tdType, tdAddr, tdName, tdLat, tdAct);
+    if (activeLb) {
+      const btnRem = document.createElement('button');
+      btnRem.className = 'btn btn-danger btn-table';
+      btnRem.textContent = '− LB';
+      btnRem.title = `Remove from ${activeLb.name}`;
+      btnRem.onclick = async () => {
+        const nextIds = activeLb.proxy_ids.filter((id) => id !== p.id);
+        if (nextIds.length === 0) {
+          showToast('A Load Balancer group needs at least 1 config (or Delete the group)');
+          return;
+        }
+        await api('/api/load-balancers', {
+          method: 'POST',
+          body: {
+            id: activeLb.id,
+            name: activeLb.name,
+            color: activeLb.color,
+            enabled: activeLb.enabled,
+            strategy: activeLb.strategy,
+            proxy_ids: nextIds
+          }
+        });
+        await refreshState();
+      };
+      actWrap.appendChild(btnRem);
+    } else {
+      const btnDel = document.createElement('button');
+      btnDel.className = 'btn btn-danger btn-table';
+      btnDel.textContent = '✕';
+      btnDel.onclick = async () => {
+        await api(`/api/profiles/${p.id}`, { method: 'DELETE' });
+        await refreshState();
+      };
+      actWrap.appendChild(btnDel);
+    }
+
+    tdAct.appendChild(actWrap);
+    tr.append(tdIdx, tdType, tdAddr, tdName, tdLat, tdAct);
     tbody.appendChild(tr);
   });
-}
-
-async function toggleProfileInLb(id, checked) {
-  const cur = new Set(appState.config.load_balance_ids || []);
-  if (checked) cur.add(id);
-  else cur.delete(id);
-  const ids = [...cur];
-  await api('/api/load-balance', {
-    method: 'POST',
-    body: {
-      ids,
-      enabled: ids.length > 0 ? true : false
-    }
-  });
-  await refreshState();
 }
 
 async function testSingleProxy(id) {
@@ -659,44 +853,195 @@ function openPortModal(p) {
   $('port-modal').classList.remove('hidden');
 }
 
-// Always offer ⚡ Load Balance Pool in Auto-Switch target selects!
+// ==========================================================================
+// LOAD BALANCER GROUP MODAL
+// ==========================================================================
+function getTakenColors(excludeId = null) {
+  const taken = new Set();
+  for (const p of appState.config.profiles || []) {
+    if (p.id !== excludeId) taken.add(p.color.toLowerCase());
+  }
+  for (const lb of appState.config.load_balancers || []) {
+    if (lb.id !== excludeId) taken.add(lb.color.toLowerCase());
+  }
+  return taken;
+}
+
+function renderSwatchesInto(containerId, inputId, selectedHex, excludeId) {
+  const taken = getTakenColors(excludeId);
+  const box = $(containerId);
+  box.innerHTML = '';
+  for (const hex of PALETTE) {
+    const sw = document.createElement('button');
+    sw.type = 'button';
+    const isTaken = taken.has(hex.toLowerCase());
+    sw.className = `swatch${isTaken ? ' taken' : ''}${
+      hex.toLowerCase() === selectedHex.toLowerCase() ? ' selected' : ''
+    }`;
+    sw.style.background = hex;
+    sw.title = isTaken ? 'Already used' : hex;
+    sw.disabled = isTaken;
+    sw.onclick = () => {
+      $(inputId).value = hex;
+      renderSwatchesInto(containerId, inputId, hex, excludeId);
+    };
+    box.appendChild(sw);
+  }
+}
+
+function renderLbModalMembers() {
+  const q = $('lbm-search').value.trim().toLowerCase();
+  const list = $('lbm-member-list');
+  list.innerHTML = '';
+  $('lbm-sel-count').textContent = String(lbmSelectedIds.size);
+
+  const profiles = (appState.config.profiles || []).filter(
+    (p) => !q || `${p.name} ${p.server}:${p.port} ${p.protocol}`.toLowerCase().includes(q)
+  );
+
+  if (profiles.length === 0) {
+    list.innerHTML = '<div class="muted" style="text-align:center;padding:18px;margin:0">No matching proxy configs.</div>';
+    return;
+  }
+
+  for (const p of profiles) {
+    const checked = lbmSelectedIds.has(p.id);
+    const row = document.createElement('label');
+    row.className = `lbm-member-row${checked ? ' checked' : ''}`;
+    const lat = latencyMap.get(p.id);
+    const ping = lat?.ok ? `${lat.delay_ms} ms` : protoLabel(p.protocol);
+    row.innerHTML = `<span style="display:flex;align-items:center;gap:8px;overflow:hidden"><input type="checkbox"><span class="dot" style="background:${p.color}"></span><span class="pname" style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span></span><span class="mono" style="font-size:11px;color:var(--text-muted)">${ping}</span>`;
+    row.querySelector('.pname').textContent = p.name;
+    const chk = row.querySelector('input');
+    chk.checked = checked;
+    chk.onchange = () => {
+      if (chk.checked) lbmSelectedIds.add(p.id);
+      else lbmSelectedIds.delete(p.id);
+      row.classList.toggle('checked', chk.checked);
+      $('lbm-sel-count').textContent = String(lbmSelectedIds.size);
+    };
+    list.appendChild(row);
+  }
+}
+
+function openLbModal(lb = null) {
+  closeAllHeaderMenus();
+  if ((appState.config.profiles || []).length === 0) {
+    showToast('Add or import proxy configs first before creating a Load Balancer group');
+    return;
+  }
+  editingLbId = lb?.id || null;
+  const lbIdx = (appState.config.load_balancers || []).length + 1;
+  $('lbm-title').textContent = lb ? `⚡ Edit Load Balancer: ${lb.name}` : '⚡ New Load Balancer Group';
+  $('lbm-name').value = lb?.name || `Load Balancer ${lbIdx}`;
+  $('lbm-strategy').value = lb?.strategy || 'round_robin';
+  $('lbm-search').value = '';
+
+  if (lb) {
+    lbmSelectedIds = new Set(lb.proxy_ids);
+  } else {
+    const working = appState.config.profiles.filter((p) => latencyMap.get(p.id)?.ok).map((p) => p.id);
+    lbmSelectedIds = new Set(working);
+  }
+
+  const taken = getTakenColors(editingLbId);
+  const defaultColor = lb?.color || PALETTE.find((c) => !taken.has(c.toLowerCase())) || '#8b5cf6';
+  $('lbm-color').value = defaultColor;
+  renderSwatchesInto('lbm-swatches', 'lbm-color', defaultColor, editingLbId);
+  renderLbModalMembers();
+  $('lb-modal').classList.remove('hidden');
+}
+
+async function saveLbModal(activateTunnel) {
+  const proxyIds = [...lbmSelectedIds];
+  if (proxyIds.length === 0) {
+    showToast('Select at least 1 config for this Load Balancer group');
+    return;
+  }
+  const existing = (appState.config.load_balancers || []).find((x) => x.id === editingLbId);
+  try {
+    const res = await api('/api/load-balancers', {
+      method: 'POST',
+      body: {
+        id: editingLbId || '',
+        name: $('lbm-name').value.trim() || 'Load Balancer',
+        color: $('lbm-color').value,
+        enabled: existing ? existing.enabled : true,
+        strategy: $('lbm-strategy').value,
+        proxy_ids: proxyIds,
+        activate_tunnel: activateTunnel
+      }
+    });
+    $('lb-modal').classList.add('hidden');
+    if (res.load_balancer?.id && activePage === 'proxies') {
+      activeGroupTab = res.load_balancer.id;
+    }
+    if (res.error) showToast(res.error);
+    else showToast(activateTunnel ? `⚡ Tunneling via ${res.load_balancer.name}` : `Saved group "${res.load_balancer.name}"`);
+    await refreshState();
+  } catch (e) {
+    showToast(e.message);
+  }
+}
+
+// ==========================================================================
+// AUTO-SWITCH RULES (With Named Load Balancer Groups + Individual Proxies)
+// ==========================================================================
 function fillTargetSelect(selectEl) {
   selectEl.innerHTML = '';
-  const lbIds = appState.config.load_balance_ids || [];
+  const lbs = appState.config.load_balancers || [];
+  if (lbs.length > 0) {
+    const grpLb = document.createElement('optgroup');
+    grpLb.label = '⚡ Load Balancer Groups';
+    for (const lb of lbs) {
+      const opt = document.createElement('option');
+      opt.value = lb.id;
+      opt.textContent = `⚡ ${lb.name} (${lb.proxy_ids.length} nodes${lb.enabled ? '' : ' · Paused'})`;
+      grpLb.appendChild(opt);
+    }
+    selectEl.appendChild(grpLb);
+  }
+
   if (appState.config.profiles.length > 0) {
-    const lbOpt = document.createElement('option');
-    lbOpt.value = 'load_balance';
-    lbOpt.textContent = lbIds.length > 0
-      ? `⚡ Load Balance Pool (${lbIds.length} nodes)`
-      : '⚡ Load Balance Pool (Auto)';
-    selectEl.appendChild(lbOpt);
+    const grpPx = document.createElement('optgroup');
+    grpPx.label = 'Individual Configs';
+    for (const p of appState.config.profiles) {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent = `${p.name} (${protoLabel(p.protocol)})`;
+      grpPx.appendChild(opt);
+    }
+    selectEl.appendChild(grpPx);
   }
-  for (const p of appState.config.profiles) {
-    const opt = document.createElement('option');
-    opt.value = p.id;
-    opt.textContent = `${p.name} (${protoLabel(p.protocol)})`;
-    selectEl.appendChild(opt);
-  }
+
+  const grpSys = document.createElement('optgroup');
+  grpSys.label = 'System Actions';
   const d = document.createElement('option');
   d.value = 'direct';
-  d.textContent = 'Direct';
+  d.textContent = 'Direct (Bypass Proxy)';
   const r = document.createElement('option');
   r.value = 'reject';
   r.textContent = 'Block (Reject)';
-  selectEl.append(d, r);
+  grpSys.append(d, r);
+  selectEl.appendChild(grpSys);
 }
 
 function renderRules() {
   const { config } = appState;
+  const lbs = config.load_balancers || [];
+
   fillTargetSelect($('fallback-select'));
   $('fallback-select').value = config.auto_fallback_target || 'direct';
 
   const prevTarget = $('nr-target').value;
   fillTargetSelect($('nr-target'));
-  if (prevTarget && [...$('nr-target').options].some((o) => o.value === prevTarget)) {
+  const allOptions = [...$('nr-target').querySelectorAll('option')];
+  if (prevTarget && allOptions.some((o) => o.value === prevTarget)) {
     $('nr-target').value = prevTarget;
+  } else if (lbs[0]) {
+    $('nr-target').value = lbs[0].id;
   } else if (config.profiles[0]) {
-    $('nr-target').value = config.load_balance_enabled ? 'load_balance' : config.profiles[0].id;
+    $('nr-target').value = config.profiles[0].id;
   }
 
   const q = $('rules-filter').value.trim().toLowerCase();
@@ -761,13 +1106,12 @@ function renderRules() {
 
     const tbadge = document.createElement('span');
     tbadge.className = 'proto-pill';
-    tbadge.style.textAlign = 'center';
     const isMulti = r.match_type === 'process_name' && MULTI_VARIANT_APPS.has((r.pattern || '').trim().toLowerCase());
     tbadge.textContent = isMulti ? 'App · All Variants' : (typeNames[r.match_type] || r.match_type);
     if (isMulti) tbadge.style.borderColor = 'var(--accent)';
 
     const pat = document.createElement('input');
-    pat.className = 'input input-xs mono';
+    pat.className = 'input input-sm mono';
     pat.value = r.pattern;
     pat.onchange = () => {
       const next = [...config.rules];
@@ -776,24 +1120,24 @@ function renderRules() {
     };
 
     const tsel = document.createElement('select');
-    tsel.className = 'select select-xs';
+    tsel.className = 'select select-sm';
     fillTargetSelect(tsel);
     tsel.value = r.target;
-    if (r.target === 'load_balance') {
-      tsel.style.borderLeft = '3px solid #8b5cf6';
-    } else {
-      const prof = config.profiles.find((p) => p.id === r.target);
-      if (prof) tsel.style.borderLeft = `3px solid ${prof.color}`;
+    const matchLb = lbs.find((x) => x.id === r.target);
+    const matchProf = config.profiles.find((p) => p.id === r.target);
+    if (matchLb) {
+      tsel.style.borderLeft = `3px solid ${matchLb.color}`;
+    } else if (matchProf) {
+      tsel.style.borderLeft = `3px solid ${matchProf.color}`;
     }
     tsel.onchange = () => {
       const next = [...config.rules];
       next[i] = { ...r, target: tsel.value };
-      if (tsel.value === 'load_balance') showToast('Rule routed to ⚡ Load Balance Pool');
       saveRules(next);
     };
 
     const note = document.createElement('input');
-    note.className = 'input input-xs';
+    note.className = 'input input-sm';
     note.value = r.note || '';
     note.placeholder = 'Note...';
     note.onchange = () => {
@@ -803,7 +1147,7 @@ function renderRules() {
     };
 
     const del = document.createElement('button');
-    del.className = 'btn btn-danger btn-xs';
+    del.className = 'btn btn-danger btn-sm';
     del.textContent = '✕';
     del.onclick = () => {
       const next = config.rules.filter((_, idx) => idx !== i);
@@ -848,17 +1192,20 @@ function renderConnections() {
     : logs;
 
   const profMap = new Map(appState.config.profiles.map((p) => [p.id, p]));
+  const lbs = appState.config.load_balancers || [];
 
   for (const item of filtered.slice(0, 250)) {
     const tr = document.createElement('tr');
     const outProf = profMap.get(item.outbound);
-    const outLabel = item.outbound === 'load_balance' || item.outbound === 'lb-urltest'
-      ? '⚡ Load Balance'
+    const outLb = lbs.find((x) => x.id === item.outbound || `${x.id}-urltest` === item.outbound);
+
+    const outLabel = outLb
+      ? `⚡ ${outLb.name}`
       : outProf
       ? outProf.name
       : item.outbound;
-    const outColor = item.outbound === 'load_balance' || item.outbound === 'lb-urltest'
-      ? '#8b5cf6'
+    const outColor = outLb
+      ? outLb.color
       : outProf
       ? outProf.color
       : '#64748b';
@@ -885,27 +1232,29 @@ function renderConnections() {
     tdOut.firstChild.append(document.createTextNode(outLabel));
 
     const tdQuick = document.createElement('td');
-    tdQuick.style.cssText = 'display:flex; gap:4px;';
+    const qWrap = document.createElement('div');
+    qWrap.className = 'row-actions';
     if (item.process_name) {
       const bApp = document.createElement('button');
-      bApp.className = 'btn btn-xs';
+      bApp.className = 'btn btn-table';
       bApp.textContent = '+App';
       bApp.onclick = () => quickRule('process_name', item.process_name);
-      tdQuick.appendChild(bApp);
+      qWrap.appendChild(bApp);
     }
     if (item.host) {
       const bDom = document.createElement('button');
-      bDom.className = 'btn btn-xs';
+      bDom.className = 'btn btn-table';
       bDom.textContent = '+Dom';
       bDom.onclick = () => quickRule('domain_suffix', item.host);
-      tdQuick.appendChild(bDom);
+      qWrap.appendChild(bDom);
     } else if (item.dst_ip) {
       const bIp = document.createElement('button');
-      bIp.className = 'btn btn-xs';
+      bIp.className = 'btn btn-table';
       bIp.textContent = '+IP';
       bIp.onclick = () => quickRule('ip_cidr', item.dst_ip);
-      tdQuick.appendChild(bIp);
+      qWrap.appendChild(bIp);
     }
+    tdQuick.appendChild(qWrap);
 
     tr.append(tdTime, tdApp, tdHost, tdRule, tdOut, tdQuick);
     tbody.appendChild(tr);
@@ -936,8 +1285,8 @@ function renderCoreLogs() {
 }
 
 async function quickRule(matchType, pattern) {
-  const lbOn = appState.config.load_balance_enabled && (appState.config.load_balance_ids || []).length > 0;
-  const target = lbOn ? 'load_balance' : appState.config.profiles[0]?.id || 'direct';
+  const firstLb = (appState.config.load_balancers || []).find((x) => x.enabled);
+  const target = firstLb?.id || appState.config.profiles[0]?.id || 'direct';
   await api('/api/rules/quick', {
     method: 'POST',
     body: {
@@ -972,9 +1321,9 @@ function renderTargetsModalList() {
     left.querySelector('.mono').textContent = t.url;
 
     const btns = document.createElement('div');
-    btns.style.cssText = 'display:flex; gap:6px; align-items:center;';
+    btns.className = 'row-actions';
     const btnUse = document.createElement('button');
-    btnUse.className = t.id === activeId ? 'btn btn-primary btn-xs' : 'btn btn-xs';
+    btnUse.className = t.id === activeId ? 'btn btn-primary btn-table' : 'btn btn-table';
     btnUse.textContent = t.id === activeId ? 'Active ✓' : 'Select';
     btnUse.onclick = async () => {
       await api('/api/test-targets', { method: 'POST', body: { active_test_target_id: t.id } });
@@ -984,7 +1333,7 @@ function renderTargetsModalList() {
     btns.appendChild(btnUse);
     if (targets.length > 1) {
       const btnDel = document.createElement('button');
-      btnDel.className = 'btn btn-danger btn-xs';
+      btnDel.className = 'btn btn-danger btn-table';
       btnDel.textContent = '✕';
       btnDel.onclick = async () => {
         const next = targets.filter((x) => x.id !== t.id);
@@ -1023,9 +1372,9 @@ function renderSubsModalList() {
     top.querySelector('.mono').textContent = s.url;
 
     const btns = document.createElement('div');
-    btns.style.cssText = 'display:flex; gap:6px; align-items:center;';
+    btns.className = 'row-actions';
     const btnUpd = document.createElement('button');
-    btnUpd.className = 'btn btn-xs';
+    btnUpd.className = 'btn btn-table';
     btnUpd.textContent = 'Update';
     btnUpd.onclick = async () => {
       btnUpd.disabled = true;
@@ -1035,7 +1384,7 @@ function renderSubsModalList() {
       await refreshState();
     };
     const btnDel = document.createElement('button');
-    btnDel.className = 'btn btn-danger btn-xs';
+    btnDel.className = 'btn btn-danger btn-table';
     btnDel.textContent = 'Delete';
     btnDel.onclick = async () => {
       await api(`/api/subscriptions/${s.id}`, { method: 'DELETE' });
@@ -1062,32 +1411,6 @@ function updateModalProtoFields() {
     const allowed = el.getAttribute('data-protos').split(',');
     el.classList.toggle('hidden', !allowed.includes(proto));
   });
-}
-
-function renderColorSwatches(selectedHex) {
-  const taken = new Set(
-    appState.config.profiles
-      .filter((p) => p.id !== editingProxyId)
-      .map((p) => p.color.toLowerCase())
-  );
-  const box = $('pm-swatches');
-  box.innerHTML = '';
-  for (const hex of PALETTE) {
-    const sw = document.createElement('button');
-    sw.type = 'button';
-    const isTaken = taken.has(hex.toLowerCase());
-    sw.className = `swatch${isTaken ? ' taken' : ''}${
-      hex.toLowerCase() === selectedHex.toLowerCase() ? ' selected' : ''
-    }`;
-    sw.style.background = hex;
-    sw.title = isTaken ? 'Already used' : hex;
-    sw.disabled = isTaken;
-    sw.onclick = () => {
-      $('pm-color').value = hex;
-      renderColorSwatches(hex);
-    };
-    box.appendChild(sw);
-  }
 }
 
 function openProxyModal(p = null) {
@@ -1131,14 +1454,10 @@ function openProxyModal(p = null) {
   $('pm-privkey').value = p?.protocol === 'ssh' ? (p?.private_key || '') : '';
   $('pm-insecure').checked = Boolean(p?.allow_insecure);
 
-  const taken = new Set(
-    appState.config.profiles
-      .filter((x) => x.id !== editingProxyId)
-      .map((x) => x.color.toLowerCase())
-  );
+  const taken = getTakenColors(editingProxyId);
   const defaultColor = p?.color || PALETTE.find((c) => !taken.has(c.toLowerCase())) || '#2563eb';
   $('pm-color').value = defaultColor;
-  renderColorSwatches(defaultColor);
+  renderSwatchesInto('pm-swatches', 'pm-color', defaultColor, editingProxyId);
   updateModalProtoFields();
   $('proxy-modal').classList.remove('hidden');
 }
@@ -1160,9 +1479,7 @@ document.querySelectorAll('.nav-tab').forEach((btn) => {
 
 // Header Dropdown Triggers
 $('dd-mode-btn').onclick = () => toggleHeaderMenu('dd-mode-menu');
-$('dd-lb-btn').onclick = () => toggleHeaderMenu('dd-lb-menu');
 $('dd-tools-btn').onclick = () => toggleHeaderMenu('dd-tools-menu');
-$('btn-autoswitch-lb-cfg').onclick = () => toggleHeaderMenu('dd-lb-menu');
 
 $('mi-mode-direct').onclick = async () => {
   closeAllHeaderMenus();
@@ -1186,11 +1503,6 @@ $('mi-mode-auto-tun').onclick = async () => {
     showToast(e.message);
   }
   await refreshState();
-};
-
-$('mi-mode-lb-tun').onclick = async () => {
-  closeAllHeaderMenus();
-  await activateLbTunnel();
 };
 
 // Sorting
@@ -1236,10 +1548,13 @@ $('btn-activity-clear').onclick = async () => {
   }
 };
 
-// Proxies & Test Controls
+// Proxies, LB Groups & Test Controls
 $('btn-add-proxy').onclick = () => openProxyModal(null);
 $('btn-open-uri').onclick = () => $('uri-modal').classList.remove('hidden');
 $('btn-open-subs').onclick = () => $('subs-modal').classList.remove('hidden');
+[$('btn-new-lb'), $('btn-autoswitch-new-lb'), $('dd-btn-new-lb')].forEach(
+  (b) => (b.onclick = () => openLbModal(null))
+);
 [$('btn-open-targets'), $('btn-settings-targets'), $('dd-btn-targets')].forEach(
   (b) => (b.onclick = () => { closeAllHeaderMenus(); $('targets-modal').classList.remove('hidden'); })
 );
@@ -1300,83 +1615,32 @@ $('btn-test-all').onclick = async () => {
   );
 };
 
-// Load Balancer Controls
-async function setLbEnabled(want) {
-  if (want && appState.config.profiles.length === 0) {
-    showToast('Add at least one proxy config first');
-    await refreshState();
-    return;
-  }
-  await api('/api/load-balance', { method: 'POST', body: { enabled: want } });
-  showToast(want ? 'Load Balancer enabled' : 'Load Balancer disabled');
-  await refreshState();
-}
-
-$('chk-lb-enabled').onchange = () => setLbEnabled($('chk-lb-enabled').checked);
-$('dd-chk-lb').onchange = () => setLbEnabled($('dd-chk-lb').checked);
-
-async function setLbStrategy(val) {
-  await api('/api/load-balance', { method: 'POST', body: { strategy: val } });
-  showToast('Load Balance strategy updated');
-  await refreshState();
-}
-
-$('lb-strategy-select').onchange = () => setLbStrategy($('lb-strategy-select').value);
-$('dd-lb-strategy').onchange = () => setLbStrategy($('dd-lb-strategy').value);
-
-async function selectWorkingIntoLb() {
-  const working = appState.config.profiles
+// LB Modal Handlers
+[$('lbm-close'), $('lbm-cancel')].forEach((b) => (b.onclick = () => $('lb-modal').classList.add('hidden')));
+$('lbm-search').oninput = renderLbModalMembers;
+$('lbm-color').oninput = () => renderSwatchesInto('lbm-swatches', 'lbm-color', $('lbm-color').value, editingLbId);
+$('lbm-select-working').onclick = () => {
+  const working = (appState.config.profiles || [])
     .filter((p) => latencyMap.get(p.id)?.ok)
     .sort((a, b) => latencyMap.get(a.id).delay_ms - latencyMap.get(b.id).delay_ms)
     .map((p) => p.id);
-
   if (working.length === 0) {
     showToast('Run "⚡ Test All" first so Xetun knows which configs are reachable');
     return;
   }
-  await api('/api/load-balance', {
-    method: 'POST',
-    body: { ids: working, enabled: true }
-  });
-  showToast(`Added ${working.length} working configs into Load Balancer`);
-  await refreshState();
-}
-
-$('btn-lb-select-fast').onclick = selectWorkingIntoLb;
-$('dd-btn-lb-fast').onclick = selectWorkingIntoLb;
-
-$('btn-lb-clear').onclick = async () => {
-  await api('/api/load-balance', { method: 'POST', body: { ids: [], enabled: false } });
-  await refreshState();
+  lbmSelectedIds = new Set(working);
+  renderLbModalMembers();
 };
-
-async function activateLbTunnel() {
-  let ids = appState.config.load_balance_ids || [];
-  if (ids.length === 0) {
-    ids = appState.config.profiles.filter((p) => latencyMap.get(p.id)?.ok).map((p) => p.id);
-    if (ids.length === 0) {
-      ids = appState.config.profiles.slice(0, 3).map((p) => p.id);
-    }
-    if (ids.length === 0) {
-      showToast('Add proxy configs first');
-      return;
-    }
-  }
-  try {
-    const res = await api('/api/load-balance', {
-      method: 'POST',
-      body: { ids, enabled: true, activate_tunnel: true }
-    });
-    if (res.error) showToast(res.error);
-    else showToast(`⚡ Tunneling through Load Balance Pool (${ids.length} nodes)`);
-  } catch (e) {
-    showToast(e.message);
-  }
-  await refreshState();
-}
-
-$('btn-lb-tunnel').onclick = activateLbTunnel;
-$('dd-btn-lb-tun').onclick = () => { closeAllHeaderMenus(); activateLbTunnel(); };
+$('lbm-select-all').onclick = () => {
+  for (const p of appState.config.profiles || []) lbmSelectedIds.add(p.id);
+  renderLbModalMembers();
+};
+$('lbm-clear-all').onclick = () => {
+  lbmSelectedIds.clear();
+  renderLbModalMembers();
+};
+$('lbm-save').onclick = () => saveLbModal(false);
+$('lbm-save-tunnel').onclick = () => saveLbModal(true);
 
 // Appearance & Desktop Shortcut
 document.querySelectorAll('[data-skin-choice]').forEach((btn) => {
@@ -1424,7 +1688,11 @@ $('btn-power-toggle').onclick = async () => {
   await refreshState();
 };
 
-$('proxy-filter').oninput = renderProxyTable;
+$('proxy-filter').oninput = () => {
+  renderProxyTable();
+  prevActiveSig = '';
+  updateLiveRingAndStatus();
+};
 $('rules-filter').oninput = renderRules;
 
 // Modals
@@ -1436,7 +1704,7 @@ $('tm-close').onclick = () => $('targets-modal').classList.add('hidden');
 $('am-close').onclick = () => $('app-modal').classList.add('hidden');
 
 $('pm-proto').onchange = updateModalProtoFields;
-$('pm-color').oninput = () => renderColorSwatches($('pm-color').value);
+$('pm-color').oninput = () => renderSwatchesInto('pm-swatches', 'pm-color', $('pm-color').value, editingProxyId);
 
 $('pm-save').onclick = async () => {
   const proto = $('pm-proto').value;
@@ -1718,6 +1986,7 @@ function connectWs() {
       } else if (msg.type === 'telemetry' && msg.telemetry) {
         liveTelemetry = msg.telemetry;
         renderFooterTraffic();
+        updateLiveRingAndStatus();
       } else if (msg.type === 'core_log' && msg.line) {
         coreLogs.push(msg.line);
         if (coreLogs.length > 250) coreLogs.shift();

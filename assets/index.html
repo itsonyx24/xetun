@@ -3,17 +3,19 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Xetun — Universal Proxy, Load Balancer & WhiteDNS Router</title>
+  <title>Xetun — Universal Proxy, Load Balancer &amp; WhiteDNS Router</title>
   <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
   <div class="app-shell">
-    <!-- Compact Zero-Shift Top Header with Clickable Dropdown Menus -->
+    <!-- Uniform Fixed-Height Top Header -->
     <header class="top-header">
       <div class="header-left">
-        <button class="power-ring-btn" id="btn-power-toggle" title="Quick Toggle: Direct / Active">
+        <button class="power-ring-btn" id="btn-power-toggle" title="Quick Toggle: Direct / Auto-Switch">
           <div class="dual-preview" id="tray-preview">
-            <div class="dual-inner" id="tray-preview-inner"></div>
+            <div class="dual-well">
+              <div class="dual-inner" id="tray-preview-inner"></div>
+            </div>
           </div>
         </button>
         <div class="brand-wrap">
@@ -41,14 +43,14 @@
       </div>
 
       <div class="header-right">
-        <!-- 1. Compact Mode Selector Menu -->
+        <!-- 1. Operating Mode Selector Menu (32px uniform) -->
         <div class="dd-wrap" id="wrap-mode">
           <button type="button" class="dd-trigger mode-trigger" id="dd-mode-btn">
             <span class="dot" id="dd-mode-dot" style="background:#52525b"></span>
             <span class="dd-mode-text" id="dd-mode-label">Direct</span>
             <span class="dd-caret">▾</span>
           </button>
-          <div class="dd-menu hidden" id="dd-mode-menu" style="width:280px">
+          <div class="dd-menu hidden" id="dd-mode-menu" style="width:290px">
             <div class="dd-section-title">Operating Mode</div>
             <button type="button" class="dd-item" id="mi-mode-direct">
               <span>Direct (Off)</span>
@@ -62,72 +64,47 @@
               <span>Auto-Switch + TUN (All Apps)</span>
               <span class="dd-check" id="chk-mi-auto-tun"></span>
             </button>
-            <button type="button" class="dd-item" id="mi-mode-lb-tun">
-              <span>⚡ Tunnel (TUN) → Load Balance</span>
-              <span class="dd-check" id="chk-mi-lb-tun"></span>
-            </button>
+
+            <div id="dd-lb-section" class="hidden">
+              <div class="dd-divider"></div>
+              <div class="dd-section-title">Load Balancer Groups (TUN)</div>
+              <div class="dd-scroll-list" id="dd-tunnel-lbs" style="max-height:140px"></div>
+            </div>
+
             <div class="dd-divider"></div>
             <div class="dd-section-title">Single Proxy Tunnel (TUN)</div>
             <div class="dd-scroll-list" id="dd-tunnel-proxies"></div>
           </div>
         </div>
 
-        <!-- 2. Compact Load Balance Quick Menu -->
-        <div class="dd-wrap" id="wrap-lb">
-          <button type="button" class="dd-trigger" id="dd-lb-btn">
-            <span id="dd-lb-label">⚡ LB: Off</span>
-            <span class="dd-caret">▾</span>
-          </button>
-          <div class="dd-menu hidden" id="dd-lb-menu" style="width:310px">
-            <div style="display:flex; justify-content:space-between; align-items:center; padding:6px 10px;">
-              <strong>⚡ Speed Load Balancer</strong>
-              <label class="switch">
-                <input type="checkbox" id="dd-chk-lb">
-                <span class="slider"></span>
-              </label>
-            </div>
-            <div style="padding:4px 10px 8px;">
-              <select id="dd-lb-strategy" class="select select-xs">
-                <option value="round_robin">Multi-Stream Speed Boost (Round-Robin)</option>
-                <option value="least_connections">Smart Least-Load (Least Conns)</option>
-                <option value="urltest">Lowest-Ping Failover (URLTest)</option>
-              </select>
-            </div>
-            <div class="dd-section-title">Select Configs in Pool</div>
-            <div class="dd-scroll-list" id="dd-lb-proxies"></div>
-            <div class="dd-divider"></div>
-            <div style="display:flex; gap:6px; padding:6px 10px;">
-              <button type="button" class="btn btn-xs" id="dd-btn-lb-fast" style="flex:1">Select Working</button>
-              <button type="button" class="btn btn-primary btn-xs" id="dd-btn-lb-tun" style="flex:1">Tunnel LB</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- 3. Compact Tools & Theme Menu -->
+        <!-- 2. Tools & Appearance Menu (32px uniform) -->
         <div class="dd-wrap" id="wrap-tools">
           <button type="button" class="dd-trigger" id="dd-tools-btn">
             <span>⚙ Menu</span>
             <span class="dd-caret">▾</span>
           </button>
-          <div class="dd-menu hidden" id="dd-tools-menu" style="width:240px">
+          <div class="dd-menu hidden" id="dd-tools-menu" style="width:248px">
             <div class="dd-section-title">OS Theme Skin</div>
             <div class="dd-pill-row">
-              <button type="button" class="btn btn-xs" data-skin-choice="manjaro">Manjaro</button>
-              <button type="button" class="btn btn-xs" data-skin-choice="win11">Win 11</button>
-              <button type="button" class="btn btn-xs" data-skin-choice="macos">macOS</button>
+              <button type="button" class="btn btn-sm" data-skin-choice="manjaro">Manjaro</button>
+              <button type="button" class="btn btn-sm" data-skin-choice="win11">Win 11</button>
+              <button type="button" class="btn btn-sm" data-skin-choice="macos">macOS</button>
             </div>
             <div class="dd-section-title" style="margin-top:6px">Appearance</div>
             <div class="dd-pill-row">
-              <button type="button" class="btn btn-xs" data-tmode="system">Auto OS</button>
-              <button type="button" class="btn btn-xs" data-tmode="dark">Dark</button>
-              <button type="button" class="btn btn-xs" data-tmode="light">Light</button>
+              <button type="button" class="btn btn-sm" data-tmode="system">Auto OS</button>
+              <button type="button" class="btn btn-sm" data-tmode="dark">Dark</button>
+              <button type="button" class="btn btn-sm" data-tmode="light">Light</button>
             </div>
             <div class="dd-divider"></div>
-            <button type="button" class="dd-item" id="dd-btn-desktop">
-              <span id="desktop-btn-label">+ Add Shortcut to Desktop</span>
+            <button type="button" class="dd-item" id="dd-btn-new-lb">
+              <span>⚡ New Load Balancer Group</span>
             </button>
             <button type="button" class="dd-item" id="dd-btn-targets">
               <span>🎯 Manage Test URLs</span>
+            </button>
+            <button type="button" class="dd-item" id="dd-btn-desktop">
+              <span id="desktop-btn-label">+ Add Shortcut to Desktop</span>
             </button>
             <button type="button" class="dd-item" id="dd-btn-export">
               <span>💾 Export JSON Backup</span>
@@ -139,64 +116,44 @@
 
     <div class="error-banner hidden" id="error-banner"></div>
 
-    <!-- PAGE 1: PROXIES & LOAD BALANCER -->
+    <!-- PAGE 1: PROXIES & GROUPS (Subscriptions + Load Balancer Groups) -->
     <main class="page-panel" id="page-proxies">
       <div class="page-toolbar">
         <div class="toolbar-actions">
-          <button class="btn btn-primary btn-sm" id="btn-add-proxy">+ Add Config</button>
-          <button class="btn btn-sm" id="btn-open-uri">Import URI / Conf</button>
-          <button class="btn btn-sm" id="btn-open-subs">Subscriptions (<span id="cnt-subs">0</span>)</button>
-          <div class="test-group">
-            <button class="btn btn-accent-soft btn-sm" id="btn-test-all" title="Test latency of visible configs against selected target URL">⚡ Test All</button>
-            <select id="test-target-select" class="select select-sm test-target-sel" title="Select Test Target URL (Gemini / Normal / Media / Sensitive)"></select>
-            <button class="btn btn-xs" id="btn-open-targets" title="Manage Test URLs">⚙</button>
+          <button class="btn btn-primary" id="btn-add-proxy">+ Add Config</button>
+          <button class="btn" id="btn-open-uri">Import URI</button>
+          <button class="btn" id="btn-open-subs">Subscriptions (<span id="cnt-subs">0</span>)</button>
+          <button class="btn btn-lb" id="btn-new-lb">⚡ + Load Balancer</button>
+
+          <div class="ctrl-group">
+            <button class="btn btn-accent-soft ctrl-group-btn" id="btn-test-all" title="Test latency of visible configs against selected target URL">⚡ Test All</button>
+            <select id="test-target-select" class="select ctrl-group-select" title="Select Test Target URL (Gemini / Normal / Media / Sensitive)"></select>
+            <button class="btn ctrl-group-icon" id="btn-open-targets" title="Manage Test URLs">⚙</button>
           </div>
         </div>
         <div class="toolbar-right">
-          <input id="proxy-filter" class="input input-sm" type="text" placeholder="Search name, IP, protocol (Ctrl+F)..." style="width:220px">
+          <input id="proxy-filter" class="input search-input" type="text" placeholder="Search name, IP, protocol (Ctrl+F)...">
         </div>
       </div>
 
-      <!-- Load Balance Control Bar -->
-      <div class="lb-bar" id="lb-bar">
-        <div class="lb-left">
-          <label class="switch">
-            <input type="checkbox" id="chk-lb-enabled">
-            <span class="slider"></span>
-          </label>
-          <div class="lb-title-group">
-            <span class="lb-title">⚡ Speed Load Balancer</span>
-            <span class="mini-badge lb-badge" id="lb-count-badge">0 selected</span>
-          </div>
-          <select id="lb-strategy-select" class="select select-xs" style="width:245px" title="Load Balancing Strategy">
-            <option value="round_robin">Multi-Stream Speed Boost (Round-Robin)</option>
-            <option value="least_connections">Smart Least-Load (Least Connections)</option>
-            <option value="urltest">Lowest-Ping Auto Failover (URLTest)</option>
-          </select>
-        </div>
-        <div class="lb-right">
-          <button class="btn btn-xs" id="btn-lb-select-fast" title="Auto-select tested working proxies into Load Balance pool">Select Working</button>
-          <button class="btn btn-xs" id="btn-lb-clear" title="Clear Load Balance selection">Clear</button>
-          <button class="btn btn-primary btn-xs" id="btn-lb-tunnel" title="Route full system TUN through the Load Balance Pool">Activate LB Tunnel</button>
-        </div>
-      </div>
-
+      <!-- Group Tabs: All | Manual | Subscriptions | ⚡ Load Balancer Groups -->
       <div class="group-bar">
         <div class="group-tabs" id="group-tabs"></div>
       </div>
 
-      <div class="sub-strip hidden" id="sub-strip">
-        <div class="sub-strip-left">
-          <span class="sub-strip-name" id="sub-strip-name"></span>
+      <!-- Subscription Group Strip (28px uniform controls) -->
+      <div class="group-strip hidden" id="sub-strip">
+        <div class="group-strip-left">
+          <span class="group-strip-title" id="sub-strip-name"></span>
           <div class="sub-strip-bar-wrap hidden" id="sub-strip-bar-wrap">
             <div class="sub-strip-bar-fill" id="sub-strip-bar-fill"></div>
           </div>
-          <span class="mono" id="sub-strip-usage"></span>
-          <span class="sub-sep">|</span>
-          <span id="sub-strip-expire"></span>
+          <span class="mono muted-inline" id="sub-strip-usage"></span>
+          <span class="strip-sep">|</span>
+          <span class="muted-inline" id="sub-strip-expire"></span>
         </div>
-        <div class="sub-strip-right">
-          <select id="sub-strip-interval" class="select select-xs" style="width:115px">
+        <div class="group-strip-right">
+          <select id="sub-strip-interval" class="select select-sm" style="width:118px">
             <option value="0">Auto: Off</option>
             <option value="1">Auto: 1h</option>
             <option value="3">Auto: 3h</option>
@@ -204,8 +161,31 @@
             <option value="12">Auto: 12h</option>
             <option value="24">Auto: 24h</option>
           </select>
-          <button class="btn btn-xs" id="sub-strip-refresh">↻ Update</button>
-          <button class="btn btn-danger btn-xs" id="sub-strip-delete">Delete</button>
+          <button class="btn btn-sm" id="sub-strip-refresh">↻ Update</button>
+          <button class="btn btn-danger btn-sm" id="sub-strip-delete">Delete</button>
+        </div>
+      </div>
+
+      <!-- Load Balancer Group Strip (28px uniform controls) -->
+      <div class="group-strip lb-strip hidden" id="lb-strip">
+        <div class="group-strip-left">
+          <label class="switch" title="Enable or disable this Load Balancer group">
+            <input type="checkbox" id="lb-strip-enabled">
+            <span class="slider"></span>
+          </label>
+          <span class="dot" id="lb-strip-dot"></span>
+          <span class="group-strip-title" id="lb-strip-name"></span>
+          <span class="mini-badge" id="lb-strip-count">0 nodes</span>
+          <select id="lb-strip-strategy" class="select select-sm" style="width:235px" title="Balancing Strategy">
+            <option value="round_robin">Multi-Stream Speed Boost (Round-Robin)</option>
+            <option value="least_connections">Smart Least-Load (Least Conns)</option>
+            <option value="urltest">Lowest-Ping Auto Failover (URLTest)</option>
+          </select>
+        </div>
+        <div class="group-strip-right">
+          <button class="btn btn-sm" id="lb-strip-edit">Edit Group / Members</button>
+          <button class="btn btn-primary btn-sm" id="lb-strip-tunnel">Tunnel ●</button>
+          <button class="btn btn-danger btn-sm" id="lb-strip-delete">Delete</button>
         </div>
       </div>
 
@@ -213,13 +193,12 @@
         <table class="data-table">
           <thead>
             <tr>
-              <th style="width:42px">#</th>
-              <th style="width:46px" title="Check configs to include in Speed Load Balancer">LB</th>
-              <th style="width:112px" class="sortable" data-sort="protocol">Protocol ↕</th>
-              <th style="width:220px">Endpoint / Domain</th>
+              <th style="width:62px">#</th>
+              <th style="width:118px" class="sortable" data-sort="protocol">Protocol ↕</th>
+              <th style="width:225px">Endpoint / Domain</th>
               <th class="sortable" data-sort="name">Name ↕</th>
-              <th style="width:112px" class="sortable" data-sort="latency">Ping ↕</th>
-              <th style="width:236px">Actions</th>
+              <th style="width:110px" class="sortable" data-sort="latency">Ping ↕</th>
+              <th style="width:255px">Actions</th>
             </tr>
           </thead>
           <tbody id="proxies-tbody"></tbody>
@@ -227,16 +206,16 @@
       </div>
     </main>
 
-    <!-- PAGE 2: AUTO-SWITCH (With Direct Load Balance Integration!) -->
+    <!-- PAGE 2: AUTO-SWITCH -->
     <main class="page-panel hidden" id="page-autoswitch">
       <div class="info-banner">
-        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-          <span><strong>Auto-Switch Router:</strong> Route apps (e.g. <code>chrome</code>, <code>firefox</code> — covers all variants automatically) or domains to any proxy or <strong>⚡ Load Balance Pool</strong>.</span>
-          <button type="button" class="btn btn-xs" id="btn-autoswitch-lb-cfg">⚡ Configure LB Pool (<span id="as-lb-cnt">0</span>)</button>
+        <div class="info-banner-left">
+          <span><strong>Auto-Switch Router:</strong> Route apps (<code>chrome</code>, <code>firefox</code> — covers all variants) or domains to any config or <strong>⚡ Load Balancer Group</strong>.</span>
+          <button type="button" class="btn btn-lb btn-sm" id="btn-autoswitch-new-lb">⚡ + New Load Balancer</button>
         </div>
         <div class="fallback-inline">
           <span>Fallback:</span>
-          <select id="fallback-select" class="select select-xs" style="width:205px"></select>
+          <select id="fallback-select" class="select select-sm" style="width:215px"></select>
         </div>
       </div>
 
@@ -253,7 +232,7 @@
         </select>
         <div class="pattern-wrap">
           <input id="nr-pattern" class="input mono" type="text" placeholder="chrome, firefox, youtube.com, or 1.1.1.1">
-          <button class="btn btn-sm" id="btn-pick-app">Pick App</button>
+          <button class="btn" id="btn-pick-app">Pick App</button>
         </div>
         <select id="nr-target" class="select"></select>
         <input id="nr-note" class="input" type="text" placeholder="Note (optional)">
@@ -261,7 +240,7 @@
       </div>
 
       <div class="page-toolbar" style="border-bottom:none; padding-bottom:4px">
-        <input id="rules-filter" class="input input-sm" type="text" placeholder="Filter rules..." style="max-width:280px">
+        <input id="rules-filter" class="input search-input" type="text" placeholder="Filter rules...">
       </div>
 
       <div class="table-scroll" style="padding: 6px 14px 14px;">
@@ -274,11 +253,11 @@
       <div class="page-toolbar">
         <div class="seg-control">
           <button class="seg-btn active" data-act="connections">Connections (1000)</button>
-          <button class="seg-btn" data-act="logs">Core & WhiteDNS Logs</button>
+          <button class="seg-btn" data-act="logs">Core &amp; WhiteDNS Logs</button>
         </div>
-        <div style="display:flex; gap:8px; align-items:center;">
-          <input id="activity-filter" class="input input-sm" type="text" placeholder="Filter app, host, rule, outbound..." style="width:260px">
-          <button class="btn btn-danger btn-sm" id="btn-activity-clear">Clear</button>
+        <div class="toolbar-right">
+          <input id="activity-filter" class="input search-input" type="text" placeholder="Filter app, host, rule, outbound...">
+          <button class="btn btn-danger" id="btn-activity-clear">Clear</button>
         </div>
       </div>
 
@@ -286,11 +265,11 @@
         <table class="data-table">
           <thead>
             <tr>
-              <th style="width:76px">Time</th>
-              <th style="width:145px">App / Process</th>
+              <th style="width:78px">Time</th>
+              <th style="width:150px">App / Process</th>
               <th>Host / Destination</th>
-              <th style="width:165px">Matched Rule</th>
-              <th style="width:145px">Outbound</th>
+              <th style="width:170px">Matched Rule</th>
+              <th style="width:160px">Outbound</th>
               <th style="width:140px">Quick Rule</th>
             </tr>
           </thead>
@@ -307,7 +286,7 @@
     <main class="page-panel hidden" id="page-settings">
       <div class="settings-grid">
         <div class="card">
-          <h3>OS Theme & Appearance</h3>
+          <h3>OS Theme &amp; Appearance</h3>
           <p class="muted">Choose your preferred desktop aesthetic and sync Dark/Light mode automatically with your OS or set manually.</p>
 
           <label class="section-lbl">UI Design Theme</label>
@@ -346,24 +325,24 @@
           <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
             <div>
               <strong>Desktop Shortcut</strong>
-              <div class="muted" style="margin:2px 0 0; font-size:11.5px;" id="set-shortcut-status">Create launcher icon on Desktop & App Menu</div>
+              <div class="muted" style="margin:2px 0 0; font-size:11.5px;" id="set-shortcut-status">Create launcher icon on Desktop &amp; App Menu</div>
             </div>
-            <button class="btn btn-primary btn-sm" id="btn-settings-desktop">+ Add to Desktop</button>
+            <button class="btn btn-primary" id="btn-settings-desktop">+ Add to Desktop</button>
           </div>
         </div>
 
         <div class="card">
-          <h3>Latency & Service Test Targets</h3>
+          <h3>Latency &amp; Service Test Targets</h3>
           <p class="muted">Defaults to <code>gemini.google.com</code>. Switch between sensitive AI/Web endpoints and fast 204 checks.</p>
           <div class="field" style="margin-bottom:10px">
             <label>Active Test Target</label>
             <select id="set-active-target" class="select"></select>
           </div>
-          <button class="btn btn-primary btn-sm" id="btn-settings-targets">Manage Test URLs</button>
+          <button class="btn btn-primary" id="btn-settings-targets">Manage Test URLs</button>
         </div>
 
         <div class="card">
-          <h3>Engine Ports & DNS</h3>
+          <h3>Engine Ports &amp; DNS</h3>
           <div class="form-grid">
             <div class="field">
               <label>Mixed Port (HTTP + SOCKS5)</label>
@@ -382,15 +361,15 @@
               <span>Bypass Private / LAN IPs (192.168.0.0/16, 172.16.0.0/12, localhost)</span>
             </label>
             <div>
-              <button class="btn btn-primary btn-sm" id="btn-save-settings">Save Network Settings</button>
+              <button class="btn btn-primary" id="btn-save-settings">Save Network Settings</button>
             </div>
           </div>
         </div>
 
         <div class="card">
-          <h3>Backup & Migration</h3>
+          <h3>Backup &amp; Migration</h3>
           <p class="muted">Supports Xetun JSON backups, sing-box JSON, CrimsonProxy JSON, and SwitchyOmega <code>.bak</code> files.</p>
-          <button class="btn btn-primary btn-sm" id="btn-export-json" style="margin-bottom:12px">Export JSON Backup</button>
+          <button class="btn btn-primary" id="btn-export-json" style="margin-bottom:12px">Export JSON Backup</button>
           <label class="dropzone" id="import-drop">
             <input type="file" id="import-file" accept=".json,.bak,application/json" hidden>
             <span>Click or drop <strong>.json</strong> / <strong>.bak</strong> file here</span>
@@ -398,8 +377,8 @@
           <div class="import-actions hidden" id="import-actions" style="margin-top:10px">
             <span id="import-file-name" class="mono"></span>
             <div style="display:flex; gap:8px; margin-top:8px">
-              <button class="btn btn-sm" id="btn-imp-merge">Merge</button>
-              <button class="btn btn-primary btn-sm" id="btn-imp-replace">Replace All</button>
+              <button class="btn" id="btn-imp-merge">Merge</button>
+              <button class="btn btn-primary" id="btn-imp-replace">Replace All</button>
             </div>
           </div>
         </div>
@@ -417,12 +396,64 @@
     </footer>
   </div>
 
+  <!-- Modal: Create / Edit Load Balancer Group -->
+  <div class="modal-backdrop hidden" id="lb-modal">
+    <div class="modal modal-lg" style="max-width:620px">
+      <div class="modal-header">
+        <h2 id="lbm-title">⚡ Create Load Balancer Group</h2>
+        <button class="btn btn-ghost btn-table" id="lbm-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-grid">
+          <div class="field">
+            <label>Group Name</label>
+            <input id="lbm-name" class="input" type="text" placeholder="e.g. Fast Europe LB / Gemini AI LB">
+          </div>
+          <div class="field">
+            <label>Balancing Strategy</label>
+            <select id="lbm-strategy" class="select">
+              <option value="round_robin">Multi-Stream Speed Boost (Round-Robin)</option>
+              <option value="least_connections">Smart Least-Load (Least Connections)</option>
+              <option value="urltest">Lowest-Ping Auto Failover (URLTest)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field" style="margin-top:12px">
+          <label>Unique Group Ring Color</label>
+          <div class="color-row">
+            <div class="swatches" id="lbm-swatches"></div>
+            <input id="lbm-color" type="color" class="color-native">
+          </div>
+        </div>
+
+        <div class="field" style="margin-top:14px">
+          <div class="lbm-members-header">
+            <label style="margin:0">Member Configs (<span id="lbm-sel-count">0</span> selected)</label>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <button type="button" class="btn btn-table" id="lbm-select-working" title="Select all tested reachable configs">Select Working</button>
+              <button type="button" class="btn btn-table" id="lbm-select-all">All</button>
+              <button type="button" class="btn btn-table" id="lbm-clear-all">Clear</button>
+            </div>
+          </div>
+          <input id="lbm-search" class="input" type="text" placeholder="Filter configs by name, server, or protocol..." style="margin:8px 0">
+          <div class="lbm-member-list" id="lbm-member-list"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="lbm-cancel">Cancel</button>
+        <button class="btn btn-lb" id="lbm-save">Save Group</button>
+        <button class="btn btn-primary" id="lbm-save-tunnel">Save &amp; Tunnel ●</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Modal: Universal Add / Edit Proxy -->
   <div class="modal-backdrop hidden" id="proxy-modal">
     <div class="modal modal-lg">
       <div class="modal-header">
         <h2 id="pm-title">Proxy / Tunnel Configuration</h2>
-        <button class="btn btn-ghost btn-xs" id="pm-close">✕</button>
+        <button class="btn btn-ghost btn-table" id="pm-close">✕</button>
       </div>
       <div class="modal-body">
         <div class="modal-grid">
@@ -655,7 +686,7 @@
     <div class="modal" style="max-width:410px">
       <div class="modal-header">
         <h2 id="ptm-title">Dedicated Local Port</h2>
-        <button class="btn btn-ghost btn-xs" id="ptm-close">✕</button>
+        <button class="btn btn-ghost btn-table" id="ptm-close">✕</button>
       </div>
       <div class="modal-body">
         <p class="muted">Serve this config directly on <code>127.0.0.1:&lt;port&gt;</code> (HTTP + SOCKS5), independent of Auto-Switch or Tunnel mode.</p>
@@ -679,8 +710,8 @@
   <div class="modal-backdrop hidden" id="uri-modal">
     <div class="modal" style="max-width:600px">
       <div class="modal-header">
-        <h2>Import Configs & URIs</h2>
-        <button class="btn btn-ghost btn-xs" id="um-close">✕</button>
+        <h2>Import Configs &amp; URIs</h2>
+        <button class="btn btn-ghost btn-table" id="um-close">✕</button>
       </div>
       <div class="modal-body">
         <div class="whitedns-import-banner hidden" id="wdns-detect-banner">
@@ -688,7 +719,7 @@
             <strong>WhiteDNS Desktop Detected!</strong>
             <div class="muted" style="margin:0">Import your configured WhiteDNS profiles &amp; resolvers in 1 click.</div>
           </div>
-          <button class="btn btn-primary btn-sm" id="btn-import-whitedns">Import WhiteDNS</button>
+          <button class="btn btn-primary" id="btn-import-whitedns">Import WhiteDNS</button>
         </div>
         <p class="muted">Paste links (<code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>, <code>ss://</code>, <code>hy2://</code>, <code>tuic://</code>, <code>anytls://</code>, <code>wireguard://</code>, <code>whitedns://</code>, <code>stormdns://</code>, <code>soar://</code>, <code>tg://socks</code>, <code>ssh://</code>, <code>socks5://</code>), Base64 blocks, WireGuard <code>[Interface]</code> <code>.conf</code>, or <code>sing-box</code> JSON.</p>
         <textarea id="uri-input" class="textarea mono" rows="7" placeholder="vless://...&#10;hy2://...&#10;whitedns://...&#10;or [Interface] WireGuard config"></textarea>
@@ -705,7 +736,7 @@
     <div class="modal" style="max-width:660px">
       <div class="modal-header">
         <h2>Test URL Targets (Gemini, Sensitive &amp; Normal)</h2>
-        <button class="btn btn-ghost btn-xs" id="tm-close">✕</button>
+        <button class="btn btn-ghost btn-table" id="tm-close">✕</button>
       </div>
       <div class="modal-body">
         <p class="muted">Add custom test endpoints so you can verify sensitive services (e.g. <code>gemini.google.com</code>, ChatGPT, Banking) as well as standard 204 checks.</p>
@@ -729,7 +760,7 @@
     <div class="modal" style="max-width:660px">
       <div class="modal-header">
         <h2>Subscriptions</h2>
-        <button class="btn btn-ghost btn-xs" id="sm-close">✕</button>
+        <button class="btn btn-ghost btn-table" id="sm-close">✕</button>
       </div>
       <div class="modal-body">
         <div class="sub-form-grid" style="margin-bottom:14px">
@@ -755,7 +786,7 @@
     <div class="modal" style="max-width:500px">
       <div class="modal-header">
         <h2>Select Application</h2>
-        <button class="btn btn-ghost btn-xs" id="am-close">✕</button>
+        <button class="btn btn-ghost btn-table" id="am-close">✕</button>
       </div>
       <div class="modal-body">
         <input id="am-search" class="input" type="text" placeholder="Search running or installed apps (e.g. chrome, firefox, telegram, code)..." style="margin-bottom:10px">

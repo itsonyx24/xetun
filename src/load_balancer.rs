@@ -110,6 +110,42 @@ impl Drop for SmartLoadBalancer {
     }
 }
 
+pub struct SmartLoadBalancerManager {
+    instances: Vec<SmartLoadBalancer>,
+}
+
+impl SmartLoadBalancerManager {
+    pub fn new() -> Self {
+        Self {
+            instances: Vec::new(),
+        }
+    }
+
+    pub fn stop_all(&mut self) {
+        for lb in &mut self.instances {
+            lb.stop();
+        }
+        self.instances.clear();
+    }
+
+    pub fn start_group(
+        &mut self,
+        members: Vec<(String, u16)>,
+        strategy: &str,
+    ) -> Result<u16, String> {
+        let mut lb = SmartLoadBalancer::new();
+        let port = lb.start(members, strategy)?;
+        self.instances.push(lb);
+        Ok(port)
+    }
+}
+
+impl Drop for SmartLoadBalancerManager {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
 async fn read_socks5_packet_head(stream: &mut TcpStream) -> Result<Vec<u8>, ()> {
     let mut head = [0u8; 4];
     stream.read_exact(&mut head).await.map_err(|_| ())?;

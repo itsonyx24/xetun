@@ -19,9 +19,9 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, RwLock};
 
 use crate::config::{
-    detect_os_prefers_dark, next_available_color, normalize_config, save_config,
-    validate_dedicated_port, validate_unique_profile_color, OperatingMode, ProxyProfile,
-    RoutingRule, Subscription, TestTarget, XetunConfig, LOAD_BALANCE_TARGET,
+    detect_os_prefers_dark, next_available_color_with_lbs, normalize_config, save_config,
+    validate_dedicated_port, validate_unique_entity_color, LoadBalanceGroup, OperatingMode,
+    ProxyProfile, RoutingRule, Subscription, TestTarget, XetunConfig,
 };
 use crate::desktop_shortcut::{create_desktop_shortcut, desktop_shortcut_exists};
 use crate::ring_log::{discover_linux_apps, RingLogStore};
@@ -199,7 +199,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/ping", get(api_ping))
         .route("/api/state", get(api_get_state))
         .route("/api/mode", post(api_set_mode))
-        .route("/api/load-balance", post(api_set_load_balance))
+        .route("/api/load-balancers", post(api_upsert_load_balancer))
+        .route("/api/load-balancers/:id", delete(api_delete_load_balancer))
         .route("/api/test-targets", post(api_save_test_targets))
         .route("/api/profiles", post(api_upsert_profile))
         .route("/api/profiles/import-uri", post(api_import_uri))
@@ -340,17 +341,28 @@ async fn api_set_mode(
 }
 
 #[derive(Deserialize)]
-struct LoadBalanceReq {
+struct UpsertLoadBalancerReq {
+    id: Option<String>,
+    name: String,
+    color: Option<String>,
     enabled: Option<bool>,
-    ids: Option<Vec<String>>,
     strategy: Option<String>,
+    proxy_ids: Vec<String>,
     activate_tunnel: Option<bool>,
 }
 
-async fn api_set_load_balance(
+async fn api_upsert_load_balancer(
     State(state): State<AppState>,
-    Json(body): Json<LoadBalanceReq>,
+    Json(body): Json<UpsertLoadBalancerReq>,
 ) -> impl IntoResponse {
+    if body.proxy_ids.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Select at least 1 proxy config for the Load Balancer group." })),
+        )
+            .into_response();
+    }
+
     let want_tunnel = body.activate_tunnel.unwrap_or(false);
     if want_tunnel && !check_tun_capability() {
         if let Err(e) = ensure_tun_authorized().await {
@@ -358,32 +370,104 @@ async fn api_set_load_balance(
         }
     }
 
-    {
+    let saved_lb = {
         let mut cfg = state.config.write().await;
-        if let Some(ids) = body.ids {
-            cfg.load_balance_ids = ids;
-        }
-        if let Some(en) = body.enabled {
-            cfg.load_balance_enabled = en;
-            if en && cfg.load_balance_ids.is_empty() {
-                // Convenient default: if user toggles LB on with none selected yet, select up to first 3 profiles
-                cfg.load_balance_ids = cfg.profiles.iter().take(3).map(|p| p.id.clone()).collect();
+        let existing_id = body
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && cfg.load_balancers.iter().any(|x| x.id == *s))
+            .map(|s| s.to_string());
+
+        let raw_color = body.color.unwrap_or_default();
+        let chosen_color = if raw_color.trim().is_empty() {
+            next_available_color_with_lbs(&cfg.profiles, &cfg.load_balancers, existing_id.as_deref())
+        } else {
+            match validate_unique_entity_color(
+                &cfg.profiles,
+                &cfg.load_balancers,
+                &raw_color,
+                existing_id.as_deref(),
+            ) {
+                Ok(c) => c,
+                Err(err_msg) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err_msg })))
+                        .into_response();
+                }
             }
-        }
-        if let Some(st) = body.strategy {
-            cfg.load_balance_strategy = st;
-        }
-        if want_tunnel && !cfg.load_balance_ids.is_empty() {
-            cfg.load_balance_enabled = true;
+        };
+
+        let clean_name = if body.name.trim().is_empty() {
+            "Load Balancer".to_string()
+        } else {
+            body.name.trim().to_string()
+        };
+        let strategy = body.strategy.unwrap_or_else(|| "round_robin".to_string());
+        let enabled = if want_tunnel {
+            true
+        } else {
+            body.enabled.unwrap_or(true)
+        };
+
+        let lb_obj = if let Some(eid) = existing_id {
+            let slot = cfg.load_balancers.iter_mut().find(|x| x.id == eid).unwrap();
+            slot.name = clean_name;
+            slot.color = chosen_color;
+            slot.enabled = enabled;
+            slot.strategy = strategy;
+            slot.proxy_ids = body.proxy_ids;
+            slot.clone()
+        } else {
+            let mut raw_id = body.id.unwrap_or_default().trim().to_string();
+            if raw_id.is_empty() || !raw_id.starts_with("lb_") {
+                raw_id = format!("lb_{}", &uuid::Uuid::new_v4().to_string()[..8]);
+            }
+            let lb = LoadBalanceGroup {
+                id: raw_id,
+                name: clean_name,
+                color: chosen_color,
+                enabled,
+                strategy,
+                proxy_ids: body.proxy_ids,
+            };
+            cfg.load_balancers.push(lb.clone());
+            lb
+        };
+
+        if want_tunnel {
             cfg.mode = OperatingMode::Fixed;
-            cfg.active_proxy_id = LOAD_BALANCE_TARGET.to_string();
+            cfg.active_proxy_id = lb_obj.id.clone();
         }
+
         normalize_config(&mut cfg);
         if let Err(e) = save_config(&cfg) {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response();
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e })))
+                .into_response();
         }
-    }
+        lb_obj
+    };
 
+    let res = state.apply_runtime().await;
+    let cfg = state.config.read().await.clone();
+    Json(json!({
+        "ok": res.is_ok(),
+        "error": res.err(),
+        "load_balancer": saved_lb,
+        "config": cfg
+    }))
+    .into_response()
+}
+
+async fn api_delete_load_balancer(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    {
+        let mut cfg = state.config.write().await;
+        cfg.load_balancers.retain(|lb| lb.id != id);
+        normalize_config(&mut cfg);
+        let _ = save_config(&cfg);
+    }
     let res = state.apply_runtime().await;
     let cfg = state.config.read().await.clone();
     Json(json!({
@@ -391,7 +475,6 @@ async fn api_set_load_balance(
         "error": res.err(),
         "config": cfg
     }))
-    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -433,10 +516,10 @@ async fn api_upsert_profile(
         };
 
         if profile.color.trim().is_empty() {
-            profile.color = next_available_color(&cfg.profiles, self_id);
+            profile.color = next_available_color_with_lbs(&cfg.profiles, &cfg.load_balancers, self_id);
         }
 
-        match validate_unique_profile_color(&cfg.profiles, &profile.color, self_id) {
+        match validate_unique_entity_color(&cfg.profiles, &cfg.load_balancers, &profile.color, self_id) {
             Ok(valid_hex) => profile.color = valid_hex,
             Err(err_msg) => {
                 return (StatusCode::BAD_REQUEST, Json(json!({ "error": err_msg }))).into_response();
@@ -1126,7 +1209,7 @@ async fn api_import(
         } else {
             let mut merged_profiles = cfg.profiles.clone();
             for mut p in profiles {
-                p.color = next_available_color(&merged_profiles, None);
+                p.color = next_available_color_with_lbs(&merged_profiles, &cfg.load_balancers, None);
                 merged_profiles.push(p);
             }
             cfg.profiles = merged_profiles;

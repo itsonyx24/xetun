@@ -1,11 +1,12 @@
 use ksni::{menu::*, Icon, Tray, TrayService};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::config::{
     OperatingMode, XetunConfig, ACTIVE_INNER_COLOR, AUTO_SWITCH_COLOR, DIRECT_INNER_COLOR,
-    DIRECT_OUTER_COLOR, ERROR_INNER_COLOR, LOAD_BALANCE_COLOR, LOAD_BALANCE_TARGET,
+    DIRECT_OUTER_COLOR, ERROR_INNER_COLOR,
 };
 use crate::ring_log::LiveTrafficTelemetry;
 
@@ -14,7 +15,6 @@ pub enum TrayAction {
     SetModeDirect,
     SetModeAutoSwitch,
     SetModeFixed(String),
-    ToggleLoadBalance(bool),
     OpenUi,
     Quit,
 }
@@ -27,16 +27,15 @@ pub struct TraySnapshot {
     pub active_proxy_name: String,
     pub active_proxy_proto: String,
     pub active_ping_ms: Option<u64>,
-    pub load_balance_enabled: bool,
-    pub load_balance_count: usize,
-    pub load_balance_strategy: String,
+    pub active_flow_names: Vec<String>,
     pub enabled_rules_count: usize,
     pub dedicated_ports_count: usize,
     pub mixed_port: u16,
     pub telemetry: LiveTrafficTelemetry,
-    pub outer_color: String,
+    pub outer_colors: Vec<String>,
     pub inner_color: String,
     pub last_error: Option<String>,
+    pub lb_groups: Vec<(String, String, usize, String)>, // (id, name, count, strategy)
     pub proxies: Vec<(String, String, String, Option<u64>)>, // (id, name, protocol, ping)
 }
 
@@ -69,49 +68,87 @@ impl TraySnapshot {
             .iter()
             .find(|p| p.id == cfg.active_proxy_id);
 
-        let lb_active = cfg.has_active_load_balance();
+        let active_lbs = cfg.active_load_balancers();
+        let active_lb_group = active_lbs
+            .iter()
+            .copied()
+            .find(|lb| lb.id == cfg.active_proxy_id);
 
-        let (outer_color, inner_color, active_proxy_name, active_proxy_proto, active_ping_ms) =
+        let mut active_flow_names: Vec<String> = Vec::new();
+
+        let (outer_colors, inner_color, active_proxy_name, active_proxy_proto, active_ping_ms) =
             match cfg.mode {
                 OperatingMode::Direct => (
-                    DIRECT_OUTER_COLOR.to_string(),
+                    vec![DIRECT_OUTER_COLOR.to_string()],
                     DIRECT_INNER_COLOR.to_string(),
                     "Direct".to_string(),
                     String::new(),
                     None,
                 ),
-                OperatingMode::AutoSwitch => (
-                    AUTO_SWITCH_COLOR.to_string(),
-                    if last_error.is_some() {
-                        ERROR_INNER_COLOR.to_string()
+                OperatingMode::AutoSwitch => {
+                    let mut dynamic_colors: Vec<String> = Vec::new();
+                    for tag in &telemetry.active_outbounds {
+                        if let Some(p) = cfg.profiles.iter().find(|p| &p.id == tag) {
+                            if !dynamic_colors.contains(&p.color) {
+                                dynamic_colors.push(p.color.clone());
+                            }
+                            if !active_flow_names.contains(&p.name) {
+                                active_flow_names.push(p.name.clone());
+                            }
+                        } else if let Some(lb) = cfg
+                            .load_balancers
+                            .iter()
+                            .find(|lb| &lb.id == tag || format!("{}-urltest", lb.id) == *tag)
+                        {
+                            if !dynamic_colors.contains(&lb.color) {
+                                dynamic_colors.push(lb.color.clone());
+                            }
+                            let label = format!("⚡ {}", lb.name);
+                            if !active_flow_names.contains(&label) {
+                                active_flow_names.push(label);
+                            }
+                        }
+                    }
+
+                    let ring_colors = if dynamic_colors.is_empty() {
+                        vec![AUTO_SWITCH_COLOR.to_string()]
                     } else {
-                        ACTIVE_INNER_COLOR.to_string()
-                    },
-                    "Auto-Switch".to_string(),
-                    String::new(),
-                    None,
-                ),
+                        dynamic_colors
+                    };
+
+                    (
+                        ring_colors,
+                        if last_error.is_some() {
+                            ERROR_INNER_COLOR.to_string()
+                        } else {
+                            ACTIVE_INNER_COLOR.to_string()
+                        },
+                        "Auto-Switch".to_string(),
+                        String::new(),
+                        None,
+                    )
+                }
                 OperatingMode::Fixed => {
-                    if lb_active && cfg.active_proxy_id == LOAD_BALANCE_TARGET {
-                        let best_ping = cfg
-                            .load_balance_ids
+                    if let Some(lb) = active_lb_group {
+                        let best_ping = lb
+                            .proxy_ids
                             .iter()
                             .filter_map(|id| latencies.get(id).copied())
                             .min();
                         (
-                            LOAD_BALANCE_COLOR.to_string(),
+                            vec![lb.color.clone()],
                             if last_error.is_some() {
                                 ERROR_INNER_COLOR.to_string()
                             } else {
                                 ACTIVE_INNER_COLOR.to_string()
                             },
-                            format!("⚡ Load Balance ({})", cfg.load_balance_ids.len()),
-                            "LB Pool".to_string(),
+                            format!("⚡ {} ({})", lb.name, lb.proxy_ids.len()),
+                            lb.strategy.replace('_', "-"),
                             best_ping,
                         )
                     } else if let Some(p) = active_proxy {
                         (
-                            p.color.clone(),
+                            vec![p.color.clone()],
                             if last_error.is_some() {
                                 ERROR_INNER_COLOR.to_string()
                             } else {
@@ -123,7 +160,7 @@ impl TraySnapshot {
                         )
                     } else {
                         (
-                            DIRECT_OUTER_COLOR.to_string(),
+                            vec![DIRECT_OUTER_COLOR.to_string()],
                             ERROR_INNER_COLOR.to_string(),
                             "No Proxy".to_string(),
                             String::new(),
@@ -132,6 +169,18 @@ impl TraySnapshot {
                     }
                 }
             };
+
+        let lb_groups = active_lbs
+            .iter()
+            .map(|lb| {
+                (
+                    lb.id.clone(),
+                    lb.name.clone(),
+                    lb.proxy_ids.len(),
+                    lb.strategy.clone(),
+                )
+            })
+            .collect();
 
         let proxies = cfg
             .profiles
@@ -160,16 +209,15 @@ impl TraySnapshot {
             active_proxy_name,
             active_proxy_proto,
             active_ping_ms,
-            load_balance_enabled: lb_active,
-            load_balance_count: cfg.load_balance_ids.len(),
-            load_balance_strategy: cfg.load_balance_strategy.clone(),
+            active_flow_names,
             enabled_rules_count,
             dedicated_ports_count,
             mixed_port: cfg.mixed_port,
             telemetry,
-            outer_color,
+            outer_colors,
             inner_color,
             last_error,
+            lb_groups,
             proxies,
         }
     }
@@ -187,10 +235,44 @@ fn parse_hex_rgb(hex: &str) -> (u8, u8, u8) {
     }
 }
 
-pub fn render_dual_color_icon(outer_hex: &str, inner_hex: &str) -> Icon {
+#[inline]
+fn sample_outer_ring_rgb(rgb_list: &[(u8, u8, u8)], dx: f32, dy: f32) -> (u8, u8, u8) {
+    if rgb_list.len() <= 1 {
+        return rgb_list.first().copied().unwrap_or((220, 38, 38));
+    }
+    let mut angle = dy.atan2(dx) + std::f32::consts::FRAC_PI_2;
+    if angle < 0.0 {
+        angle += std::f32::consts::TAU;
+    }
+    let frac = (angle / std::f32::consts::TAU).clamp(0.0, 0.999_999);
+    let n = rgb_list.len();
+    let scaled = frac * (n as f32);
+    let idx = (scaled as usize).min(n - 1);
+    let local_t = scaled - (idx as f32);
+
+    // Crisp anti-aliased transition at segment seam
+    let blend_zone = (0.025 * n as f32).clamp(0.04, 0.16);
+    if local_t < blend_zone {
+        let prev = rgb_list[(idx + n - 1) % n];
+        let curr = rgb_list[idx];
+        let w = (local_t / blend_zone).clamp(0.0, 1.0);
+        (
+            (prev.0 as f32 + (curr.0 as f32 - prev.0 as f32) * w) as u8,
+            (prev.1 as f32 + (curr.1 as f32 - prev.1 as f32) * w) as u8,
+            (prev.2 as f32 + (curr.2 as f32 - prev.2 as f32) * w) as u8,
+        )
+    } else {
+        rgb_list[idx]
+    }
+}
+
+pub fn render_dual_color_icon(outer_colors: &[String], inner_hex: &str) -> Icon {
     let size = 64i32;
     let mut data = vec![0u8; (size * size * 4) as usize];
-    let (or, og, ob) = parse_hex_rgb(outer_hex);
+    let mut rgb_list: Vec<(u8, u8, u8)> = outer_colors.iter().map(|h| parse_hex_rgb(h)).collect();
+    if rgb_list.is_empty() {
+        rgb_list.push((220, 38, 38));
+    }
     let (ir, ig, ib) = parse_hex_rgb(inner_hex);
 
     let center = (size as f32 - 1.0) / 2.0;
@@ -205,9 +287,11 @@ pub fn render_dual_color_icon(outer_hex: &str, inner_hex: &str) -> Icon {
             let (a, r, g, b) = if dist > 0.94 {
                 (0, 0, 0, 0)
             } else if dist > 0.88 {
+                let (or, og, ob) = sample_outer_ring_rgb(&rgb_list, dx, dy);
                 let alpha = ((0.94 - dist) / 0.06 * 255.0).clamp(0.0, 255.0) as u8;
                 (alpha, or, og, ob)
             } else if dist >= 0.56 {
+                let (or, og, ob) = sample_outer_ring_rgb(&rgb_list, dx, dy);
                 (255, or, og, ob)
             } else if dist > 0.50 {
                 (255, 11, 11, 15)
@@ -254,7 +338,7 @@ impl Tray for XetunTray {
 
     fn icon_pixmap(&self) -> Vec<Icon> {
         let snap = self.snapshot.lock().unwrap();
-        vec![render_dual_color_icon(&snap.outer_color, &snap.inner_color)]
+        vec![render_dual_color_icon(&snap.outer_colors, &snap.inner_color)]
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
@@ -285,8 +369,8 @@ impl Tray for XetunTray {
                 }
             }
             OperatingMode::AutoSwitch => {
-                let lb_info = if snap.load_balance_enabled {
-                    format!(" · LB: ON ({} nodes)", snap.load_balance_count)
+                let lb_info = if !snap.lb_groups.is_empty() {
+                    format!(" · {} LB Group(s)", snap.lb_groups.len())
                 } else {
                     String::new()
                 };
@@ -294,21 +378,22 @@ impl Tray for XetunTray {
                     "Rules: {} active{lb_info}",
                     snap.enabled_rules_count
                 ));
+                if !snap.active_flow_names.is_empty() {
+                    lines.push(format!("Live Flow: {}", snap.active_flow_names.join(" + ")));
+                }
             }
             OperatingMode::Fixed => {
                 let ping_str = snap
                     .active_ping_ms
                     .map(|ms| format!(" · {ms} ms"))
                     .unwrap_or_default();
-                let strat_str = if snap.active_proxy_id == LOAD_BALANCE_TARGET {
-                    format!(" ({})", snap.load_balance_strategy.replace('_', "-"))
-                } else if !snap.active_proxy_proto.is_empty() {
+                let proto_str = if !snap.active_proxy_proto.is_empty() {
                     format!(" ({})", snap.active_proxy_proto)
                 } else {
                     String::new()
                 };
                 lines.push(format!(
-                    "Node: {}{strat_str}{ping_str}",
+                    "Node: {}{proto_str}{ping_str}",
                     snap.active_proxy_name
                 ));
             }
@@ -425,36 +510,22 @@ impl Tray for XetunTray {
             .into(),
         );
 
-        if snap.load_balance_count > 0 {
-            let lb_on = snap.load_balance_enabled;
-            items.push(
-                CheckmarkItem {
-                    label: format!(
-                        "Enable Load Balance ({} selected)",
-                        snap.load_balance_count
-                    ),
-                    checked: lb_on,
-                    activate: Box::new(move |this: &mut Self| {
-                        let _ = this.tx.send(TrayAction::ToggleLoadBalance(!lb_on));
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
-
-            if snap.load_balance_enabled {
+        if !snap.lb_groups.is_empty() {
+            items.push(MenuItem::Separator);
+            for (lbid, lbname, cnt, strat) in snap.lb_groups {
+                let checked = snap.mode == OperatingMode::Fixed && snap.active_proxy_id == lbid;
+                let id_clone = lbid.clone();
                 items.push(
                     CheckmarkItem {
                         label: format!(
-                            "⚡ Tunnel: Load Balance Pool ({})",
-                            snap.load_balance_count
+                            "⚡ Tunnel LB: {} ({} nodes · {})",
+                            lbname,
+                            cnt,
+                            strat.replace('_', "-")
                         ),
-                        checked: snap.mode == OperatingMode::Fixed
-                            && snap.active_proxy_id == LOAD_BALANCE_TARGET,
-                        activate: Box::new(|this: &mut Self| {
-                            let _ = this
-                                .tx
-                                .send(TrayAction::SetModeFixed(LOAD_BALANCE_TARGET.to_string()));
+                        checked,
+                        activate: Box::new(move |this: &mut Self| {
+                            let _ = this.tx.send(TrayAction::SetModeFixed(id_clone.clone()));
                         }),
                         ..Default::default()
                     }
@@ -513,8 +584,20 @@ impl Tray for XetunTray {
     }
 }
 
+struct DbusPushGuard {
+    outer_colors: Vec<String>,
+    inner_color: String,
+    mode: OperatingMode,
+    active_proxy_id: String,
+    last_error: Option<String>,
+    menu_sig: (usize, usize),
+    last_push: Instant,
+    prev_had_speed: bool,
+}
+
 pub struct TrayController {
     snapshot: Arc<Mutex<TraySnapshot>>,
+    guard: Mutex<DbusPushGuard>,
     handle: ksni::Handle<XetunTray>,
 }
 
@@ -523,6 +606,16 @@ impl TrayController {
         initial: TraySnapshot,
         tx: mpsc::UnboundedSender<TrayAction>,
     ) -> Result<Self, String> {
+        let guard = Mutex::new(DbusPushGuard {
+            outer_colors: initial.outer_colors.clone(),
+            inner_color: initial.inner_color.clone(),
+            mode: initial.mode.clone(),
+            active_proxy_id: initial.active_proxy_id.clone(),
+            last_error: initial.last_error.clone(),
+            menu_sig: (initial.lb_groups.len(), initial.proxies.len()),
+            last_push: Instant::now(),
+            prev_had_speed: false,
+        });
         let snapshot = Arc::new(Mutex::new(initial));
         let tray = XetunTray {
             snapshot: Arc::clone(&snapshot),
@@ -531,14 +624,84 @@ impl TrayController {
         let service = TrayService::new(tray);
         let handle = service.handle();
         service.spawn();
-        Ok(Self { snapshot, handle })
+        Ok(Self {
+            snapshot,
+            guard,
+            handle,
+        })
     }
 
     pub fn update(&self, next: TraySnapshot) {
+        let should_push = {
+            let mut g = self.guard.lock().unwrap();
+            let menu_sig = (next.lb_groups.len(), next.proxies.len());
+            let visual_or_state_changed = g.outer_colors != next.outer_colors
+                || g.inner_color != next.inner_color
+                || g.mode != next.mode
+                || g.active_proxy_id != next.active_proxy_id
+                || g.last_error != next.last_error
+                || g.menu_sig != menu_sig;
+
+            let has_speed =
+                next.telemetry.up_bytes_per_sec > 0 || next.telemetry.down_bytes_per_sec > 0;
+            let tooltip_due =
+                (has_speed || g.prev_had_speed) && g.last_push.elapsed() >= Duration::from_secs(3);
+
+            if visual_or_state_changed || tooltip_due {
+                g.outer_colors = next.outer_colors.clone();
+                g.inner_color = next.inner_color.clone();
+                g.mode = next.mode.clone();
+                g.active_proxy_id = next.active_proxy_id.clone();
+                g.last_error = next.last_error.clone();
+                g.menu_sig = menu_sig;
+                g.last_push = Instant::now();
+                g.prev_had_speed = has_speed;
+                true
+            } else {
+                false
+            }
+        };
+
         {
-            let mut guard = self.snapshot.lock().unwrap();
-            *guard = next;
+            let mut snap = self.snapshot.lock().unwrap();
+            *snap = next;
         }
-        self.handle.update(|_| {});
+
+        if should_push {
+            self.handle.update(|_| {});
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_single_and_multi_color_segmented_outer_ring() {
+        let single = render_dual_color_icon(&["#2563eb".to_string()], "#10b981");
+        assert_eq!(single.width, 64);
+        assert_eq!(single.height, 64);
+
+        let multi = render_dual_color_icon(
+            &[
+                "#2563eb".to_string(),
+                "#ea580c".to_string(),
+                "#059669".to_string(),
+            ],
+            "#10b981",
+        );
+        assert_eq!(multi.data.len(), 64 * 64 * 4);
+        // Right-side outer ring pixel (x=56, y=32 -> angle ~90deg -> segment 0 = #2563eb -> r=37, g=99, b=235)
+        let idx_right = ((32 * 64 + 56) * 4) as usize;
+        assert_eq!(multi.data[idx_right], 255);
+        assert_eq!(multi.data[idx_right + 1], 37);
+        assert_eq!(multi.data[idx_right + 3], 235);
+
+        // Left-side outer ring pixel (x=8, y=32 -> angle ~270deg -> segment 2 = #059669 -> r=5, g=150, b=105)
+        let idx_left = ((32 * 64 + 8) * 4) as usize;
+        assert_eq!(multi.data[idx_left], 255);
+        assert_eq!(multi.data[idx_left + 1], 5);
+        assert_eq!(multi.data[idx_left + 2], 150);
     }
 }

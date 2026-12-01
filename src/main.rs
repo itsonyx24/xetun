@@ -20,7 +20,7 @@ use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 use config::{daemon_info_path, load_config, normalize_config, save_config, OperatingMode};
 use ring_log::{spawn_clash_collector, LiveTrafficTelemetry, RingLogStore};
 use server::{build_router, ensure_tun_authorized, refresh_subscription_by_id, AppState};
-use singbox::{ensure_singbox_binary, has_enabled_dedicated_ports, SingBoxProcess};
+use singbox::{ensure_singbox_binary, SingBoxProcess};
 use sysproxy::apply_system_proxy;
 use tray_icon::{TrayAction, TrayController, TraySnapshot};
 use whitedns::ensure_masterdns_binary;
@@ -161,18 +161,13 @@ fn main() {
             let _ = axum::serve(listener, router).await;
         });
 
-        // Background live telemetry updater for System Tray Hover Tooltip & WebSocket speed push
+        // Event-driven live telemetry & active-config ring color updater (zero idle polling)
         let tray_state = state.clone();
+        let mut tel_rx = state.logs.telemetry_tx.subscribe();
         tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                let is_active = {
-                    let cfg = tray_state.config.read().await;
-                    cfg.mode != OperatingMode::Direct || has_enabled_dedicated_ports(&cfg)
-                };
-                if is_active {
-                    tray_state.refresh_tray().await;
-                    let tel = tray_state.logs.telemetry_snapshot().await;
+            while let Ok(tel) = tel_rx.recv().await {
+                tray_state.refresh_tray().await;
+                if tray_state.state_tx.receiver_count() > 0 {
                     let _ = tray_state.state_tx.send(serde_json::json!({
                         "type": "telemetry",
                         "telemetry": tel
@@ -246,15 +241,6 @@ fn main() {
                                 let mut c = state.config.write().await;
                                 c.mode = OperatingMode::Fixed;
                                 c.active_proxy_id = pid;
-                                normalize_config(&mut c);
-                                let _ = save_config(&c);
-                            }
-                            let _ = state.apply_runtime().await;
-                        }
-                        TrayAction::ToggleLoadBalance(enable) => {
-                            {
-                                let mut c = state.config.write().await;
-                                c.load_balance_enabled = enable;
                                 normalize_config(&mut c);
                                 let _ = save_config(&c);
                             }

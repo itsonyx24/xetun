@@ -11,9 +11,9 @@ use tokio::sync::broadcast;
 
 use crate::config::{
     config_dir, singbox_runtime_config_path, OperatingMode, Protocol, ProxyProfile,
-    RuleMatchType, XetunConfig, LOAD_BALANCE_TARGET,
+    RuleMatchType, XetunConfig,
 };
-use crate::load_balancer::SmartLoadBalancer;
+use crate::load_balancer::SmartLoadBalancerManager;
 use crate::whitedns::WhiteDnsManager;
 
 const EMBEDDED_SINGBOX_GZ: &[u8] = include_bytes!("../bundled/sing-box.gz");
@@ -22,8 +22,8 @@ const SINGBOX_BUNDLED_VERSION: &str = "1.14.4";
 #[derive(Debug, Default, Clone)]
 pub struct SingBoxRuntimePorts {
     pub whitedns_ports: HashMap<String, u16>,
-    pub lb_listen_port: Option<u16>,
-    pub lb_member_ports: Vec<(String, u16)>,
+    pub lb_listen_ports: HashMap<String, u16>,
+    pub lb_member_ports: HashMap<String, u16>,
     pub probe_only: bool,
 }
 
@@ -435,12 +435,14 @@ pub fn has_enabled_dedicated_ports(cfg: &XetunConfig) -> bool {
 }
 
 fn target_supports_udp_reliable(cfg: &XetunConfig, target_id: &str) -> bool {
-    if target_id == LOAD_BALANCE_TARGET {
-        // If LB uses multi-stream SOCKS5 (round_robin / least_connections), we reject UDP 443 QUIC
-        // so browsers unlock parallel multi-connection TCP HTTP/2 across all LB nodes!
-        return cfg.load_balance_strategy == "urltest"
-            && cfg
-                .load_balance_ids
+    if let Some(lb) = cfg
+        .load_balancers
+        .iter()
+        .find(|lb| lb.enabled && lb.id == target_id)
+    {
+        return lb.strategy == "urltest"
+            && lb
+                .proxy_ids
                 .iter()
                 .all(|id| profile_supports_udp_reliable(cfg, id));
     }
@@ -466,12 +468,16 @@ fn profile_supports_udp_reliable(cfg: &XetunConfig, profile_id: &str) -> bool {
 }
 
 fn dns_transport_for_target(cfg: &XetunConfig, target_id: &str) -> &'static str {
-    if target_id == LOAD_BALANCE_TARGET {
-        if cfg
-            .load_balance_ids
-            .iter()
-            .all(|id| profile_supports_udp_reliable(cfg, id))
-            && cfg.load_balance_strategy == "urltest"
+    if let Some(lb) = cfg
+        .load_balancers
+        .iter()
+        .find(|lb| lb.enabled && lb.id == target_id)
+    {
+        if lb.strategy == "urltest"
+            && lb
+                .proxy_ids
+                .iter()
+                .all(|id| profile_supports_udp_reliable(cfg, id))
         {
             "udp"
         } else {
@@ -635,31 +641,31 @@ pub fn generate_singbox_config_with_runtime(
         }
     }
 
-    let lb_active = cfg.has_active_load_balance();
+    let active_lbs = cfg.active_load_balancers();
     let test_url = cfg.active_test_target().url;
 
-    if lb_active {
-        if cfg.load_balance_strategy != "urltest" {
-            if let Some(lb_port) = rt.lb_listen_port {
+    for lb in &active_lbs {
+        if lb.strategy != "urltest" {
+            if let Some(&lb_port) = rt.lb_listen_ports.get(&lb.id) {
                 outbounds.push(json!({
                     "type": "socks",
-                    "tag": LOAD_BALANCE_TARGET,
+                    "tag": lb.id,
                     "server": "127.0.0.1",
                     "server_port": lb_port,
                     "version": "5"
                 }));
                 outbounds.push(json!({
                     "type": "urltest",
-                    "tag": "lb-urltest",
-                    "outbounds": cfg.load_balance_ids,
+                    "tag": format!("{}-urltest", lb.id),
+                    "outbounds": lb.proxy_ids,
                     "url": test_url,
                     "interval": "2m"
                 }));
             } else {
                 outbounds.push(json!({
                     "type": "urltest",
-                    "tag": LOAD_BALANCE_TARGET,
-                    "outbounds": cfg.load_balance_ids,
+                    "tag": lb.id,
+                    "outbounds": lb.proxy_ids,
                     "url": test_url,
                     "interval": "2m"
                 }));
@@ -667,8 +673,8 @@ pub fn generate_singbox_config_with_runtime(
         } else {
             outbounds.push(json!({
                 "type": "urltest",
-                "tag": LOAD_BALANCE_TARGET,
-                "outbounds": cfg.load_balance_ids,
+                "tag": lb.id,
+                "outbounds": lb.proxy_ids,
                 "url": test_url,
                 "interval": "2m"
             }));
@@ -678,20 +684,18 @@ pub fn generate_singbox_config_with_runtime(
     let mut inbounds: Vec<Value> = Vec::new();
     let mut lb_internal_rules: Vec<Value> = Vec::new();
 
-    if lb_active && cfg.load_balance_strategy != "urltest" {
-        for (pid, mport) in &rt.lb_member_ports {
-            let tag = format!("lb-in-{pid}");
-            inbounds.push(json!({
-                "type": "socks",
-                "tag": tag,
-                "listen": "127.0.0.1",
-                "listen_port": mport
-            }));
-            lb_internal_rules.push(json!({
-                "inbound": [tag],
-                "outbound": pid
-            }));
-        }
+    for (pid, &mport) in &rt.lb_member_ports {
+        let tag = format!("lb-in-{pid}");
+        inbounds.push(json!({
+            "type": "socks",
+            "tag": tag,
+            "listen": "127.0.0.1",
+            "listen_port": mport
+        }));
+        lb_internal_rules.push(json!({
+            "inbound": [tag],
+            "outbound": pid
+        }));
     }
 
     if !rt.probe_only {
@@ -747,7 +751,13 @@ pub fn generate_singbox_config_with_runtime(
     }
 
     let valid_target = |t: &str| -> bool {
-        (lb_active && t == LOAD_BALANCE_TARGET) || cfg.profiles.iter().any(|p| p.id == t)
+        active_lbs.iter().any(|lb| lb.id == t) || cfg.profiles.iter().any(|p| p.id == t)
+    };
+
+    let is_socks_lb = |t: &str| -> bool {
+        active_lbs
+            .iter()
+            .any(|lb| lb.id == t && lb.strategy != "urltest" && rt.lb_listen_ports.contains_key(t))
     };
 
     let first_rule_target = cfg
@@ -765,8 +775,8 @@ pub fn generate_singbox_config_with_runtime(
         Some(cfg.auto_fallback_target.clone())
     } else if let Some(rt_target) = first_rule_target {
         Some(rt_target)
-    } else if lb_active {
-        Some(LOAD_BALANCE_TARGET.to_string())
+    } else if let Some(first_lb) = active_lbs.first() {
+        Some(first_lb.id.clone())
     } else if valid_target(&cfg.active_proxy_id) {
         Some(cfg.active_proxy_id.clone())
     } else {
@@ -848,13 +858,10 @@ pub fn generate_singbox_config_with_runtime(
                             "action": "reject"
                         }));
                     }
-                    if cfg.active_proxy_id == LOAD_BALANCE_TARGET
-                        && cfg.load_balance_strategy != "urltest"
-                        && rt.lb_listen_port.is_some()
-                    {
+                    if is_socks_lb(&cfg.active_proxy_id) {
                         route_rules.push(json!({
                             "network": "udp",
-                            "outbound": "lb-urltest"
+                            "outbound": format!("{}-urltest", cfg.active_proxy_id)
                         }));
                     }
                     final_outbound = cfg.active_proxy_id.clone();
@@ -867,6 +874,10 @@ pub fn generate_singbox_config_with_runtime(
                     }
                     let pat = r.pattern.trim();
                     if pat.is_empty() {
+                        continue;
+                    }
+                    // Skip rules referencing a temporarily disabled LB group without erasing the rule
+                    if r.target != "direct" && r.target != "reject" && !valid_target(&r.target) {
                         continue;
                     }
 
@@ -953,13 +964,10 @@ pub fn generate_singbox_config_with_runtime(
                             quic_reject["action"] = json!("reject");
                             route_rules.push(quic_reject);
                         }
-                        if r.target == LOAD_BALANCE_TARGET
-                            && cfg.load_balance_strategy != "urltest"
-                            && rt.lb_listen_port.is_some()
-                        {
+                        if is_socks_lb(&r.target) {
                             let mut udp_lb =
                                 combine_rule_condition(&rule_obj, json!({ "network": "udp" }));
-                            udp_lb["outbound"] = json!("lb-urltest");
+                            udp_lb["outbound"] = json!(format!("{}-urltest", r.target));
                             route_rules.push(udp_lb);
                         }
                         rule_obj["outbound"] = json!(r.target);
@@ -1038,7 +1046,7 @@ pub struct SingBoxProcess {
     pub core_logs: Arc<StdMutex<VecDeque<String>>>,
     log_tx: Option<broadcast::Sender<Value>>,
     whitedns: WhiteDnsManager,
-    load_balancer: SmartLoadBalancer,
+    load_balancers: SmartLoadBalancerManager,
 }
 
 impl SingBoxProcess {
@@ -1050,7 +1058,7 @@ impl SingBoxProcess {
             core_logs: Arc::new(StdMutex::new(VecDeque::with_capacity(250))),
             log_tx,
             whitedns: WhiteDnsManager::new(),
-            load_balancer: SmartLoadBalancer::new(),
+            load_balancers: SmartLoadBalancerManager::new(),
         }
     }
 
@@ -1085,7 +1093,7 @@ impl SingBoxProcess {
     }
 
     pub fn stop(&mut self) {
-        self.load_balancer.stop();
+        self.load_balancers.stop_all();
         self.whitedns.stop_all();
         self.probe_only_active = false;
         if let Some(mut child) = self.child.take() {
@@ -1133,23 +1141,30 @@ impl SingBoxProcess {
             self.whitedns
                 .start_profiles(&cfg.profiles, &self.core_logs, &self.log_tx)?;
 
-        let mut lb_member_ports = Vec::new();
-        let mut lb_listen_port = None;
+        let mut lb_member_ports: HashMap<String, u16> = HashMap::new();
+        let mut lb_listen_ports: HashMap<String, u16> = HashMap::new();
 
-        if cfg.has_active_load_balance() && cfg.load_balance_strategy != "urltest" {
-            for pid in &cfg.load_balance_ids {
-                let mport = allocate_ephemeral_port()?;
-                lb_member_ports.push((pid.clone(), mport));
+        for lb in cfg.active_load_balancers() {
+            if lb.strategy != "urltest" {
+                let mut group_members = Vec::new();
+                for pid in &lb.proxy_ids {
+                    let mport = if let Some(&existing_p) = lb_member_ports.get(pid) {
+                        existing_p
+                    } else {
+                        let alloc = allocate_ephemeral_port()?;
+                        lb_member_ports.insert(pid.clone(), alloc);
+                        alloc
+                    };
+                    group_members.push((pid.clone(), mport));
+                }
+                let lport = self.load_balancers.start_group(group_members, &lb.strategy)?;
+                lb_listen_ports.insert(lb.id.clone(), lport);
             }
-            let lport = self
-                .load_balancer
-                .start(lb_member_ports.clone(), &cfg.load_balance_strategy)?;
-            lb_listen_port = Some(lport);
         }
 
         let rt = SingBoxRuntimePorts {
             whitedns_ports: wdns_ports,
-            lb_listen_port,
+            lb_listen_ports,
             lb_member_ports,
             probe_only,
         };
@@ -1314,9 +1329,14 @@ mod tests {
         p_wdns.password = "secret".into();
 
         cfg.profiles = vec![p_vless, p_hy2, p_tuic, p_wg, p_wdns];
-        cfg.load_balance_enabled = true;
-        cfg.load_balance_ids = vec!["p_vless".into(), "p_hy2".into(), "p_wdns".into()];
-        cfg.load_balance_strategy = "round_robin".into();
+        cfg.load_balancers = vec![crate::config::LoadBalanceGroup {
+            id: "lb_fast".into(),
+            name: "Fast LB".into(),
+            color: "#8b5cf6".into(),
+            enabled: true,
+            strategy: "round_robin".into(),
+            proxy_ids: vec!["p_vless".into(), "p_hy2".into(), "p_wdns".into()],
+        }];
 
         cfg.rules = vec![
             RoutingRule {
@@ -1324,7 +1344,7 @@ mod tests {
                 enabled: true,
                 match_type: RuleMatchType::ProcessName,
                 pattern: "firefox".into(),
-                target: LOAD_BALANCE_TARGET.into(),
+                target: "lb_fast".into(),
                 note: "".into(),
             },
             RoutingRule {
@@ -1339,12 +1359,12 @@ mod tests {
 
         let rt = SingBoxRuntimePorts {
             whitedns_ports: HashMap::from([("p_wdns".into(), 28900)]),
-            lb_listen_port: Some(28901),
-            lb_member_ports: vec![
+            lb_listen_ports: HashMap::from([("lb_fast".into(), 28901)]),
+            lb_member_ports: HashMap::from([
                 ("p_vless".into(), 28902),
                 ("p_hy2".into(), 28903),
                 ("p_wdns".into(), 28904),
-            ],
+            ]),
             probe_only: false,
         };
 

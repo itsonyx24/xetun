@@ -2,7 +2,7 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -35,6 +35,8 @@ pub struct LiveTrafficTelemetry {
     pub total_download: u64,
     pub up_bytes_per_sec: u64,
     pub down_bytes_per_sec: u64,
+    #[serde(default)]
+    pub active_outbounds: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,11 +59,13 @@ pub struct RingLogStore {
     telemetry: RwLock<LiveTrafficTelemetry>,
     speed_tracker: RwLock<SpeedTracker>,
     pub tx: broadcast::Sender<RequestLogEntry>,
+    pub telemetry_tx: broadcast::Sender<LiveTrafficTelemetry>,
 }
 
 impl RingLogStore {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(256);
+        let (telemetry_tx, _) = broadcast::channel(64);
         Self {
             entries: RwLock::new(VecDeque::with_capacity(MAX_REQUEST_LOGS)),
             seen_ids: RwLock::new(VecDeque::with_capacity(4096)),
@@ -73,6 +77,7 @@ impl RingLogStore {
                 last_tick: None,
             }),
             tx,
+            telemetry_tx,
         }
     }
 
@@ -81,6 +86,7 @@ impl RingLogStore {
         active_connections: usize,
         upload_total: u64,
         download_total: u64,
+        active_outbounds: Vec<String>,
     ) {
         let now = Instant::now();
         let (up_bps, down_bps) = {
@@ -104,21 +110,40 @@ impl RingLogStore {
             res
         };
 
-        let mut tel = self.telemetry.write().await;
-        tel.active_connections = active_connections;
-        tel.total_upload = upload_total;
-        tel.total_download = download_total;
-        tel.up_bytes_per_sec = up_bps;
-        tel.down_bytes_per_sec = down_bps;
+        let snap = {
+            let mut tel = self.telemetry.write().await;
+            tel.active_connections = active_connections;
+            tel.total_upload = upload_total;
+            tel.total_download = download_total;
+            tel.up_bytes_per_sec = up_bps;
+            tel.down_bytes_per_sec = down_bps;
+            tel.active_outbounds = active_outbounds;
+            tel.clone()
+        };
+        let _ = self.telemetry_tx.send(snap);
     }
 
     pub async fn reset_speed(&self) {
-        let mut tel = self.telemetry.write().await;
-        tel.active_connections = 0;
-        tel.up_bytes_per_sec = 0;
-        tel.down_bytes_per_sec = 0;
+        let mut notify = None;
+        {
+            let mut tel = self.telemetry.write().await;
+            let had_activity = tel.active_connections > 0
+                || tel.up_bytes_per_sec > 0
+                || tel.down_bytes_per_sec > 0
+                || !tel.active_outbounds.is_empty();
+            tel.active_connections = 0;
+            tel.up_bytes_per_sec = 0;
+            tel.down_bytes_per_sec = 0;
+            tel.active_outbounds.clear();
+            if had_activity {
+                notify = Some(tel.clone());
+            }
+        }
         let mut st = self.speed_tracker.write().await;
         st.last_tick = None;
+        if let Some(snap) = notify {
+            let _ = self.telemetry_tx.send(snap);
+        }
     }
 
     pub async fn telemetry_snapshot(&self) -> LiveTrafficTelemetry {
@@ -181,6 +206,9 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
             let ws_url = format!("ws://127.0.0.1:{port}/connections");
             match connect_async(&ws_url).await {
                 Ok((mut ws_stream, _)) => {
+                    let mut prev_conn_bytes: HashMap<String, (u64, u64)> = HashMap::new();
+                    let mut initialized = false;
+
                     while let Some(msg_res) = ws_stream.next().await {
                         if clash_port_rx.read().await.is_none() {
                             store.reset_speed().await;
@@ -194,16 +222,106 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
                                 let up_tot = val["uploadTotal"].as_u64().unwrap_or(0);
                                 let dn_tot = val["downloadTotal"].as_u64().unwrap_or(0);
                                 let conns_opt = val["connections"].as_array();
-                                let active_cnt = conns_opt.map(|a| a.len()).unwrap_or(0);
+
+                                let mut real_conn_cnt = 0usize;
+                                let mut active_outbounds: Vec<String> = Vec::new();
+
+                                if let Some(conns) = conns_opt {
+                                    let mut next_conn_bytes: HashMap<String, (u64, u64)> =
+                                        HashMap::with_capacity(conns.len());
+                                    let mut outbound_deltas: HashMap<String, u64> = HashMap::new();
+
+                                    for c in conns {
+                                        let Some(cid) = c["id"].as_str() else {
+                                            continue;
+                                        };
+                                        let up = c["upload"].as_u64().unwrap_or(0);
+                                        let dn = c["download"].as_u64().unwrap_or(0);
+                                        next_conn_bytes.insert(cid.to_string(), (up, dn));
+
+                                        let is_internal_lb_hop = c["rulePayload"]
+                                            .as_str()
+                                            .map(|s| s.contains("lb-in-"))
+                                            .unwrap_or(false)
+                                            || c["metadata"]["type"]
+                                                .as_str()
+                                                .map(|s| s.contains("lb-in-"))
+                                                .unwrap_or(false);
+                                        if !is_internal_lb_hop {
+                                            real_conn_cnt += 1;
+                                        }
+
+                                        if initialized {
+                                            let delta = if let Some(&(pup, pdn)) =
+                                                prev_conn_bytes.get(cid)
+                                            {
+                                                up.saturating_sub(pup) + dn.saturating_sub(pdn)
+                                            } else {
+                                                up + dn
+                                            };
+
+                                            if delta > 0 {
+                                                if let Some(out_tag) = c["chains"]
+                                                    .as_array()
+                                                    .and_then(|arr| arr.first())
+                                                    .and_then(|v| v.as_str())
+                                                {
+                                                    if out_tag != "direct"
+                                                        && out_tag != "reject"
+                                                        && out_tag != "dns-out"
+                                                    {
+                                                        *outbound_deltas
+                                                            .entry(out_tag.to_string())
+                                                            .or_insert(0) += delta;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    prev_conn_bytes = next_conn_bytes;
+                                    initialized = true;
+
+                                    if !outbound_deltas.is_empty() {
+                                        let has_leaf_proxy = outbound_deltas
+                                            .keys()
+                                            .any(|k| !k.starts_with("lb_"));
+                                        let mut pairs: Vec<(String, u64)> = outbound_deltas
+                                            .into_iter()
+                                            .filter(|(k, _)| !has_leaf_proxy || !k.starts_with("lb_"))
+                                            .collect();
+                                        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                                        active_outbounds =
+                                            pairs.into_iter().map(|(k, _)| k).collect();
+                                    }
+                                } else {
+                                    prev_conn_bytes.clear();
+                                    initialized = true;
+                                }
 
                                 store
-                                    .update_frame_telemetry(active_cnt, up_tot, dn_tot)
+                                    .update_frame_telemetry(
+                                        real_conn_cnt,
+                                        up_tot,
+                                        dn_tot,
+                                        active_outbounds,
+                                    )
                                     .await;
 
                                 if let Some(conns) = conns_opt {
                                     for c in conns {
-                                        if let Some(entry) = parse_clash_connection(c) {
-                                            store.push_connection(entry).await;
+                                        let is_internal_lb_hop = c["rulePayload"]
+                                            .as_str()
+                                            .map(|s| s.contains("lb-in-"))
+                                            .unwrap_or(false)
+                                            || c["metadata"]["type"]
+                                                .as_str()
+                                                .map(|s| s.contains("lb-in-"))
+                                                .unwrap_or(false);
+                                        if !is_internal_lb_hop {
+                                            if let Some(entry) = parse_clash_connection(c) {
+                                                store.push_connection(entry).await;
+                                            }
                                         }
                                     }
                                 }
