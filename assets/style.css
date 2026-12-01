@@ -996,11 +996,81 @@ html, body {
   gap: 8px;
   flex-wrap: wrap;
 }
-.group-Toggle-pills {
+.group-toggle-pills {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   flex-wrap: wrap;
+}
+
+/* Custom Right-Click Context Menu */
+.ctx-menu {
+  position: fixed;
+  z-index: 200;
+  min-width: 210px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.52);
+  padding: 5px;
+}
+.ctx-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 29px;
+  padding: 0 10px;
+  background: transparent;
+  color: var(--text-main);
+  border: none;
+  border-radius: var(--radius-sm);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+}
+.ctx-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+.ctx-item:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+.ctx-item.danger {
+  color: var(--danger);
+}
+.ctx-item.danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.16);
+}
+.ctx-sep {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 4px 3px;
+}
+.ctx-section-lbl {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  padding: 3px 10px 2px;
+}
+
+/* Subtle divider row between LBs and Configs in the unified LB tab */
+.data-table tbody tr.section-divider-row {
+  height: 26px;
+  background: var(--bg-elevated) !important;
+}
+.data-table tbody tr.section-divider-row td {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  letter-spacing: 0.03em;
+  padding: 2px 10px;
 }
 .grp-pill-btn {
   height: 24px;

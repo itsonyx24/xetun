@@ -447,10 +447,10 @@ async fn api_upsert_load_balancer(
     State(state): State<AppState>,
     Json(body): Json<UpsertLoadBalancerReq>,
 ) -> impl IntoResponse {
-    if body.proxy_ids.is_empty() {
+    if body.proxy_ids.len() < 2 {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Select at least 1 proxy config for the Load Balancer." })),
+            Json(json!({ "ok": false, "error": "Select at least 2 configs to create a Load Balancer." })),
         )
             .into_response();
     }
