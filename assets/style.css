@@ -669,6 +669,8 @@ html, body {
   display: flex;
   align-items: flex-end;
   gap: 3px;
+  min-width: 0;
+  flex: 1;
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -676,6 +678,7 @@ html, body {
 .group-tab {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 6px;
   height: 30px;
   padding: 0 14px;
@@ -784,8 +787,8 @@ html, body {
 .proxy-main-table th.col-addr    { width: 195px; }
 .proxy-main-table th.col-name    { width: auto; }
 .proxy-main-table th.col-lat     { width: 92px; }
-.proxy-main-table th.col-traf    { width: 156px; }
-.proxy-main-table th.col-actions { width: 204px; }
+.proxy-main-table th.col-traf    { width: 150px; }
+.proxy-main-table th.col-actions { width: 228px; }
 
 .data-table thead th {
   position: sticky;
@@ -856,9 +859,9 @@ html, body {
   line-height: 1;
 }
 
-@media (max-width: 1200px) {
+@media (max-width: 1260px) {
   .proxy-main-table th.col-actions {
-    width: 106px;
+    width: 108px;
   }
   .extra-inline-btns {
     display: none !important;
@@ -1659,4 +1662,36 @@ html, body {
   font-weight: 600;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
   z-index: 120;
+}
+
+.group-tab-add {
+  min-width: 28px;
+  padding: 0 9px;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+.group-tab-add:hover {
+  color: var(--accent);
+}
+
+.sub-paste-banner {
+  margin-bottom: 12px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent);
+  color: var(--text-main);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.paste-catcher {
+  position: fixed;
+  left: -9999px;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
 }

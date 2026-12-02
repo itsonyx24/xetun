@@ -484,7 +484,6 @@ function renderAll() {
 
   const validPids = new Set(config.profiles.map((p) => p.id));
   groupSelectedIds.forEach((id) => { if (!validPids.has(id)) groupSelectedIds.delete(id); });
-  crossSelectedIds.forEach((id) => { if (!validPids.has(id)) crossSelectedIds.delete(id); });
 
   prevRingCss = '';
   prevActiveSig = '';
@@ -628,7 +627,7 @@ function renderGroupTabs() {
         { label: 'Rename Group...', onClick: () => openRenameGroupModal(g.id, g.name) },
         { sep: true },
         { label: 'New Group...', onClick: openCreateGroupModal },
-        { label: 'Add Subscription URL...', onClick: () => $('sub-modal').classList.remove('hidden') }
+        { label: 'Add Subscription URL...', onClick: () => openSubModal() }
       ];
       if (gProfiles.length >= 2) {
         menuItems.push({
@@ -690,10 +689,33 @@ function renderGroupTabs() {
   lbTab.oncontextmenu = (ev) => {
     openContextMenu(ev, [
       { label: 'New Group...', onClick: openCreateGroupModal },
-      { label: 'Add Subscription URL...', onClick: () => $('sub-modal').classList.remove('hidden') }
+      { label: 'Add Subscription URL...', onClick: () => openSubModal() }
     ]);
   };
   tabsEl.appendChild(lbTab);
+
+  // Quick "+" tab button so new users immediately discover Group & Subscription creation
+  const addGrpBtn = document.createElement('button');
+  addGrpBtn.type = 'button';
+  addGrpBtn.className = 'group-tab group-tab-add';
+  addGrpBtn.title = 'Add New Group or Subscription';
+  addGrpBtn.textContent = '+';
+  addGrpBtn.onclick = (ev) => {
+    const r = addGrpBtn.getBoundingClientRect();
+    openContextMenu(
+      {
+        preventDefault() { ev.preventDefault(); },
+        stopPropagation() { ev.stopPropagation(); },
+        clientX: r.left,
+        clientY: r.bottom + 4
+      },
+      [
+        { label: '📁 New Group...', onClick: openCreateGroupModal },
+        { label: '📡 Add Subscription URL...', onClick: () => openSubModal() }
+      ]
+    );
+  };
+  tabsEl.appendChild(addGrpBtn);
 }
 
 // Right-click anywhere on the empty tabs bar area -> New Group / Add Subscription!
@@ -701,7 +723,7 @@ $('tabs-bar-area').oncontextmenu = (ev) => {
   if (ev.target.closest('.group-tab') || ev.target.closest('.tabs-right-tools')) return;
   openContextMenu(ev, [
     { label: 'New Group...', onClick: openCreateGroupModal },
-    { label: 'Add Subscription URL...', onClick: () => $('sub-modal').classList.remove('hidden') }
+    { label: 'Add Subscription URL...', onClick: () => openSubModal() }
   ]);
 };
 
@@ -1039,7 +1061,7 @@ function renderUnifiedTable(isLbHub) {
     const tr = document.createElement('tr');
     const emptyMsg = isLbHub
       ? 'No Load Balancers yet. Click "⚡ + Add Load Balancer" above to create one.'
-      : 'No configs in this group yet. Click "+ Add Config" or "Import URI" above.';
+      : 'No configs in this group yet. Press Ctrl+V to paste configs / subscription links, or click "+ Add Config" above.';
     tr.innerHTML = `<td colspan="${colSpan}" style="text-align:center; padding:34px; color:var(--text-muted)">${emptyMsg}</td>`;
     tbody.appendChild(tr);
     return;
@@ -2141,7 +2163,7 @@ $('btn-activity-clear').onclick = async () => {
 [$('btn-add-proxy'), $('dd-btn-add-proxy')].forEach((b) => (b.onclick = () => openProxyModal(null)));
 [$('btn-open-uri'), $('dd-btn-import-uri')].forEach((b) => (b.onclick = () => { closeAllHeaderMenus(); $('uri-modal').classList.remove('hidden'); }));
 $('dd-btn-new-group').onclick = openCreateGroupModal;
-$('dd-btn-add-sub').onclick = () => { closeAllHeaderMenus(); $('sub-modal').classList.remove('hidden'); };
+$('dd-btn-add-sub').onclick = () => openSubModal();
 [$('btn-open-targets'), $('btn-settings-targets'), $('dd-btn-targets')].forEach(
   (b) => (b.onclick = () => { closeAllHeaderMenus(); $('targets-modal').classList.remove('hidden'); })
 );
@@ -2277,12 +2299,68 @@ $('rn-input').onkeydown = (e) => {
 };
 
 // Subscription Modal Handlers
-[$('sm-close'), $('sm-cancel')].forEach((b) => (b.onclick = () => $('sub-modal').classList.add('hidden')));
+let subNameTouched = false;
+function openSubModal(prefillUrl = '', suggestedName = '', fromPaste = false) {
+  closeAllHeaderMenus();
+  closeContextMenu();
+  subNameTouched = Boolean(suggestedName);
+  const banner = $('sub-paste-banner');
+  if (fromPaste && prefillUrl) {
+    const existing = (appState?.config?.subscriptions || []).find(
+      (s) => s.url.trim().toLowerCase() === prefillUrl.trim().toLowerCase()
+    );
+    banner.textContent = existing
+      ? `📡 Subscription link detected! (Matches "${existing.name}" — confirm below to add as a new group or cancel)`
+      : '📡 Subscription link detected from clipboard! Create a new Subscription group for it:';
+    banner.classList.remove('hidden');
+  } else {
+    banner.classList.add('hidden');
+  }
+  $('sub-url').value = prefillUrl;
+  $('sub-name').value = suggestedName;
+  $('sub-modal').classList.remove('hidden');
+  setTimeout(() => {
+    if (prefillUrl && suggestedName) {
+      $('sub-name').select();
+    } else {
+      $('sub-name').focus();
+    }
+  }, 30);
+}
+
+$('sub-name').oninput = () => {
+  subNameTouched = $('sub-name').value.trim().length > 0;
+};
+$('sub-url').oninput = () => {
+  if (subNameTouched) return;
+  const raw = $('sub-url').value.trim();
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      $('sub-name').value = suggestSubNameFromUrl(new URL(raw));
+    } catch {}
+  }
+};
+
+[$('sm-close'), $('sm-cancel')].forEach((b) => (b.onclick = () => {
+  $('sub-paste-banner').classList.add('hidden');
+  $('sub-modal').classList.add('hidden');
+}));
+[$('sub-name'), $('sub-url')].forEach((inp) => {
+  inp.onkeydown = (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      $('btn-add-sub').click();
+    }
+  };
+});
 $('btn-add-sub').onclick = async () => {
   const name = $('sub-name').value.trim();
   const url = $('sub-url').value.trim();
   const auto_update_hours = Number($('sub-interval').value);
-  if (!url) return;
+  if (!url) {
+    showToast('Please enter a Subscription URL');
+    return;
+  }
   const btn = $('btn-add-sub');
   btn.disabled = true;
   btn.textContent = 'Fetching...';
@@ -2294,7 +2372,9 @@ $('btn-add-sub').onclick = async () => {
     if (res.ok) {
       $('sub-name').value = '';
       $('sub-url').value = '';
+      $('sub-paste-banner').classList.add('hidden');
       $('sub-modal').classList.add('hidden');
+      if (res.sub_id) activeGroupTab = res.sub_id;
       showToast(`Subscription added (${res.nodes_count} nodes)`);
     } else {
       showToast(res.error || 'Failed fetching subscription');
@@ -2490,6 +2570,13 @@ $('ptm-save').onclick = async () => {
 $('btn-import-uri').onclick = async () => {
   const uris = $('uri-input').value.trim();
   if (!uris) return;
+  const classified = classifyClipboardPayload(uris);
+  if (classified.kind === 'subscription') {
+    $('uri-input').value = '';
+    $('uri-modal').classList.add('hidden');
+    openSubModal(classified.url, classified.suggestedName, true);
+    return;
+  }
   try {
     const res = await api('/api/profiles/import-uri', {
       method: 'POST',
@@ -2639,16 +2726,134 @@ async function commitImport(replace) {
 $('btn-imp-merge').onclick = () => commitImport(false);
 $('btn-imp-replace').onclick = () => commitImport(true);
 
+function isEditableElement(el) {
+  if (!el || el.id === 'paste-catcher') return false;
+  if (el.isContentEditable) return true;
+  const tag = (el.tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (tag === 'INPUT') {
+    const t = (el.type || 'text').toLowerCase();
+    return !['checkbox', 'radio', 'button', 'submit', 'reset', 'color', 'file'].includes(t);
+  }
+  return false;
+}
+
+function suggestSubNameFromUrl(u) {
+  if (u.hash && u.hash.length > 1) {
+    try {
+      const dec = decodeURIComponent(u.hash.slice(1)).trim();
+      if (dec) return dec.slice(0, 36);
+    } catch {}
+  }
+  const cleanHost = (u.hostname || '')
+    .replace(/^(www\.|sub\.|subs\.|panel\.|api\.|client\.)/i, '')
+    .trim();
+  return cleanHost ? `Sub · ${cleanHost}` : 'Subscription';
+}
+
+function classifyClipboardPayload(raw) {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return { kind: 'empty' };
+
+  // Single-line http(s):// check: distinguish Subscription URL vs explicit HTTP/HTTPS proxy URI
+  if (!/[\r\n\s]/.test(trimmed) && /^https?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      const hasSubPathOrQuery =
+        (u.pathname && u.pathname !== '/') || Boolean(u.search);
+      const hasExplicitProxyPortAndAuth =
+        !hasSubPathOrQuery && Boolean(u.port) && (Boolean(u.username) || Boolean(u.hash));
+      if (!hasExplicitProxyPortAndAuth) {
+        return {
+          kind: 'subscription',
+          url: trimmed,
+          suggestedName: suggestSubNameFromUrl(u)
+        };
+      }
+    } catch {}
+  }
+
+  return { kind: 'configs', text: trimmed };
+}
+
+let lastGlobalPasteAt = 0;
+let pendingClipboardFallbackTimer = null;
+
+async function handleGlobalPasteText(rawText) {
+  const now = Date.now();
+  if (now - lastGlobalPasteAt < 250) return;
+  lastGlobalPasteAt = now;
+
+  const parsed = classifyClipboardPayload(rawText);
+  if (parsed.kind === 'empty') {
+    showToast('Clipboard is empty');
+    return;
+  }
+
+  if (parsed.kind === 'subscription') {
+    if (activePage !== 'proxies') switchPage('proxies');
+    openSubModal(parsed.url, parsed.suggestedName, true);
+    return;
+  }
+
+  const targetGroupId = activeGroupTab.startsWith('grp_') ? activeGroupTab : null;
+  const targetLabel = targetGroupId ? getGroupName(targetGroupId) : getGroupName('default');
+
+  try {
+    const res = await api('/api/profiles/import-uri', {
+      method: 'POST',
+      body: { uris: parsed.text, group_id: targetGroupId }
+    });
+    if (res.added_count > 0) {
+      if (activePage !== 'proxies') switchPage('proxies');
+      if (!targetGroupId) activeGroupTab = 'default';
+      showToast(`✓ Pasted ${res.added_count} config(s) into "${targetLabel}"`);
+      await refreshState();
+    } else {
+      showToast(res.errors?.[0] || 'No valid proxy config or subscription link found in clipboard');
+    }
+  } catch (e) {
+    showToast(e.message);
+  }
+}
+
+window.addEventListener('paste', (e) => {
+  if (isEditableElement(document.activeElement)) return;
+  if (pendingClipboardFallbackTimer) {
+    clearTimeout(pendingClipboardFallbackTimer);
+    pendingClipboardFallbackTimer = null;
+  }
+  const text = e.clipboardData?.getData('text/plain') || '';
+  e.preventDefault();
+  handleGlobalPasteText(text);
+});
+
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     closeContextMenu();
     closeAllHeaderMenus();
     document.querySelectorAll('.modal-backdrop').forEach((m) => m.classList.add('hidden'));
-  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+  } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'f') {
     e.preventDefault();
     if (activePage === 'proxies') $('proxy-filter').focus();
     else if (activePage === 'autoswitch') $('rules-filter').focus();
     else if (activePage === 'activity') $('activity-filter').focus();
+  } else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key.toLowerCase() === 'v' || e.code === 'KeyV')) {
+    if (isEditableElement(document.activeElement)) return;
+    const catcher = $('paste-catcher');
+    if (catcher) {
+      catcher.value = '';
+      catcher.focus({ preventScroll: true });
+    }
+    if (pendingClipboardFallbackTimer) clearTimeout(pendingClipboardFallbackTimer);
+    pendingClipboardFallbackTimer = setTimeout(async () => {
+      pendingClipboardFallbackTimer = null;
+      if (Date.now() - lastGlobalPasteAt < 250) return;
+      try {
+        const res = await api('/api/clipboard');
+        if (res.text) await handleGlobalPasteText(res.text);
+      } catch {}
+    }, 130);
   }
 });
 

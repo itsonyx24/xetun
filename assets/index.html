@@ -115,7 +115,9 @@
     <main class="page-panel" id="page-proxies">
       <!-- Right-Click Enabled Group Tabs Bar + Inline Search & Test -->
       <div class="tabs-header-row" id="tabs-bar-area" title="Right-click tabs to create, rename, update, or delete groups">
-        <div class="group-tabs" id="group-tabs"></div>
+        <div class="group-tabs" id="group-tabs">
+          <button type="button" class="group-tab active">Default (0)</button>
+        </div>
 
         <div class="tabs-right-tools">
           <div class="ctrl-group">
@@ -420,6 +422,9 @@
         <button class="btn btn-ghost btn-table" id="sm-close">✕</button>
       </div>
       <div class="modal-body">
+        <div class="sub-paste-banner hidden" id="sub-paste-banner">
+          📡 Subscription link detected from clipboard! Create a new Subscription group for it:
+        </div>
         <div class="form-grid">
           <div class="field">
             <label>Group Name</label>
@@ -824,6 +829,7 @@
     </div>
   </div>
 
+  <textarea id="paste-catcher" class="paste-catcher" aria-hidden="true" tabindex="-1"></textarea>
   <div class="toast hidden" id="toast"></div>
   <script src="/assets/app.js"></script>
 </body>

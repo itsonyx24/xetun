@@ -225,6 +225,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desktop-shortcut", post(api_create_desktop_shortcut))
         .route("/api/update/check", get(api_check_update))
         .route("/api/update/install", post(api_install_update))
+        .route("/api/clipboard", get(api_get_clipboard))
         .route("/api/apps", get(api_get_apps))
         .route("/api/logs", get(api_get_logs).delete(api_clear_logs))
         .route("/api/core-logs", get(api_get_core_logs).delete(api_clear_core_logs))
@@ -837,13 +838,37 @@ pub async fn refresh_subscription_by_id(state: &AppState, sub_id: &str) -> Resul
         return Err("Subscription not found".to_string());
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .user_agent("Xetun/2.0 (sing-box)")
+    let direct_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(14))
+        .user_agent("Xetun/2.1 (sing-box)")
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
-    let resp = match client.get(sub.url.trim()).send().await {
+    let mut fetch_result = direct_client.get(sub.url.trim()).send().await;
+    let should_retry_via_proxy = match &fetch_result {
+        Err(_) => true,
+        Ok(r) => !r.status().is_success(),
+    };
+    if should_retry_via_proxy {
+        if let Some(pport) = current_local_proxy_port(state).await {
+            if let Ok(px) = reqwest::Proxy::all(format!("http://127.0.0.1:{pport}")) {
+                if let Ok(px_client) = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(16))
+                    .user_agent("Xetun/2.1 (sing-box)")
+                    .proxy(px)
+                    .build()
+                {
+                    if let Ok(px_resp) = px_client.get(sub.url.trim()).send().await {
+                        if px_resp.status().is_success() || fetch_result.is_err() {
+                            fetch_result = Ok(px_resp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let resp = match fetch_result {
         Ok(r) => r,
         Err(e) => {
             let err_msg = format!("Fetch failed: {e}");
@@ -952,6 +977,7 @@ async fn api_upsert_subscription(
             .into_response();
     }
 
+    let is_new = body.id.as_ref().filter(|s| !s.trim().is_empty()).is_none();
     let sub_id = {
         let mut cfg = state.config.write().await;
         if let Some(existing_id) = body.id.as_ref().filter(|s| !s.trim().is_empty()) {
@@ -979,9 +1005,15 @@ async fn api_upsert_subscription(
     };
 
     let res = refresh_subscription_by_id(&state, &sub_id).await;
+    if res.is_err() && is_new {
+        let mut cfg = state.config.write().await;
+        cfg.subscriptions.retain(|s| s.id != sub_id);
+        normalize_config(&mut cfg);
+        let _ = save_config(&cfg);
+    }
     let cfg = state.config.read().await.clone();
     match res {
-        Ok(count) => Json(json!({ "ok": true, "nodes_count": count, "config": cfg })).into_response(),
+        Ok(count) => Json(json!({ "ok": true, "sub_id": sub_id, "nodes_count": count, "config": cfg })).into_response(),
         Err(e) => Json(json!({ "ok": false, "error": e, "config": cfg })).into_response(),
     }
 }
@@ -1456,6 +1488,61 @@ async fn api_save_settings(
     let res = state.apply_runtime().await;
     let cfg = state.config.read().await.clone();
     Json(json!({ "ok": res.is_ok(), "error": res.err(), "config": cfg }))
+}
+
+fn read_system_clipboard_text() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            candidates.push(("wl-paste", &["--no-newline", "--type", "text/plain;charset=utf-8"]));
+            candidates.push(("wl-paste", &["--no-newline"]));
+        }
+        candidates.push(("xclip", &["-selection", "clipboard", "-o"]));
+        candidates.push(("xsel", &["-ob"]));
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            candidates.push(("wl-paste", &["--no-newline"]));
+        }
+        for (bin, args) in candidates {
+            if let Ok(out) = Command::new(bin).args(args).output() {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("pbpaste")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+}
+
+async fn api_get_clipboard() -> impl IntoResponse {
+    let text = tokio::task::spawn_blocking(read_system_clipboard_text)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    Json(json!({ "ok": !text.is_empty(), "text": text }))
 }
 
 async fn api_get_apps() -> impl IntoResponse {

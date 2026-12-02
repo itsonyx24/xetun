@@ -347,7 +347,7 @@ pub fn default_test_targets() -> Vec<TestTarget> {
         },
         TestTarget {
             id: "tt_normal_google".to_string(),
-            name: "Google 204".to_string(),
+            name: "Google".to_string(),
             url: "https://www.gstatic.com/generate_204".to_string(),
             category: String::new(),
             timeout_ms: 5000,
@@ -358,20 +358,6 @@ pub fn default_test_targets() -> Vec<TestTarget> {
             url: "https://cp.cloudflare.com/generate_204".to_string(),
             category: String::new(),
             timeout_ms: 5000,
-        },
-        TestTarget {
-            id: "tt_media_youtube".to_string(),
-            name: "YouTube".to_string(),
-            url: "https://www.youtube.com/generate_204".to_string(),
-            category: String::new(),
-            timeout_ms: 6000,
-        },
-        TestTarget {
-            id: "tt_sens_openai".to_string(),
-            name: "ChatGPT".to_string(),
-            url: "https://chatgpt.com/cdn-cgi/trace".to_string(),
-            category: String::new(),
-            timeout_ms: 7000,
         },
         TestTarget {
             id: "tt_sens_github".to_string(),
@@ -423,7 +409,7 @@ impl Default for XetunConfig {
         let targets = default_test_targets();
         let active_tt = targets[0].id.clone();
         Self {
-            schema_version: 5,
+            schema_version: 6,
             theme: "dark".to_string(),
             theme_mode: "system".to_string(),
             ui_skin: "manjaro".to_string(),
@@ -888,21 +874,37 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
 
     if cfg.test_targets.is_empty() {
         cfg.test_targets = default_test_targets();
-    } else if !cfg
-        .test_targets
-        .iter()
-        .any(|t| t.url.contains("gemini.google.com"))
-    {
-        cfg.test_targets.insert(
-            0,
-            TestTarget {
-                id: "tt_sens_gemini".to_string(),
-                name: "Google Gemini".to_string(),
-                url: "https://gemini.google.com/app".to_string(),
-                category: String::new(),
-                timeout_ms: 8000,
-            },
-        );
+    } else {
+        if prev_schema < 6 {
+            cfg.test_targets
+                .retain(|t| t.id != "tt_media_youtube" && t.id != "tt_sens_openai");
+        }
+        // Guarantee all 4 core default targets exist (Gemini, Google, Cloudflare, GitHub)
+        for def in default_test_targets().into_iter().rev() {
+            let exists = cfg
+                .test_targets
+                .iter()
+                .any(|t| t.id == def.id || t.url.trim().eq_ignore_ascii_case(def.url.trim()));
+            if !exists {
+                if def.id == "tt_sens_gemini" {
+                    cfg.test_targets.insert(0, def);
+                } else {
+                    cfg.test_targets.push(def);
+                }
+            }
+        }
+        if prev_schema < 6 {
+            if let Some(pos) = cfg
+                .test_targets
+                .iter()
+                .position(|t| t.url.contains("gemini.google.com"))
+            {
+                if pos > 0 {
+                    let gem = cfg.test_targets.remove(pos);
+                    cfg.test_targets.insert(0, gem);
+                }
+            }
+        }
     }
 
     for t in &mut cfg.test_targets {
@@ -910,13 +912,24 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
             t.id = format!("tt_{}", &Uuid::new_v4().to_string()[..8]);
         }
         // Strip legacy prefixes like "Sensitive · ", "Normal · ", "Media · "
-        for prefix in ["Sensitive · ", "Normal · ", "Media · ", "Sensitive - ", "Normal - ", "Media - "] {
+        for prefix in [
+            "Sensitive · ",
+            "Normal · ",
+            "Media · ",
+            "Sensitive - ",
+            "Normal - ",
+            "Media - ",
+        ] {
             if let Some(rest) = t.name.strip_prefix(prefix) {
                 t.name = rest.trim().to_string();
             }
         }
-        if t.name == "Gemini · gemini.google.com" {
-            t.name = "Google Gemini".to_string();
+        match t.name.as_str() {
+            "Gemini · gemini.google.com" => t.name = "Google Gemini".to_string(),
+            "Google 204" => t.name = "Google".to_string(),
+            "Cloudflare Edge" => t.name = "Cloudflare".to_string(),
+            "GitHub API" => t.name = "GitHub".to_string(),
+            _ => {}
         }
         if t.url.trim() == "https://gemini.google.com" {
             t.url = "https://gemini.google.com/app".to_string();
@@ -924,6 +937,10 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
         if t.timeout_ms < 1000 || t.timeout_ms > 30000 {
             t.timeout_ms = 6000;
         }
+    }
+
+    if prev_schema < 6 {
+        cfg.schema_version = 6;
     }
 
     if prev_schema < 3 && cfg.active_test_target_id == "tt_normal_google" {
