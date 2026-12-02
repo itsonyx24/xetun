@@ -620,7 +620,7 @@ html, body {
 }
 .ctrl-group-select {
   height: 100%;
-  width: 175px;
+  width: 150px;
   border: none !important;
   border-right: 1px solid var(--border-subtle) !important;
   border-radius: 0 !important;
@@ -774,6 +774,19 @@ html, body {
   border-collapse: collapse;
   font-size: 12.5px;
 }
+.proxy-main-table {
+  table-layout: fixed;
+}
+.proxy-main-table th.col-chk     { width: 34px; text-align: center; }
+.proxy-main-table th.col-idx     { width: 54px; }
+.proxy-main-table th.col-grp     { width: 118px; }
+.proxy-main-table th.col-type    { width: 124px; }
+.proxy-main-table th.col-addr    { width: 195px; }
+.proxy-main-table th.col-name    { width: auto; }
+.proxy-main-table th.col-lat     { width: 92px; }
+.proxy-main-table th.col-traf    { width: 156px; }
+.proxy-main-table th.col-actions { width: 204px; }
+
 .data-table thead th {
   position: sticky;
   top: 0;
@@ -783,9 +796,11 @@ html, body {
   text-align: left;
   font-weight: 600;
   font-size: 12px;
-  height: 30px;
+  height: 32px;
   padding: 0 9px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   border-bottom: 1px solid var(--border-subtle);
   border-right: 1px solid var(--grid-line);
 }
@@ -796,8 +811,11 @@ html, body {
   color: var(--accent);
 }
 
+/* Strict Uniform Single-Line Row Height Across All Rows */
 .data-table tbody tr {
-  height: 33px;
+  height: 36px;
+  min-height: 36px;
+  max-height: 36px;
   border-bottom: 1px solid var(--grid-line);
   transition: background 0.08s ease;
 }
@@ -805,14 +823,49 @@ html, body {
   background: var(--bg-hover);
 }
 .data-table td {
-  padding: 3px 9px;
+  height: 36px;
+  max-height: 36px;
+  padding: 0 9px;
   vertical-align: middle;
-  white-space: nowrap;
+  white-space: nowrap !important;
+  overflow: hidden;
+  text-overflow: ellipsis;
   border-right: 1px solid var(--grid-line);
 }
-.data-table td.name-cell {
-  white-space: normal;
-  word-break: break-word;
+
+.cell-trunc {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Responsive Actions Column: Collapses Secondary Buttons into Vertical "⋮" Menu */
+.extra-inline-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.btn-more-vert {
+  display: none;
+  width: 26px;
+  padding: 0;
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+@media (max-width: 1200px) {
+  .proxy-main-table th.col-actions {
+    width: 106px;
+  }
+  .extra-inline-btns {
+    display: none !important;
+  }
+  .btn-more-vert {
+    display: inline-flex !important;
+  }
 }
 
 /* Throne Iconic Active Tunnel Highlight Row */
@@ -838,14 +891,16 @@ html, body {
   background: var(--throne-active-row) !important;
 }
 
-/* Expanded Member Sub-rows under a Load Balancer Row */
+/* Expanded Member Sub-rows under a Load Balancer Row (Also Strict 36px Single-Line) */
 .data-table tbody tr.lb-sub-row {
-  height: 29px;
+  height: 36px;
+  min-height: 36px;
+  max-height: 36px;
   background: var(--subrow-bg);
   font-size: 12px;
 }
 .data-table tbody tr.lb-sub-row td:nth-child(2) {
-  padding-left: 18px;
+  padding-left: 16px;
 }
 
 /* Real-time Active Data Flow Indicator on Row */
@@ -1535,6 +1590,28 @@ html, body {
   display: grid;
   grid-template-columns: 1fr 1.5fr 120px auto;
   gap: 7px;
+}
+.target-form-simple {
+  display: grid;
+  grid-template-columns: 1fr 1.8fr auto;
+  gap: 8px;
+}
+
+.hover-tip {
+  position: fixed;
+  z-index: 260;
+  max-width: 440px;
+  padding: 5px 10px;
+  background: var(--bg-surface);
+  color: var(--text-main);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  white-space: normal;
+  word-break: break-word;
 }
 .subs-list, .app-list {
   display: flex;

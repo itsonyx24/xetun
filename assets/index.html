@@ -56,6 +56,9 @@
               <button type="button" class="btn btn-sm" data-tmode="light">Light</button>
             </div>
             <div class="dd-divider"></div>
+            <button type="button" class="dd-item" id="dd-btn-check-update">
+              <span>↻ Check for Updates</span>
+            </button>
             <button type="button" class="dd-item" id="dd-btn-desktop">
               <span id="desktop-btn-label">+ Add Shortcut to Desktop</span>
             </button>
@@ -144,13 +147,11 @@
           </div>
 
           <div class="gis-left hidden" id="gis-lb-left">
-            <span class="muted-inline" style="font-size:11.5px">Select 2+ configs below (or batch toggle group):</span>
-            <div class="group-toggle-pills" id="x-group-pills"></div>
-            <button type="button" class="btn btn-table" id="x-btn-working">Working</button>
-            <button type="button" class="btn btn-table" id="x-btn-clear">Clear</button>
+            <strong class="gis-title">⚡ Load Balancers</strong>
+            <span class="muted-inline">Click any Load Balancer row to expand its member configs.</span>
           </div>
 
-          <!-- Right: Clean Action Buttons (LB Creation Disabled Until >= 2 Selected!) -->
+          <!-- Right: Clean Action Buttons -->
           <div class="gis-right" id="gis-standard-right">
             <button type="button" class="btn btn-lb btn-sm" id="btn-lb-from-selection" disabled title="Select at least 2 configs to create a Load Balancer">
               <span id="lbl-lb-selection">⚡ + Load Balance</span>
@@ -160,25 +161,25 @@
           </div>
 
           <div class="gis-right hidden" id="gis-lb-right">
-            <button type="button" class="btn btn-primary btn-sm" id="btn-create-cross-lb" disabled title="Select at least 2 configs to create a Load Balancer">
-              <span id="lbl-create-cross-lb">⚡ + Create Load Balancer</span>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-open-add-lb">
+              <span>⚡ + Add Load Balancer</span>
             </button>
           </div>
         </div>
 
         <div class="table-scroll">
-          <table class="data-table">
+          <table class="data-table proxy-main-table">
             <thead>
               <tr>
-                <th style="width:34px; text-align:center"><input type="checkbox" id="chk-select-all" title="Select all configs"></th>
-                <th style="width:56px">#</th>
-                <th style="width:125px" id="th-group-col" class="hidden">Group</th>
-                <th style="width:130px" class="sortable" data-sort="protocol">Type ↕</th>
-                <th style="width:215px">Address</th>
-                <th class="sortable" data-sort="name">Name ↕</th>
-                <th style="width:100px" class="sortable" data-sort="latency">Latency ↕</th>
-                <th style="width:165px">Traffic</th>
-                <th style="width:200px">Actions</th>
+                <th class="col-chk"><input type="checkbox" id="chk-select-all" title="Select all configs"></th>
+                <th class="col-idx">#</th>
+                <th class="col-grp hidden" id="th-group-col">Group</th>
+                <th class="col-type sortable" data-sort="protocol">Type ↕</th>
+                <th class="col-addr">Address</th>
+                <th class="col-name sortable" data-sort="name">Name ↕</th>
+                <th class="col-lat sortable" data-sort="latency">Latency ↕</th>
+                <th class="col-traf">Traffic</th>
+                <th class="col-actions">Actions</th>
               </tr>
             </thead>
             <tbody id="proxies-tbody"></tbody>
@@ -313,12 +314,24 @@
 
         <div class="card">
           <h3>Latency &amp; Service Test Targets</h3>
-          <p class="muted">Defaults to <code>gemini.google.com</code>. Switch between sensitive AI/Web endpoints and fast 204 checks.</p>
+          <p class="muted">Defaults to <code>Google Gemini</code> (checks real region availability, not just ping). Add any custom service URL.</p>
           <div class="field" style="margin-bottom:10px">
             <label>Active Test Target</label>
             <select id="set-active-target" class="select"></select>
           </div>
           <button class="btn btn-primary" id="btn-settings-targets">Manage Test URLs</button>
+
+          <div class="divider"></div>
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+            <div>
+              <strong>App Updates · <span class="mono" id="lbl-app-version">v2.1.0</span></strong>
+              <div class="muted" style="margin:2px 0 0; font-size:11.5px;" id="lbl-update-status">Check &amp; install latest release directly from GitHub</div>
+            </div>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <button class="btn" id="btn-check-update">↻ Check Update</button>
+              <button class="btn btn-primary hidden" id="btn-install-update">⬇ Update Now</button>
+            </div>
+          </div>
         </div>
 
         <div class="card">
@@ -777,27 +790,25 @@
 
   <!-- Modal: Multi-Purpose Test URL Targets Manager -->
   <div class="modal-backdrop hidden" id="targets-modal">
-    <div class="modal" style="max-width:660px">
+    <div class="modal" style="max-width:620px">
       <div class="modal-header">
-        <h2>Test URL Targets (Gemini, Sensitive &amp; Normal)</h2>
+        <h2>Test URL Targets</h2>
         <button class="btn btn-ghost btn-table" id="tm-close">✕</button>
       </div>
       <div class="modal-body">
-        <p class="muted">Add custom test endpoints so you can verify sensitive services (e.g. <code>gemini.google.com</code>, ChatGPT, Banking) as well as standard 204 checks.</p>
-        <div class="target-form-grid" style="margin-bottom:14px">
-          <input id="tt-name" class="input" type="text" placeholder="Label (e.g. Sensitive · Claude AI)">
+        <p class="muted">Add any service URL (e.g. <code>Google Gemini</code>, <code>Claude AI</code>, <code>Google 204</code>) to test reachability and region support.</p>
+        <div class="target-form-simple" style="margin-bottom:14px">
+          <input id="tt-name" class="input" type="text" placeholder="Test Name (e.g. Claude AI)">
           <input id="tt-url" class="input mono" type="text" placeholder="https://claude.ai">
-          <select id="tt-cat" class="select">
-            <option value="sensitive">Sensitive</option>
-            <option value="normal">Normal</option>
-            <option value="media">Media</option>
-          </select>
           <button class="btn btn-primary" id="btn-add-target">+ Add</button>
         </div>
         <div class="subs-list" id="targets-list"></div>
       </div>
     </div>
   </div>
+
+  <!-- Instant Hover Tooltip for Truncated Names -->
+  <div class="hover-tip hidden" id="hover-tip"></div>
 
   <!-- Modal: Linux App Picker -->
   <div class="modal-backdrop hidden" id="app-modal">

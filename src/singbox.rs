@@ -24,6 +24,7 @@ pub struct SingBoxRuntimePorts {
     pub whitedns_ports: HashMap<String, u16>,
     pub lb_listen_ports: HashMap<String, u16>,
     pub lb_member_ports: HashMap<String, u16>,
+    pub probe_http_port: Option<u16>,
     pub probe_only: bool,
 }
 
@@ -729,6 +730,31 @@ pub fn generate_singbox_config_with_runtime(
         }
     }
 
+    let mut probe_route_rules: Vec<Value> = Vec::new();
+    if let Some(pport) = rt.probe_http_port {
+        if !cfg.profiles.is_empty() {
+            let users: Vec<Value> = cfg
+                .profiles
+                .iter()
+                .map(|p| json!({ "username": p.id, "password": "xetun-probe" }))
+                .collect();
+            inbounds.push(json!({
+                "type": "mixed",
+                "tag": "probe-in",
+                "listen": "127.0.0.1",
+                "listen_port": pport,
+                "users": users
+            }));
+            for p in &cfg.profiles {
+                probe_route_rules.push(json!({
+                    "inbound": ["probe-in"],
+                    "auth_user": [p.id],
+                    "outbound": p.id
+                }));
+            }
+        }
+    }
+
     let mut dedicated_route_rules: Vec<Value> = Vec::new();
     if !rt.probe_only {
         for p in &cfg.profiles {
@@ -809,8 +835,9 @@ pub fn generate_singbox_config_with_runtime(
 
     let mut dns_rules: Vec<Value> = Vec::new();
     let mut route_rules = vec![json!({ "action": "sniff" })];
-    // Internal Load-Balancer member sockets jump straight to their assigned proxy outbound
+    // Internal Load-Balancer and Probe sockets jump straight to their assigned proxy outbound
     route_rules.extend(lb_internal_rules);
+    route_rules.extend(probe_route_rules);
 
     // Bypass VPN/proxy daemons BEFORE hijack-dns so local DNS tunnel tools (WhiteDNS) never get hijacked
     route_rules.push(json!({
@@ -1042,11 +1069,12 @@ fn allocate_ephemeral_port() -> Result<u16, String> {
 pub struct SingBoxProcess {
     child: Option<Child>,
     pub probe_only_active: bool,
+    pub probe_http_port: Option<u16>,
     pub last_error: Option<String>,
     pub core_logs: Arc<StdMutex<VecDeque<String>>>,
     log_tx: Option<broadcast::Sender<Value>>,
     whitedns: WhiteDnsManager,
-    load_balancers: SmartLoadBalancerManager,
+    load_balancer: SmartLoadBalancerManager,
 }
 
 impl SingBoxProcess {
@@ -1054,11 +1082,12 @@ impl SingBoxProcess {
         Self {
             child: None,
             probe_only_active: false,
+            probe_http_port: None,
             last_error: None,
             core_logs: Arc::new(StdMutex::new(VecDeque::with_capacity(250))),
             log_tx,
             whitedns: WhiteDnsManager::new(),
-            load_balancers: SmartLoadBalancerManager::new(),
+            load_balancer: SmartLoadBalancerManager::new(),
         }
     }
 
@@ -1093,9 +1122,10 @@ impl SingBoxProcess {
     }
 
     pub fn stop(&mut self) {
-        self.load_balancers.stop_all();
+        self.load_balancer.stop_all();
         self.whitedns.stop_all();
         self.probe_only_active = false;
+        self.probe_http_port = None;
         if let Some(mut child) = self.child.take() {
             #[cfg(unix)]
             {
@@ -1127,13 +1157,13 @@ impl SingBoxProcess {
         self.start_engine(cfg, false)
     }
 
-    /// Ensure sing-box Clash API is available even when in Direct mode so end-to-end URL tests work accurately.
-    pub fn ensure_probe_running(&mut self, cfg: &XetunConfig) -> Result<u16, String> {
+    /// Ensure sing-box probe & Clash API are available even when in Direct mode.
+    pub fn ensure_probe_running(&mut self, cfg: &XetunConfig) -> Result<(u16, Option<u16>), String> {
         if self.is_running() {
-            return Ok(cfg.clash_api_port);
+            return Ok((cfg.clash_api_port, self.probe_http_port));
         }
         self.start_engine(cfg, true)?;
-        Ok(cfg.clash_api_port)
+        Ok((cfg.clash_api_port, self.probe_http_port))
     }
 
     fn start_engine(&mut self, cfg: &XetunConfig, probe_only: bool) -> Result<(), String> {
@@ -1157,15 +1187,23 @@ impl SingBoxProcess {
                     };
                     group_members.push((pid.clone(), mport));
                 }
-                let lport = self.load_balancers.start_group(group_members, &lb.strategy)?;
+                let lport = self.load_balancer.start_group(group_members, &lb.strategy)?;
                 lb_listen_ports.insert(lb.id.clone(), lport);
             }
         }
+
+        let probe_port = if cfg.profiles.is_empty() {
+            None
+        } else {
+            allocate_ephemeral_port().ok()
+        };
+        self.probe_http_port = probe_port;
 
         let rt = SingBoxRuntimePorts {
             whitedns_ports: wdns_ports,
             lb_listen_ports,
             lb_member_ports,
+            probe_http_port: probe_port,
             probe_only,
         };
 
@@ -1366,6 +1404,7 @@ mod tests {
                 ("p_hy2".into(), 28903),
                 ("p_wdns".into(), 28904),
             ]),
+            probe_http_port: Some(28905),
             probe_only: false,
         };
 

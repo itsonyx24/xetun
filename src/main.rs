@@ -6,6 +6,7 @@ mod server;
 mod singbox;
 mod sysproxy;
 mod tray_icon;
+mod updater;
 mod uri_parser;
 mod webview_ui;
 mod whitedns;

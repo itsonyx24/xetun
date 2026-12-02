@@ -19,10 +19,10 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, RwLock};
 
 use crate::config::{
-    detect_os_prefers_dark, generate_smart_lb_name, infer_lb_group_id, next_available_color_with_lbs,
-    normalize_config, save_config, validate_dedicated_port, validate_unique_entity_color,
-    CustomGroup, LoadBalanceGroup, OperatingMode, ProxyProfile, RoutingRule, Subscription,
-    TestTarget, XetunConfig,
+    daemon_info_path, detect_os_prefers_dark, generate_smart_lb_name, infer_lb_group_id,
+    next_available_color_with_lbs, normalize_config, save_config, validate_dedicated_port,
+    validate_unique_entity_color, CustomGroup, LoadBalanceGroup, OperatingMode, ProxyProfile,
+    RoutingRule, Subscription, TestTarget, XetunConfig,
 };
 use crate::desktop_shortcut::{create_desktop_shortcut, desktop_shortcut_exists};
 use crate::ring_log::{discover_linux_apps, RingLogStore};
@@ -32,6 +32,7 @@ use crate::singbox::{
 };
 use crate::sysproxy::apply_system_proxy;
 use crate::tray_icon::{TrayController, TraySnapshot};
+use crate::updater::{check_github_update, download_and_install_update, APP_VERSION};
 use crate::uri_parser::{
     export_profile_uri, parse_bulk_text_configs, parse_import_json, parse_subscription_body,
     parse_subscription_userinfo,
@@ -222,6 +223,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/theme", post(api_set_appearance))
         .route("/api/appearance", post(api_set_appearance))
         .route("/api/desktop-shortcut", post(api_create_desktop_shortcut))
+        .route("/api/update/check", get(api_check_update))
+        .route("/api/update/install", post(api_install_update))
         .route("/api/apps", get(api_get_apps))
         .route("/api/logs", get(api_get_logs).delete(api_clear_logs))
         .route("/api/core-logs", get(api_get_core_logs).delete(api_clear_core_logs))
@@ -267,6 +270,7 @@ async fn api_get_state(State(state): State<AppState>) -> impl IntoResponse {
     let telemetry = state.logs.telemetry_snapshot().await;
     let latencies = state.latencies.read().await.clone();
     Json(json!({
+        "app_version": APP_VERSION,
         "config": cfg,
         "running": running,
         "last_error": last_error,
@@ -1059,54 +1063,167 @@ async fn api_test_profile(
         .and_then(|tid| cfg_snap.test_targets.iter().find(|t| &t.id == tid).cloned())
         .unwrap_or_else(|| cfg_snap.active_test_target());
 
-    let test_url = req_body
+    let raw_test_url = req_body
         .url
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| chosen_target.url.clone());
+    let is_gemini = raw_test_url.to_ascii_lowercase().contains("gemini.google.com");
+    let is_chatgpt = {
+        let l = raw_test_url.to_ascii_lowercase();
+        l.contains("chatgpt.com") || l.contains("openai.com")
+    };
+    let effective_url = if is_gemini && raw_test_url.trim().trim_end_matches('/') == "https://gemini.google.com" {
+        "https://gemini.google.com/app".to_string()
+    } else {
+        raw_test_url.clone()
+    };
     let timeout_ms = chosen_target.timeout_ms.clamp(1500, 20000);
 
-    // Ensure sing-box Clash API is running (starts lightweight probe-only instance if in Direct mode)
-    let probe_port_res = {
+    // Ensure sing-box probe listener & Clash API are running
+    let probe_ports_res = {
         let mut sb = state.singbox.lock().await;
         sb.ensure_probe_running(&cfg_snap)
     };
 
-    if let Ok(cp) = probe_port_res {
-        let encoded_url: String = url::form_urlencoded::byte_serialize(test_url.as_bytes()).collect();
-        let encoded_id: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
-        let api_url = format!(
-            "http://127.0.0.1:{cp}/proxies/{encoded_id}/delay?timeout={timeout_ms}&url={encoded_url}"
-        );
+    if let Ok((_cp, Some(pport))) = probe_ports_res {
+        if let Ok(px) = reqwest::Proxy::all(format!("http://127.0.0.1:{pport}")) {
+            let px_authed = px.basic_auth(&id, "xetun-probe");
+            if let Ok(client) = reqwest::Client::builder()
+                .proxy(px_authed)
+                .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                .timeout(std::time::Duration::from_millis(timeout_ms))
+                .build()
+            {
+                let start = std::time::Instant::now();
+                match client
+                    .get(&effective_url)
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let final_url = resp.url().as_str().to_ascii_lowercase();
 
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_millis(timeout_ms + 2500))
-            .build()
-            .unwrap_or_default();
+                        if status.as_u16() == 403 || status.as_u16() == 451 {
+                            state.latencies.write().await.remove(&id);
+                            return Json(json!({
+                                "ok": false,
+                                "blocked": true,
+                                "error": format!("HTTP {} — Blocked / Region Not Supported", status.as_u16()),
+                                "target_name": chosen_target.name
+                            }))
+                            .into_response();
+                        }
+                        if status.as_u16() == 429 || final_url.contains("/sorry/") {
+                            state.latencies.write().await.remove(&id);
+                            return Json(json!({
+                                "ok": false,
+                                "blocked": true,
+                                "error": "Rate Limited / CAPTCHA Challenge",
+                                "target_name": chosen_target.name
+                            }))
+                            .into_response();
+                        }
+                        if !status.is_success() {
+                            state.latencies.write().await.remove(&id);
+                            return Json(json!({
+                                "ok": false,
+                                "error": format!("HTTP {}", status.as_u16()),
+                                "target_name": chosen_target.name
+                            }))
+                            .into_response();
+                        }
 
-        if let Ok(resp) = client.get(&api_url).send().await {
-            if resp.status().is_success() {
-                if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(delay) = v["delay"].as_u64() {
+                        if is_gemini {
+                            if final_url.contains("/faq")
+                                || final_url.contains("unsupported")
+                                || final_url.contains("support.google.com")
+                                || final_url.contains("answer/13575153")
+                            {
+                                state.latencies.write().await.remove(&id);
+                                return Json(json!({
+                                    "ok": false,
+                                    "blocked": true,
+                                    "error": "Gemini is not available in this proxy's country",
+                                    "target_name": chosen_target.name
+                                }))
+                                .into_response();
+                            }
+
+                            let body = resp.text().await.unwrap_or_default();
+                            let lower = body.to_ascii_lowercase();
+                            if lower.contains("isn't currently supported")
+                                || lower.contains("is not currently supported")
+                                || lower.contains("not available in your country")
+                                || lower.contains("not supported in your country")
+                                || lower.contains("not available in your region")
+                                || lower.contains("af-error-container")
+                            {
+                                state.latencies.write().await.remove(&id);
+                                return Json(json!({
+                                    "ok": false,
+                                    "blocked": true,
+                                    "error": "Gemini is not available in this proxy's country",
+                                    "target_name": chosen_target.name
+                                }))
+                                .into_response();
+                            }
+
+                            if !body.contains("BardChatUi") && !body.contains("Google Gemini") {
+                                state.latencies.write().await.remove(&id);
+                                return Json(json!({
+                                    "ok": false,
+                                    "blocked": true,
+                                    "error": "Unexpected page (Gemini app did not load)",
+                                    "target_name": chosen_target.name
+                                }))
+                                .into_response();
+                            }
+                        } else if is_chatgpt {
+                            let body = resp.text().await.unwrap_or_default();
+                            let lower = body.to_ascii_lowercase();
+                            if lower.contains("unable to load site")
+                                || lower.contains("unsupported country")
+                                || lower.contains("cf-error")
+                            {
+                                state.latencies.write().await.remove(&id);
+                                return Json(json!({
+                                    "ok": false,
+                                    "blocked": true,
+                                    "error": "Blocked by OpenAI / Region Restriction",
+                                    "target_name": chosen_target.name
+                                }))
+                                .into_response();
+                            }
+                        }
+
+                        let delay = start.elapsed().as_millis().max(1) as u64;
                         state.latencies.write().await.insert(id.clone(), delay);
                         state.refresh_tray().await;
                         return Json(json!({
                             "ok": true,
                             "delay_ms": delay,
                             "target_name": chosen_target.name,
-                            "target_url": test_url
+                            "target_url": effective_url
+                        }))
+                        .into_response();
+                    }
+                    Err(e) => {
+                        state.latencies.write().await.remove(&id);
+                        let msg = if e.is_timeout() {
+                            "Timeout".to_string()
+                        } else {
+                            "Unreachable".to_string()
+                        };
+                        return Json(json!({
+                            "ok": false,
+                            "error": msg,
+                            "target_name": chosen_target.name
                         }))
                         .into_response();
                     }
                 }
-            } else if let Ok(v) = resp.json::<Value>().await {
-                let msg = v["message"].as_str().unwrap_or("Target URL test failed");
-                state.latencies.write().await.remove(&id);
-                return Json(json!({
-                    "ok": false,
-                    "error": msg,
-                    "target_name": chosen_target.name
-                }))
-                .into_response();
             }
         }
     }
@@ -1251,6 +1368,64 @@ async fn api_create_desktop_shortcut() -> impl IntoResponse {
         Ok(path) => Json(json!({ "ok": true, "path": path, "desktop_shortcut_exists": true })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn current_local_proxy_port(state: &AppState) -> Option<u16> {
+    let cfg = state.config.read().await;
+    if cfg.mode != OperatingMode::Direct {
+        let mut sb = state.singbox.lock().await;
+        if sb.is_running() && !sb.probe_only_active {
+            return Some(cfg.mixed_port);
+        }
+    }
+    None
+}
+
+async fn api_check_update(State(state): State<AppState>) -> impl IntoResponse {
+    let pport = current_local_proxy_port(&state).await;
+    match check_github_update(pport).await {
+        Ok(info) => Json(serde_json::to_value(info).unwrap_or_default()).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_install_update(State(state): State<AppState>) -> impl IntoResponse {
+    let pport = current_local_proxy_port(&state).await;
+    match download_and_install_update(pport).await {
+        Ok(res) => {
+            let bin_to_spawn = res.binary_path.clone();
+            let restart_state = state.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+                {
+                    let mut sb = restart_state.singbox.lock().await;
+                    sb.stop();
+                }
+                if let Some(ui_pid) = *restart_state.ui_pid.lock().await {
+                    #[cfg(unix)]
+                    {
+                        let _ = nix::sys::signal::kill(
+                            nix::unistd::Pid::from_raw(ui_pid as i32),
+                            nix::sys::signal::Signal::SIGTERM,
+                        );
+                    }
+                }
+                let _ = std::fs::remove_file(daemon_info_path());
+                let _ = Command::new(&bin_to_spawn).spawn();
+                std::process::exit(0);
+            });
+            Json(serde_json::to_value(res).unwrap_or_default()).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e })),
         )
             .into_response(),

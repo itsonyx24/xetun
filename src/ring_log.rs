@@ -250,11 +250,11 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
 
                                         let is_internal_lb_hop = c["rulePayload"]
                                             .as_str()
-                                            .map(|s| s.contains("lb-in-"))
+                                            .map(|s| s.contains("lb-in-") || s.contains("probe-in"))
                                             .unwrap_or(false)
                                             || c["metadata"]["type"]
                                                 .as_str()
-                                                .map(|s| s.contains("lb-in-"))
+                                                .map(|s| s.contains("lb-in-") || s.contains("probe-in"))
                                                 .unwrap_or(false);
                                         if !is_internal_lb_hop {
                                             real_conn_cnt += 1;
@@ -328,11 +328,11 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
                                     for c in conns {
                                         let is_internal_lb_hop = c["rulePayload"]
                                             .as_str()
-                                            .map(|s| s.contains("lb-in-"))
+                                            .map(|s| s.contains("lb-in-") || s.contains("probe-in"))
                                             .unwrap_or(false)
                                             || c["metadata"]["type"]
                                                 .as_str()
-                                                .map(|s| s.contains("lb-in-"))
+                                                .map(|s| s.contains("lb-in-") || s.contains("probe-in"))
                                                 .unwrap_or(false);
                                         if !is_internal_lb_hop {
                                             if let Some(entry) = parse_clash_connection(c) {

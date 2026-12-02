@@ -340,44 +340,44 @@ pub fn default_test_targets() -> Vec<TestTarget> {
     vec![
         TestTarget {
             id: "tt_sens_gemini".to_string(),
-            name: "Gemini · gemini.google.com".to_string(),
-            url: "https://gemini.google.com".to_string(),
-            category: "sensitive".to_string(),
-            timeout_ms: 7000,
+            name: "Google Gemini".to_string(),
+            url: "https://gemini.google.com/app".to_string(),
+            category: String::new(),
+            timeout_ms: 8000,
         },
         TestTarget {
             id: "tt_normal_google".to_string(),
-            name: "Normal · Google 204".to_string(),
+            name: "Google 204".to_string(),
             url: "https://www.gstatic.com/generate_204".to_string(),
-            category: "normal".to_string(),
+            category: String::new(),
             timeout_ms: 5000,
         },
         TestTarget {
             id: "tt_normal_cf".to_string(),
-            name: "Normal · Cloudflare Edge".to_string(),
+            name: "Cloudflare".to_string(),
             url: "https://cp.cloudflare.com/generate_204".to_string(),
-            category: "normal".to_string(),
+            category: String::new(),
             timeout_ms: 5000,
         },
         TestTarget {
             id: "tt_media_youtube".to_string(),
-            name: "Media · YouTube".to_string(),
+            name: "YouTube".to_string(),
             url: "https://www.youtube.com/generate_204".to_string(),
-            category: "media".to_string(),
+            category: String::new(),
             timeout_ms: 6000,
         },
         TestTarget {
             id: "tt_sens_openai".to_string(),
-            name: "Sensitive · ChatGPT / OpenAI".to_string(),
+            name: "ChatGPT".to_string(),
             url: "https://chatgpt.com/cdn-cgi/trace".to_string(),
-            category: "sensitive".to_string(),
+            category: String::new(),
             timeout_ms: 7000,
         },
         TestTarget {
             id: "tt_sens_github".to_string(),
-            name: "Sensitive · GitHub API".to_string(),
+            name: "GitHub".to_string(),
             url: "https://api.github.com".to_string(),
-            category: "sensitive".to_string(),
+            category: String::new(),
             timeout_ms: 6000,
         },
     ]
@@ -897,10 +897,10 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
             0,
             TestTarget {
                 id: "tt_sens_gemini".to_string(),
-                name: "Gemini · gemini.google.com".to_string(),
-                url: "https://gemini.google.com".to_string(),
-                category: "sensitive".to_string(),
-                timeout_ms: 7000,
+                name: "Google Gemini".to_string(),
+                url: "https://gemini.google.com/app".to_string(),
+                category: String::new(),
+                timeout_ms: 8000,
             },
         );
     }
@@ -909,8 +909,20 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
         if t.id.trim().is_empty() {
             t.id = format!("tt_{}", &Uuid::new_v4().to_string()[..8]);
         }
+        // Strip legacy prefixes like "Sensitive · ", "Normal · ", "Media · "
+        for prefix in ["Sensitive · ", "Normal · ", "Media · ", "Sensitive - ", "Normal - ", "Media - "] {
+            if let Some(rest) = t.name.strip_prefix(prefix) {
+                t.name = rest.trim().to_string();
+            }
+        }
+        if t.name == "Gemini · gemini.google.com" {
+            t.name = "Google Gemini".to_string();
+        }
+        if t.url.trim() == "https://gemini.google.com" {
+            t.url = "https://gemini.google.com/app".to_string();
+        }
         if t.timeout_ms < 1000 || t.timeout_ms > 30000 {
-            t.timeout_ms = 5000;
+            t.timeout_ms = 6000;
         }
     }
 
