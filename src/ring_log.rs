@@ -39,6 +39,8 @@ pub struct LiveTrafficTelemetry {
     pub active_outbounds: Vec<String>,
     #[serde(default)]
     pub outbound_traffic: HashMap<String, [u64; 2]>,
+    #[serde(default)]
+    pub outbound_speed: HashMap<String, [u64; 2]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,20 +94,21 @@ impl RingLogStore {
         outbound_deltas: HashMap<String, (u64, u64)>,
     ) {
         let now = Instant::now();
-        let (up_bps, down_bps) = {
+        let (up_bps, down_bps, dt_secs) = {
             let mut st = self.speed_tracker.write().await;
             let res = if let Some(prev_t) = st.last_tick {
                 let dt = now.duration_since(prev_t).as_secs_f64();
-                if dt >= 0.25 && upload_total >= st.prev_total_up && download_total >= st.prev_total_down {
+                if dt >= 0.2 && upload_total >= st.prev_total_up && download_total >= st.prev_total_down {
                     (
                         ((upload_total - st.prev_total_up) as f64 / dt) as u64,
                         ((download_total - st.prev_total_down) as f64 / dt) as u64,
+                        dt,
                     )
                 } else {
-                    (0, 0)
+                    (0, 0, dt)
                 }
             } else {
-                (0, 0)
+                (0, 0, 0.0)
             };
             st.prev_total_up = upload_total;
             st.prev_total_down = download_total;
@@ -121,10 +124,29 @@ impl RingLogStore {
             tel.up_bytes_per_sec = up_bps;
             tel.down_bytes_per_sec = down_bps;
             tel.active_outbounds = active_outbounds;
+            tel.outbound_speed.clear();
             for (tag, (du, dd)) in outbound_deltas {
-                let slot = tel.outbound_traffic.entry(tag).or_insert([0, 0]);
+                let slot = tel.outbound_traffic.entry(tag.clone()).or_insert([0, 0]);
                 slot[0] = slot[0].saturating_add(du);
                 slot[1] = slot[1].saturating_add(dd);
+                if dt_secs >= 0.2 && (du > 0 || dd > 0) {
+                    tel.outbound_speed.insert(
+                        tag,
+                        [(du as f64 / dt_secs) as u64, (dd as f64 / dt_secs) as u64],
+                    );
+                }
+            }
+            tel.clone()
+        };
+        let _ = self.telemetry_tx.send(snap);
+    }
+
+    pub async fn reset_outbound_traffic(&self, tags: &[String]) {
+        let snap = {
+            let mut tel = self.telemetry.write().await;
+            for tag in tags {
+                tel.outbound_traffic.remove(tag);
+                tel.outbound_speed.remove(tag);
             }
             tel.clone()
         };
@@ -138,11 +160,13 @@ impl RingLogStore {
             let had_activity = tel.active_connections > 0
                 || tel.up_bytes_per_sec > 0
                 || tel.down_bytes_per_sec > 0
-                || !tel.active_outbounds.is_empty();
+                || !tel.active_outbounds.is_empty()
+                || !tel.outbound_speed.is_empty();
             tel.active_connections = 0;
             tel.up_bytes_per_sec = 0;
             tel.down_bytes_per_sec = 0;
             tel.active_outbounds.clear();
+            tel.outbound_speed.clear();
             if had_activity {
                 notify = Some(tel.clone());
             }

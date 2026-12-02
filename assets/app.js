@@ -48,7 +48,8 @@ let liveTelemetry = {
   up_bytes_per_sec: 0,
   down_bytes_per_sec: 0,
   active_outbounds: [],
-  outbound_traffic: {}
+  outbound_traffic: {},
+  outbound_speed: {}
 };
 
 let activePage = 'proxies';
@@ -64,9 +65,11 @@ let sortField = null;
 let sortAsc = true;
 let editingProxyId = null;
 let editingLbId = null;
+let editingSubId = null;
 let renameAction = null;
 let pendingImportJson = null;
 let pendingReadyUpdateVersion = null;
+let latestAvailableUpdateInfo = null;
 let appsCache = null;
 let prevRingCss = '';
 let prevActiveSig = '';
@@ -115,15 +118,97 @@ function getProfileTraffic(pid) {
   return pair ? [pair[0] || 0, pair[1] || 0] : [0, 0];
 }
 
+function getProfileSpeed(pid) {
+  const pair = (liveTelemetry.outbound_speed || {})[pid];
+  return pair ? [pair[0] || 0, pair[1] || 0] : [0, 0];
+}
+
 function getLbTraffic(lb) {
-  let up = 0;
-  let dn = 0;
+  let memUp = 0;
+  let memDn = 0;
   for (const pid of lb.proxy_ids || []) {
     const [u, d] = getProfileTraffic(pid);
-    up += u;
-    dn += d;
+    memUp += u;
+    memDn += d;
   }
-  return [up, dn];
+  const direct = (liveTelemetry.outbound_traffic || {})[lb.id] || [0, 0];
+  return [Math.max(memUp, direct[0] || 0), Math.max(memDn, direct[1] || 0)];
+}
+
+function getLbSpeed(lb) {
+  let memUp = 0;
+  let memDn = 0;
+  for (const pid of lb.proxy_ids || []) {
+    const [u, d] = getProfileSpeed(pid);
+    memUp += u;
+    memDn += d;
+  }
+  const direct = (liveTelemetry.outbound_speed || {})[lb.id] || [0, 0];
+  const urlt = (liveTelemetry.outbound_speed || {})[`${lb.id}-urltest`] || [0, 0];
+  return [
+    Math.max(memUp, direct[0] || 0, urlt[0] || 0),
+    Math.max(memDn, direct[1] || 0, urlt[1] || 0)
+  ];
+}
+
+function updateTrafficCell(td, upTot, dnTot, upSpd, dnSpd) {
+  const hasSpd = (upSpd || 0) > 0 || (dnSpd || 0) > 0;
+  const hasTot = (upTot || 0) > 0 || (dnTot || 0) > 0;
+  const spdTxt = hasSpd ? `↑ ${formatBytes(upSpd)}/s  ↓ ${formatBytes(dnSpd)}/s` : '';
+  const totTxt = hasTot ? formatTrafficPair(upTot, dnTot) : '';
+  const sig = `${spdTxt}|${totTxt}`;
+  if (td.dataset.trafSig === sig) return;
+  td.dataset.trafSig = sig;
+  if (!hasSpd && !hasTot) {
+    td.innerHTML = '';
+    td.title = '';
+    return;
+  }
+  if (hasSpd) {
+    td.innerHTML = `<div class="traf-cell"><span class="traf-speed-live">${spdTxt}</span><span class="traf-total-sub">${totTxt || '0 B'}</span></div>`;
+    td.title = `Live Speed: ${spdTxt}\nTotal: ${totTxt || '0 B'}`;
+  } else {
+    td.innerHTML = `<span class="traf-total-only">${totTxt}</span>`;
+    td.title = `Total: ${totTxt}`;
+  }
+}
+
+async function resetTargetTraffic(targetIds, label) {
+  try {
+    await api('/api/traffic/reset', {
+      method: 'POST',
+      body: { target_ids: targetIds }
+    });
+    for (const id of targetIds) {
+      if (liveTelemetry.outbound_traffic) delete liveTelemetry.outbound_traffic[id];
+      if (liveTelemetry.outbound_speed) delete liveTelemetry.outbound_speed[id];
+    }
+    updateLiveTelemetryDom();
+    showToast(`↺ Reset traffic for "${label}"`);
+  } catch (e) {
+    showToast(e.message);
+  }
+}
+
+function isProfileActive(p) {
+  if (!appState?.config) return false;
+  const cfg = appState.config;
+  if (cfg.mode === 'fixed' && cfg.active_proxy_id === p.id) return true;
+  if (p.local_port_enabled && p.local_port) return true;
+  if ((liveTelemetry.active_outbounds || []).includes(p.id)) return true;
+  const [su, sd] = getProfileSpeed(p.id);
+  return su > 0 || sd > 0;
+}
+
+function isLbActive(lb) {
+  if (!appState?.config) return false;
+  const cfg = appState.config;
+  if (cfg.mode === 'fixed' && cfg.active_proxy_id === lb.id) return true;
+  if (lb.local_port_enabled && lb.local_port) return true;
+  const ao = liveTelemetry.active_outbounds || [];
+  if (ao.includes(lb.id) || ao.includes(`${lb.id}-urltest`)) return true;
+  const [su, sd] = getLbSpeed(lb);
+  return su > 0 || sd > 0;
 }
 
 function protoLabel(proto) {
@@ -544,7 +629,9 @@ function updateLiveTelemetryDom() {
     leftColor = CUBE_GREEN_LEFT;
     rightColors = [CUBE_GREEN_RIGHT];
     $('mp-tunnel-label').textContent = 'Tunnel ▾';
-    const dedicatedCount = config.profiles.filter((p) => p.local_port_enabled && p.local_port).length;
+    const dedicatedCount =
+      config.profiles.filter((p) => p.local_port_enabled && p.local_port).length +
+      (config.load_balancers || []).filter((lb) => lb.local_port_enabled && lb.local_port).length;
     statusText = dedicatedCount > 0
       ? `Proxy Ports · Mixed + ${dedicatedCount} Dedicated`
       : `Proxy Ports · Mixed 127.0.0.1:${config.mixed_port}`;
@@ -609,7 +696,16 @@ function updateLiveTelemetryDom() {
 
   const sig = `${config.mode}|${[...activeProfileIds].join(',')}`;
   if (sig !== prevActiveSig) {
+    const hadPrev = prevActiveSig !== '';
     prevActiveSig = sig;
+    if (
+      hadPrev &&
+      activePage === 'proxies' &&
+      !sortField &&
+      !document.activeElement?.classList?.contains('port-inline-input')
+    ) {
+      renderCurrentProxiesView();
+    }
     document.querySelectorAll('tr[data-pid]').forEach((tr) => {
       tr.classList.toggle('live-flow-row', activeProfileIds.has(tr.getAttribute('data-pid')));
     });
@@ -618,16 +714,16 @@ function updateLiveTelemetryDom() {
   document.querySelectorAll('[data-traffic-pid]').forEach((td) => {
     const pid = td.getAttribute('data-traffic-pid');
     const [u, d] = getProfileTraffic(pid);
-    const txt = formatTrafficPair(u, d);
-    if (td.textContent !== txt) td.textContent = txt;
+    const [su, sd] = getProfileSpeed(pid);
+    updateTrafficCell(td, u, d, su, sd);
   });
   document.querySelectorAll('[data-traffic-lbid]').forEach((td) => {
     const lbid = td.getAttribute('data-traffic-lbid');
     const lb = lbs.find((x) => x.id === lbid);
     if (lb) {
       const [u, d] = getLbTraffic(lb);
-      const txt = formatTrafficPair(u, d);
-      if (td.textContent !== txt) td.textContent = txt;
+      const [su, sd] = getLbSpeed(lb);
+      updateTrafficCell(td, u, d, su, sd);
     }
   });
 }
@@ -655,7 +751,9 @@ function renderAll() {
   $('cnt-proxies').textContent = String(config.profiles.length);
   $('cnt-rules').textContent = String(config.rules.length);
   $('cnt-logs').textContent = String(logs.length);
-  const verStr = `v${appState.app_version || '2.1.1'}`;
+  const appVer = appState.app_version || '2.1.2';
+  const verStr = `v${appVer}`;
+  document.title = `Xetun - ${appVer}`;
   if ($('lbl-app-version')) $('lbl-app-version').textContent = verStr;
   if ($('about-version')) $('about-version').textContent = verStr;
 
@@ -684,7 +782,9 @@ function renderAll() {
   renderTunnelMenu(config);
   renderTestTargetSelectors();
 
-  const dedicatedCount = config.profiles.filter((p) => p.local_port_enabled && p.local_port).length;
+  const dedicatedCount =
+    config.profiles.filter((p) => p.local_port_enabled && p.local_port).length +
+    (config.load_balancers || []).filter((lb) => lb.local_port_enabled && lb.local_port).length;
   $('footer-ports').textContent =
     dedicatedCount > 0
       ? `Mixed: 127.0.0.1:${config.mixed_port} · Dedicated: ${dedicatedCount}`
@@ -817,12 +917,16 @@ function renderGroupTabs() {
       }
     };
     btn.oncontextmenu = (ev) => {
-      const menuItems = [
+      const menuItems = [];
+      if (g.kind === 'sub' && g.sub) {
+        menuItems.push({ label: '✎ Edit Subscription...', onClick: () => openEditSubModal(g.sub) });
+      }
+      menuItems.push(
         { label: 'Rename Group...', onClick: () => openRenameGroupModal(g.id, g.name) },
         { sep: true },
         { label: 'New Group...', onClick: openCreateGroupModal },
         { label: 'Add Subscription URL...', onClick: () => openSubModal() }
-      ];
+      );
       if (gProfiles.length >= 2) {
         menuItems.push({
           sep: true
@@ -1042,6 +1146,10 @@ function openLbRowContextMenu(ev, lb) {
     { label: 'Rename...', onClick: () => openRenameLbModal(lb) },
     { label: 'Edit Load Balancer...', onClick: () => openLbModal(lb) },
     { label: 'Test Latency', onClick: () => testLoadBalancerMembers(lb) },
+    {
+      label: '↺ Reset Traffic',
+      onClick: () => resetTargetTraffic([lb.id, ...(lb.proxy_ids || [])], lb.name)
+    },
     { sep: true },
     { section: 'Strategy' },
     {
@@ -1100,6 +1208,10 @@ function openProxyRowContextMenu(ev, p) {
       }
     },
     { label: 'Test Latency', onClick: () => testSingleProxy(p.id) },
+    {
+      label: '↺ Reset Traffic',
+      onClick: () => resetTargetTraffic([p.id], p.name)
+    },
     { sep: true },
     {
       label: 'Delete Config',
@@ -1169,7 +1281,8 @@ function appendExpandedLbMemberRows(tbody, lb, showGroupCol) {
     tdTraf.className = 'mono';
     tdTraf.setAttribute('data-traffic-pid', p.id);
     const [u, d] = getProfileTraffic(p.id);
-    tdTraf.textContent = formatTrafficPair(u, d);
+    const [su, sd] = getProfileSpeed(p.id);
+    updateTrafficCell(tdTraf, u, d, su, sd);
 
     const tdAct = document.createElement('td');
     if (!lb.auto_generated && lb.proxy_ids.length > 2) {
@@ -1236,8 +1349,93 @@ function getFilteredProfiles(isLbHub) {
       }
       return sortAsc ? cmp : -cmp;
     });
+  } else {
+    // Always float active proxies (Tunnel, live traffic, or Started Dedicated Port) to the top of their group
+    list.sort((a, b) => (isProfileActive(b) ? 1 : 0) - (isProfileActive(a) ? 1 : 0));
   }
   return list;
+}
+
+function buildDedicatedPortCells(entity, apiUrl, entityLabel) {
+  const isEnabled = Boolean(entity.local_port_enabled);
+
+  const tdPortEn = document.createElement('td');
+  tdPortEn.className = 'col-port-en';
+  const btnToggle = document.createElement('button');
+  btnToggle.type = 'button';
+  btnToggle.className = `btn btn-table ${isEnabled ? 'btn-port-stop' : 'btn-port-start'}`;
+  btnToggle.textContent = isEnabled ? 'Stop' : 'Start';
+  btnToggle.title = isEnabled
+    ? `Stop dedicated port 127.0.0.1:${entity.local_port} for "${entityLabel}"`
+    : `Start a dedicated 127.0.0.1 HTTP+SOCKS5 port for "${entityLabel}"`;
+  btnToggle.ondblclick = (ev) => ev.stopPropagation();
+  tdPortEn.appendChild(btnToggle);
+
+  const tdPortNum = document.createElement('td');
+  tdPortNum.className = 'col-port-num';
+  const inpPort = document.createElement('input');
+  inpPort.type = 'number';
+  inpPort.min = '1024';
+  inpPort.max = '65535';
+  inpPort.placeholder = '2080';
+  inpPort.value = entity.local_port ? String(entity.local_port) : '';
+  inpPort.disabled = !isEnabled;
+  inpPort.className = `port-inline-input mono${isEnabled ? ' port-active-inp' : ''}`;
+  inpPort.title = isEnabled
+    ? `Serving HTTP + SOCKS5 on 127.0.0.1:${entity.local_port} (press Enter or click away to change)`
+    : 'Click "Start" to activate and edit this dedicated port';
+  inpPort.onclick = (ev) => ev.stopPropagation();
+  inpPort.ondblclick = (ev) => ev.stopPropagation();
+  inpPort.onkeydown = (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      inpPort.blur();
+    }
+  };
+  tdPortNum.appendChild(inpPort);
+
+  const savePort = async (enabled, rawVal) => {
+    let portNum = Number(rawVal);
+    if (enabled) {
+      if (!portNum) {
+        portNum = entity.local_port || suggestNextFreePort();
+        inpPort.value = String(portNum);
+      }
+      if (!Number.isInteger(portNum) || portNum < 1024 || portNum > 65535) {
+        showToast('Enter a valid port between 1024 and 65535');
+        await refreshState();
+        return;
+      }
+    }
+    btnToggle.disabled = true;
+    try {
+      const res = await api(apiUrl, {
+        method: 'POST',
+        body: {
+          enabled,
+          port: portNum >= 1024 && portNum <= 65535 ? portNum : (entity.local_port || null)
+        }
+      });
+      if (res.error) showToast(res.error);
+      else showToast(enabled ? `✓ Serving "${entityLabel}" on 127.0.0.1:${portNum}` : `Stopped dedicated port for "${entityLabel}"`);
+    } catch (e) {
+      showToast(e.message);
+    }
+    await refreshState();
+  };
+
+  btnToggle.onclick = async (ev) => {
+    ev.stopPropagation();
+    const nextEnabled = !isEnabled;
+    await savePort(nextEnabled, inpPort.value);
+  };
+
+  inpPort.onchange = async () => {
+    if (!isEnabled) return;
+    await savePort(true, inpPort.value);
+  };
+
+  return [tdPortEn, tdPortNum];
 }
 
 function renderUnifiedTable(isLbHub) {
@@ -1252,7 +1450,11 @@ function renderUnifiedTable(isLbHub) {
   const lbs = (config.load_balancers || [])
     .filter((lb) => isLbHub || lb.group_id === activeGroupTab)
     .filter((lb) => !q || `${lb.name} ${getGroupName(lb.group_id)} load balance`.toLowerCase().includes(q))
-    .sort((a, b) => (b.auto_generated ? 1 : 0) - (a.auto_generated ? 1 : 0));
+    .sort((a, b) => {
+      const actDiff = (isLbActive(b) ? 1 : 0) - (isLbActive(a) ? 1 : 0);
+      if (actDiff !== 0) return actDiff;
+      return (b.auto_generated ? 1 : 0) - (a.auto_generated ? 1 : 0);
+    });
 
   // In the Load Balancers tab, ONLY show Load Balancers (normal configs appear only when clicking "+ Add Load Balancer"!)
   const proxies = isLbHub ? [] : getFilteredProfiles(false);
@@ -1341,7 +1543,8 @@ function renderUnifiedTable(isLbHub) {
     tdTraf.className = 'mono';
     tdTraf.setAttribute('data-traffic-lbid', lb.id);
     const [lu, ld] = getLbTraffic(lb);
-    tdTraf.textContent = formatTrafficPair(lu, ld);
+    const [lsu, lsd] = getLbSpeed(lb);
+    updateTrafficCell(tdTraf, lu, ld, lsu, lsd);
 
     const tdAct = document.createElement('td');
     const actWrap = document.createElement('div');
@@ -1383,12 +1586,11 @@ function renderUnifiedTable(isLbHub) {
     actWrap.append(btnEdit, extraBtns, btnMore);
     tdAct.appendChild(actWrap);
 
-    const tdPortEn = document.createElement('td');
-    tdPortEn.style.textAlign = 'center';
-    tdPortEn.innerHTML = '<span class="muted-inline">—</span>';
-
-    const tdPortNum = document.createElement('td');
-    tdPortNum.innerHTML = '<span class="muted-inline">—</span>';
+    const [tdPortEn, tdPortNum] = buildDedicatedPortCells(
+      lb,
+      `/api/load-balancers/${encodeURIComponent(lb.id)}/port`,
+      lb.name
+    );
 
     if (isLbHub) {
       const tdGrp = document.createElement('td');
@@ -1497,81 +1699,14 @@ function renderUnifiedTable(isLbHub) {
     tdTraf.className = 'mono';
     tdTraf.setAttribute('data-traffic-pid', p.id);
     const [pu, pd] = getProfileTraffic(p.id);
-    tdTraf.textContent = formatTrafficPair(pu, pd);
+    const [psu, psd] = getProfileSpeed(p.id);
+    updateTrafficCell(tdTraf, pu, pd, psu, psd);
 
-    // Inline Dedicated Local Port columns: [ Port On checkbox ] + [ Local Port number input ]
-    const tdPortEn = document.createElement('td');
-    tdPortEn.className = 'col-port-en';
-    const chkPort = document.createElement('input');
-    chkPort.type = 'checkbox';
-    chkPort.checked = Boolean(p.local_port_enabled);
-    chkPort.title = p.local_port_enabled
-      ? `Dedicated port 127.0.0.1:${p.local_port} enabled — uncheck to disable`
-      : 'Check to enable a dedicated 127.0.0.1 HTTP+SOCKS5 port for this config';
-    chkPort.onclick = (ev) => ev.stopPropagation();
-    chkPort.ondblclick = (ev) => ev.stopPropagation();
-    tdPortEn.appendChild(chkPort);
-
-    const tdPortNum = document.createElement('td');
-    tdPortNum.className = 'col-port-num';
-    const inpPort = document.createElement('input');
-    inpPort.type = 'number';
-    inpPort.min = '1024';
-    inpPort.max = '65535';
-    inpPort.placeholder = '2080';
-    inpPort.value = p.local_port ? String(p.local_port) : '';
-    inpPort.disabled = !p.local_port_enabled;
-    inpPort.className = `port-inline-input mono${p.local_port_enabled ? ' port-active-inp' : ''}`;
-    inpPort.title = p.local_port_enabled
-      ? `Serving HTTP + SOCKS5 on 127.0.0.1:${p.local_port} (press Enter or click away to change)`
-      : 'Check "Port On" to enable and edit this dedicated port';
-    inpPort.onclick = (ev) => ev.stopPropagation();
-    inpPort.ondblclick = (ev) => ev.stopPropagation();
-    inpPort.onkeydown = (ev) => {
-      if (ev.key === 'Enter') {
-        ev.preventDefault();
-        inpPort.blur();
-      }
-    };
-    tdPortNum.appendChild(inpPort);
-
-    const saveInlinePort = async (enabled, rawVal) => {
-      let portNum = Number(rawVal);
-      if (enabled) {
-        if (!portNum) {
-          portNum = p.local_port || suggestNextFreePort();
-          inpPort.value = String(portNum);
-        }
-        if (!Number.isInteger(portNum) || portNum < 1024 || portNum > 65535) {
-          showToast('Enter a valid port between 1024 and 65535');
-          await refreshState();
-          return;
-        }
-      }
-      try {
-        const res = await api(`/api/profiles/${encodeURIComponent(p.id)}/port`, {
-          method: 'POST',
-          body: { enabled, port: portNum >= 1024 && portNum <= 65535 ? portNum : (p.local_port || null) }
-        });
-        if (res.error) showToast(res.error);
-        else showToast(enabled ? `✓ Serving on 127.0.0.1:${portNum}` : 'Dedicated port disabled');
-      } catch (e) {
-        showToast(e.message);
-      }
-      await refreshState();
-    };
-
-    chkPort.onchange = async () => {
-      const enabled = chkPort.checked;
-      inpPort.disabled = !enabled;
-      inpPort.classList.toggle('port-active-inp', enabled);
-      await saveInlinePort(enabled, inpPort.value);
-    };
-
-    inpPort.onchange = async () => {
-      if (!chkPort.checked) return;
-      await saveInlinePort(true, inpPort.value);
-    };
+    const [tdPortEn, tdPortNum] = buildDedicatedPortCells(
+      p,
+      `/api/profiles/${encodeURIComponent(p.id)}/port`,
+      p.name
+    );
 
     const tdAct = document.createElement('td');
     const actWrap = document.createElement('div');
@@ -1681,6 +1816,9 @@ function suggestNextFreePort() {
   ]);
   for (const pr of appState?.config?.profiles || []) {
     if (pr.local_port) used.add(pr.local_port);
+  }
+  for (const lb of appState?.config?.load_balancers || []) {
+    if (lb.local_port) used.add(lb.local_port);
   }
   let candidate = 2080;
   while (used.has(candidate) && candidate < 65000) candidate++;
@@ -2616,11 +2754,14 @@ $('rn-input').onkeydown = (e) => {
   if (e.key === 'Enter') $('rn-save').click();
 };
 
-// Subscription Modal Handlers
+// Subscription Modal Handlers (Add & Edit)
 let subNameTouched = false;
 function openSubModal(prefillUrl = '', suggestedName = '', fromPaste = false) {
   closeAllHeaderMenus();
   closeContextMenu();
+  editingSubId = null;
+  $('sm-title').textContent = 'Add Subscription Group';
+  $('btn-add-sub').textContent = 'Add & Fetch';
   subNameTouched = Boolean(suggestedName);
   const banner = $('sub-paste-banner');
   if (fromPaste && prefillUrl) {
@@ -2647,6 +2788,21 @@ function openSubModal(prefillUrl = '', suggestedName = '', fromPaste = false) {
   }, 30);
 }
 
+function openEditSubModal(sub) {
+  closeAllHeaderMenus();
+  closeContextMenu();
+  editingSubId = sub.id;
+  subNameTouched = true;
+  $('sm-title').textContent = `Edit Subscription · ${sub.name}`;
+  $('btn-add-sub').textContent = 'Save & Update';
+  $('sub-paste-banner').classList.add('hidden');
+  $('sub-name').value = sub.name || '';
+  $('sub-url').value = sub.url || '';
+  $('sub-interval').value = String(sub.auto_update_hours || 0);
+  $('sub-modal').classList.remove('hidden');
+  setTimeout(() => $('sub-url').select(), 30);
+}
+
 $('sub-name').oninput = () => {
   subNameTouched = $('sub-name').value.trim().length > 0;
 };
@@ -2661,6 +2817,7 @@ $('sub-url').oninput = () => {
 };
 
 [$('sm-close'), $('sm-cancel')].forEach((b) => (b.onclick = () => {
+  editingSubId = null;
   $('sub-paste-banner').classList.add('hidden');
   $('sub-modal').classList.add('hidden');
 }));
@@ -2680,21 +2837,32 @@ $('btn-add-sub').onclick = async () => {
     showToast('Please enter a Subscription URL');
     return;
   }
+  const isEdit = Boolean(editingSubId);
   const btn = $('btn-add-sub');
   btn.disabled = true;
-  btn.textContent = 'Fetching...';
+  btn.textContent = isEdit ? 'Saving & Updating...' : 'Fetching...';
   try {
     const res = await api('/api/subscriptions', {
       method: 'POST',
-      body: { name: name || 'Subscription', url, auto_update_hours }
+      body: {
+        id: editingSubId || null,
+        name: name || 'Subscription',
+        url,
+        auto_update_hours
+      }
     });
     if (res.ok) {
+      editingSubId = null;
       $('sub-name').value = '';
       $('sub-url').value = '';
       $('sub-paste-banner').classList.add('hidden');
       $('sub-modal').classList.add('hidden');
       if (res.sub_id) activeGroupTab = res.sub_id;
-      showToast(`Subscription added (${res.nodes_count} nodes)`);
+      showToast(
+        isEdit
+          ? `Subscription updated (${res.nodes_count} nodes)`
+          : `Subscription added (${res.nodes_count} nodes)`
+      );
     } else {
       showToast(res.error || 'Failed fetching subscription');
     }
@@ -2702,8 +2870,54 @@ $('btn-add-sub').onclick = async () => {
     showToast(e.message);
   }
   btn.disabled = false;
-  btn.textContent = 'Add & Fetch';
+  btn.textContent = editingSubId ? 'Save & Update' : 'Add & Fetch';
   await refreshState();
+};
+
+// Quick Mixed Port & Network Modal (Triggered by clicking "Mixed: 127.0.0.1:..." in Status Bar!)
+function openMixedPortModal() {
+  closeAllHeaderMenus();
+  closeContextMenu();
+  const cfg = appState?.config || {};
+  $('mpm-mixed-port').value = cfg.mixed_port || 10808;
+  $('mpm-clash-port').value = cfg.clash_api_port || 19098;
+  $('mpm-remote-dns').value = cfg.remote_dns || '1.1.1.1';
+  $('mpm-bypass-lan').checked = Boolean(cfg.bypass_lan);
+  $('mixed-port-modal').classList.remove('hidden');
+  setTimeout(() => $('mpm-mixed-port').select(), 30);
+}
+
+$('footer-ports').onclick = openMixedPortModal;
+[$('mpm-close'), $('mpm-cancel')].forEach((b) => {
+  b.onclick = () => $('mixed-port-modal').classList.add('hidden');
+});
+$('mpm-save').onclick = async () => {
+  const mixedPort = Number($('mpm-mixed-port').value);
+  const clashPort = Number($('mpm-clash-port').value);
+  if (!mixedPort || mixedPort < 1024 || mixedPort > 65535) {
+    showToast('Mixed Port must be between 1024 and 65535');
+    return;
+  }
+  if (!clashPort || clashPort < 1024 || clashPort > 65535) {
+    showToast('Clash API Port must be between 1024 and 65535');
+    return;
+  }
+  try {
+    const res = await api('/api/settings', {
+      method: 'POST',
+      body: {
+        mixed_port: mixedPort,
+        clash_api_port: clashPort,
+        remote_dns: $('mpm-remote-dns').value.trim() || '1.1.1.1',
+        bypass_lan: $('mpm-bypass-lan').checked
+      }
+    });
+    $('mixed-port-modal').classList.add('hidden');
+    showToast(res.error || `✓ Mixed Port saved (127.0.0.1:${mixedPort})`);
+    await refreshState();
+  } catch (e) {
+    showToast(e.message);
+  }
 };
 
 // Theme Studio Modal, Web UI Launcher & Desktop Shortcut
@@ -2843,26 +3057,38 @@ document.querySelectorAll('[data-tmode]').forEach((btn) => {
 async function handleCheckUpdate(openSettingsIfFound = false) {
   closeAllHeaderMenus();
   const btn = $('btn-check-update');
+  const topBtn = $('btn-top-update');
+  const topLbl = $('lbl-top-update');
   btn.disabled = true;
   btn.textContent = 'Checking...';
+  if (topBtn) topBtn.disabled = true;
+  if (topLbl) topLbl.textContent = 'Checking...';
   try {
     const info = await api('/api/update/check');
     $('lbl-update-status').textContent = info.message;
     showToast(info.message);
     const installBtn = $('btn-install-update');
     if (info.update_available && info.asset_url) {
+      latestAvailableUpdateInfo = info;
       installBtn.textContent = `⬇ Update to v${info.latest_version}`;
       installBtn.classList.remove('hidden');
+      if (topBtn) topBtn.classList.add('has-update');
+      if (topLbl) topLbl.textContent = `⬇ v${info.latest_version}`;
       if (openSettingsIfFound) switchPage('settings');
     } else {
+      latestAvailableUpdateInfo = null;
       installBtn.classList.add('hidden');
+      if (topBtn) topBtn.classList.remove('has-update');
+      if (topLbl) topLbl.textContent = 'Update';
     }
   } catch (e) {
     $('lbl-update-status').textContent = e.message;
     showToast(e.message);
+    if (topLbl) topLbl.textContent = 'Update';
   }
   btn.disabled = false;
   btn.textContent = '↻ Check Update';
+  if (topBtn) topBtn.disabled = false;
 }
 
 function openUpdateConfirmModal(version) {
@@ -2970,6 +3196,15 @@ $('ucm-install').onclick = async () => {
 
 $('btn-check-update').onclick = () => handleCheckUpdate(false);
 $('dd-btn-check-update').onclick = () => handleCheckUpdate(true);
+$('btn-top-update').onclick = () => {
+  if (pendingReadyUpdateVersion) {
+    openUpdateConfirmModal(pendingReadyUpdateVersion);
+  } else if (latestAvailableUpdateInfo?.update_available && latestAvailableUpdateInfo?.asset_url) {
+    handleInstallUpdate();
+  } else {
+    handleCheckUpdate(true);
+  }
+};
 $('btn-install-update').onclick = handleInstallUpdate;
 
 async function handleCreateDesktopShortcut() {

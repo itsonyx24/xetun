@@ -249,6 +249,8 @@ pub struct LoadBalanceGroup {
     pub enabled: bool,
     pub strategy: String, // "round_robin" | "least_connections" | "urltest"
     pub proxy_ids: Vec<String>,
+    pub local_port_enabled: bool,
+    pub local_port: Option<u16>,
 }
 
 impl Default for LoadBalanceGroup {
@@ -263,6 +265,8 @@ impl Default for LoadBalanceGroup {
             enabled: true,
             strategy: "round_robin".to_string(),
             proxy_ids: Vec::new(),
+            local_port_enabled: false,
+            local_port: None,
         }
     }
 }
@@ -502,15 +506,21 @@ impl XetunConfig {
             .collect()
     }
 
-    /// Strictly the Load Balancers actually referenced by the active runtime mode/rules.
-    /// Guarantees Tunnel Mode on a single proxy starts ZERO Load Balancers!
+    /// Strictly the Load Balancers actually referenced by the active runtime mode/rules
+    /// or serving an enabled Dedicated Local Port.
+    /// Guarantees Tunnel Mode on a single proxy starts ZERO unreferenced Load Balancers!
     pub fn referenced_load_balancers(&self) -> Vec<&LoadBalanceGroup> {
         match self.mode {
             OperatingMode::Direct => Vec::new(),
             OperatingMode::Fixed | OperatingMode::ProxyOnly => self
                 .load_balancers
                 .iter()
-                .filter(|lb| lb.enabled && !lb.proxy_ids.is_empty() && lb.id == self.active_proxy_id)
+                .filter(|lb| {
+                    lb.enabled
+                        && !lb.proxy_ids.is_empty()
+                        && (lb.id == self.active_proxy_id
+                            || (lb.local_port_enabled && lb.local_port.is_some()))
+                })
                 .collect(),
             OperatingMode::AutoSwitch => self
                 .load_balancers
@@ -520,6 +530,7 @@ impl XetunConfig {
                         && !lb.proxy_ids.is_empty()
                         && (self.auto_fallback_target == lb.id
                             || (self.auto_switch_tun && self.active_proxy_id == lb.id)
+                            || (lb.local_port_enabled && lb.local_port.is_some())
                             || self.rules.iter().any(|r| r.enabled && r.target == lb.id))
                 })
                 .collect(),
@@ -908,6 +919,16 @@ pub fn validate_dedicated_port(
             other.name
         ));
     }
+    if let Some(other_lb) = cfg
+        .load_balancers
+        .iter()
+        .find(|lb| lb.id != self_profile_id && lb.local_port_enabled && lb.local_port == Some(port))
+    {
+        return Err(format!(
+            "Port {port} is already assigned to Load Balancer \"{}\".",
+            other_lb.name
+        ));
+    }
     if check_os_bind {
         if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
             return Err(format!(
@@ -1270,6 +1291,8 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
                         enabled: true,
                         strategy: "round_robin".to_string(),
                         proxy_ids: member_ids,
+                        local_port_enabled: false,
+                        local_port: None,
                     },
                 );
             }

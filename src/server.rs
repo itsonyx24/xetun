@@ -254,6 +254,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/groups/:id", delete(api_delete_group))
         .route("/api/load-balancers", post(api_upsert_load_balancer))
         .route("/api/load-balancers/:id", delete(api_delete_load_balancer))
+        .route("/api/load-balancers/:id/port", post(api_set_lb_port))
+        .route("/api/traffic/reset", post(api_reset_traffic))
         .route("/api/test-targets", post(api_save_test_targets))
         .route("/api/profiles", post(api_upsert_profile))
         .route("/api/profiles/import-uri", post(api_import_uri))
@@ -615,6 +617,8 @@ async fn api_upsert_load_balancer(
                 },
                 strategy: body.strategy.unwrap_or_else(|| "round_robin".to_string()),
                 proxy_ids: body.proxy_ids,
+                local_port_enabled: false,
+                local_port: None,
             };
             cfg.load_balancers.push(lb);
             raw_id
@@ -863,6 +867,9 @@ async fn api_set_profile_port(
             }
             cfg.profiles[idx].local_port_enabled = true;
             cfg.profiles[idx].local_port = Some(port);
+            if cfg.mode == OperatingMode::Direct {
+                cfg.mode = OperatingMode::ProxyOnly;
+            }
         } else {
             cfg.profiles[idx].local_port_enabled = false;
             if let Some(port) = body.port {
@@ -882,6 +889,90 @@ async fn api_set_profile_port(
         "config": cfg
     }))
     .into_response()
+}
+
+async fn api_set_lb_port(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<SetPortReq>,
+) -> impl IntoResponse {
+    {
+        let mut cfg = state.config.write().await;
+        let idx_opt = cfg.load_balancers.iter().position(|lb| lb.id == id);
+        let Some(idx) = idx_opt else {
+            return (StatusCode::NOT_FOUND, Json(json!({ "error": "Load Balancer not found" }))).into_response();
+        };
+
+        let prev_enabled = cfg.load_balancers[idx].local_port_enabled;
+        let prev_port = cfg.load_balancers[idx].local_port;
+        let target_port = body.port.or(prev_port);
+
+        if body.enabled {
+            let Some(port) = target_port else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Enter a port number (1024-65535)" })),
+                )
+                    .into_response();
+            };
+            let already_bound_by_us = prev_enabled && prev_port == Some(port);
+            if let Err(e) = validate_dedicated_port(&cfg, port, &id, !already_bound_by_us) {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+            }
+            cfg.load_balancers[idx].local_port_enabled = true;
+            cfg.load_balancers[idx].local_port = Some(port);
+            if cfg.mode == OperatingMode::Direct {
+                cfg.mode = OperatingMode::ProxyOnly;
+            }
+        } else {
+            cfg.load_balancers[idx].local_port_enabled = false;
+            if let Some(port) = body.port {
+                cfg.load_balancers[idx].local_port = Some(port);
+            }
+        }
+
+        normalize_config(&mut cfg);
+        let _ = save_config(&cfg);
+    }
+
+    let apply_res = state.apply_runtime().await;
+    let cfg = state.config.read().await.clone();
+    Json(json!({
+        "ok": apply_res.is_ok(),
+        "error": apply_res.err(),
+        "config": cfg
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ResetTrafficReq {
+    target_id: Option<String>,
+    target_ids: Option<Vec<String>>,
+}
+
+async fn api_reset_traffic(
+    State(state): State<AppState>,
+    Json(body): Json<ResetTrafficReq>,
+) -> impl IntoResponse {
+    let mut tags: Vec<String> = Vec::new();
+    if let Some(id) = body.target_id.filter(|s| !s.trim().is_empty()) {
+        tags.push(id);
+    }
+    if let Some(ids) = body.target_ids {
+        for id in ids {
+            if !id.trim().is_empty() && !tags.contains(&id) {
+                tags.push(id);
+            }
+        }
+    }
+    if !tags.is_empty() {
+        // Also reset `-urltest` suffix if resetting a Load Balancer
+        let extra: Vec<String> = tags.iter().map(|t| format!("{t}-urltest")).collect();
+        tags.extend(extra);
+        state.logs.reset_outbound_traffic(&tags).await;
+    }
+    Json(json!({ "ok": true }))
 }
 
 pub async fn refresh_subscription_by_id(state: &AppState, sub_id: &str) -> Result<usize, String> {
@@ -1018,6 +1109,8 @@ struct UpsertSubReq {
     name: String,
     url: String,
     auto_update_hours: u32,
+    #[serde(default)]
+    skip_refresh: bool,
 }
 
 async fn api_upsert_subscription(
@@ -1033,14 +1126,23 @@ async fn api_upsert_subscription(
     }
 
     let is_new = body.id.as_ref().filter(|s| !s.trim().is_empty()).is_none();
+    let mut url_changed = is_new;
     let sub_id = {
         let mut cfg = state.config.write().await;
         if let Some(existing_id) = body.id.as_ref().filter(|s| !s.trim().is_empty()) {
             if let Some(s) = cfg.subscriptions.iter_mut().find(|x| &x.id == existing_id) {
-                s.name = body.name.trim().to_string();
-                s.url = body.url.trim().to_string();
+                let new_url = body.url.trim().to_string();
+                url_changed = s.url != new_url;
+                s.name = if body.name.trim().is_empty() {
+                    s.name.clone()
+                } else {
+                    body.name.trim().to_string()
+                };
+                s.url = new_url;
                 s.auto_update_hours = body.auto_update_hours;
             }
+            normalize_config(&mut cfg);
+            let _ = save_config(&cfg);
             existing_id.clone()
         } else {
             let sub = Subscription {
@@ -1058,6 +1160,11 @@ async fn api_upsert_subscription(
             sid
         }
     };
+
+    if !is_new && body.skip_refresh && !url_changed {
+        let cfg = state.config.read().await.clone();
+        return Json(json!({ "ok": true, "sub_id": sub_id, "nodes_count": 0, "config": cfg })).into_response();
+    }
 
     let res = refresh_subscription_by_id(&state, &sub_id).await;
     if res.is_err() && is_new {

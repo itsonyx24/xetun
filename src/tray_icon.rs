@@ -198,7 +198,12 @@ impl TraySnapshot {
             .profiles
             .iter()
             .filter(|p| p.local_port_enabled && p.local_port.is_some())
-            .count();
+            .count()
+            + cfg
+                .load_balancers
+                .iter()
+                .filter(|lb| lb.local_port_enabled && lb.local_port.is_some())
+                .count();
 
         Self {
             mode: cfg.mode.clone(),

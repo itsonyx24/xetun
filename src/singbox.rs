@@ -936,6 +936,23 @@ pub fn generate_singbox_config_with_runtime(
                 }
             }
         }
+        for lb in &active_lbs {
+            if lb.local_port_enabled {
+                if let Some(port) = lb.local_port {
+                    let tag = format!("port-in-{}", lb.id);
+                    inbounds.push(json!({
+                        "type": "mixed",
+                        "tag": tag,
+                        "listen": "127.0.0.1",
+                        "listen_port": port
+                    }));
+                    dedicated_route_rules.push(json!({
+                        "inbound": [tag],
+                        "outbound": lb.id
+                    }));
+                }
+            }
+        }
     }
 
     let valid_target = |t: &str| -> bool {

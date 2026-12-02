@@ -13,7 +13,7 @@ use wry::WebViewBuilder;
 use crate::config::{try_acquire_instance_lock, ui_lock_path, CUBE_GREEN_LEFT, CUBE_GREEN_RIGHT};
 use crate::tray_icon::render_split_cube_rgba;
 
-pub const XETUN_WINDOW_TITLE: &str = "Xetun — Proxy & Traffic Router";
+pub const XETUN_WINDOW_TITLE: &str = concat!("Xetun - ", env!("CARGO_PKG_VERSION"));
 pub const XETUN_WEBVIEW_UA: &str = "XetunDesktopWebView/2.1";
 
 /// Best-effort raise/focus of an already-open Xetun window on Linux or Windows.
@@ -29,7 +29,7 @@ pub fn focus_existing_xetun_window() {
             return;
         }
         let _ = Command::new("xdotool")
-            .args(["search", "--name", "Xetun — Proxy", "windowactivate"])
+            .args(["search", "--name", "Xetun -", "windowactivate"])
             .output();
     }
     #[cfg(target_os = "windows")]

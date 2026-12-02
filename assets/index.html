@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Xetun — Universal Proxy, Load Balancer &amp; WhiteDNS Router</title>
+  <title>Xetun - 2.1.2</title>
   <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
@@ -39,7 +39,7 @@
             <button type="button" class="dd-item" id="dd-btn-targets"><span>🎯 Manage Test URLs</span></button>
             <div class="dd-divider"></div>
             <button type="button" class="dd-item" id="dd-btn-themes">
-              <span>🎨 Theme Studio...</span>
+              <span>🎨 Themes</span>
             </button>
             <button type="button" class="dd-item" id="dd-btn-open-settings">
               <span>⚙ Network, Backup &amp; Updates</span>
@@ -59,6 +59,11 @@
             </button>
           </div>
         </div>
+
+        <button type="button" class="top-tile" id="btn-top-update" title="Check for Xetun updates on GitHub">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+          <span id="lbl-top-update">Update</span>
+        </button>
       </div>
 
       <!-- 3D Split-Cube Indicator + 4-Mode Controls -->
@@ -188,9 +193,9 @@
                 <th class="col-addr">Address</th>
                 <th class="col-name sortable" data-sort="name">Name ↕</th>
                 <th class="col-lat sortable" data-sort="latency">Latency ↕</th>
-                <th class="col-traf">Traffic</th>
-                <th class="col-port-en" title="Enable or disable a Dedicated Local Port (127.0.0.1) for this config">Port On</th>
-                <th class="col-port-num" title="Local 127.0.0.1 HTTP+SOCKS5 port dedicated strictly to this config (e.g. 2080)">Local Port</th>
+                <th class="col-traf">Traffic / Speed</th>
+                <th class="col-port-en" title="Start or stop a Dedicated Local Port (127.0.0.1) for this config or Load Balancer">Port</th>
+                <th class="col-port-num" title="Local 127.0.0.1 HTTP+SOCKS5 port dedicated to this config or Load Balancer (e.g. 2080)">Local Port</th>
                 <th class="col-actions">Actions</th>
               </tr>
             </thead>
@@ -287,7 +292,7 @@
               <strong>Color Theme · <span id="lbl-active-theme">Emerald</span></strong>
               <div class="muted" style="margin:2px 0 0; font-size:11.5px;">Switch presets, sync Dark/Light mode, or build &amp; save your own custom theme</div>
             </div>
-            <button class="btn btn-primary" id="btn-settings-themes">🎨 Customize Theme...</button>
+            <button class="btn btn-primary" id="btn-settings-themes">🎨 Themes</button>
           </div>
 
           <div class="divider"></div>
@@ -312,7 +317,7 @@
           <div class="divider"></div>
           <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
             <div>
-              <strong>App Updates · <span class="mono" id="lbl-app-version">v2.1.1</span></strong>
+              <strong>App Updates · <span class="mono" id="lbl-app-version">v2.1.2</span></strong>
               <div class="muted" style="margin:2px 0 0; font-size:11.5px;" id="lbl-update-status">Check &amp; install latest release directly from GitHub</div>
             </div>
             <div style="display:flex; gap:6px; align-items:center;">
@@ -392,12 +397,12 @@
             <path d="M 114 44 L 114 84 Q 114 88.5 110 91 L 69 114 L 69 65 Z" fill="url(#ab-rf)"/>
           </svg>
           <h2 class="about-title">Xetun</h2>
-          <div class="about-version mono" id="about-version">v2.1.1</div>
+          <div class="about-version mono" id="about-version">v2.1.2</div>
         </div>
       </div>
     </main>
 
-    <!-- Live Status Bar (with Inline Update Download Progress Bar) -->
+    <!-- Live Status Bar (with Clickable Mixed Port & Inline Update Progress Bar) -->
     <footer class="status-bar">
       <div class="status-left">
         <span class="dot" id="footer-dot" style="background:#52525b"></span>
@@ -409,7 +414,7 @@
           <div class="footer-update-fill" id="footer-update-fill" style="width:0%"></div>
         </div>
       </div>
-      <div class="status-center mono" id="footer-ports">Mixed: 127.0.0.1:10808</div>
+      <button type="button" class="status-center status-ports-btn mono" id="footer-ports" title="Click to edit Mixed Port &amp; Network Settings">Mixed: 127.0.0.1:10808</button>
       <div class="status-right mono" id="footer-traffic">↓ 0 B/s ↑ 0 B/s  |  Total: 0 B↓ 0 B↑</div>
     </footer>
   </div>
@@ -437,11 +442,11 @@
     </div>
   </div>
 
-  <!-- Modal: Add Subscription URL -->
+  <!-- Modal: Add / Edit Subscription URL -->
   <div class="modal-backdrop hidden" id="sub-modal">
     <div class="modal" style="max-width:520px">
       <div class="modal-header">
-        <h2>Add Subscription Group</h2>
+        <h2 id="sm-title">Add Subscription Group</h2>
         <button class="btn btn-ghost btn-table" id="sm-close">✕</button>
       </div>
       <div class="modal-body">
@@ -846,11 +851,45 @@
     </div>
   </div>
 
-  <!-- Modal: Theme Studio (Presets + Dark/Light Mode + Custom Color Builder & Saver) -->
+  <!-- Modal: Quick Mixed Port & Engine Network Settings -->
+  <div class="modal-backdrop hidden" id="mixed-port-modal">
+    <div class="modal" style="max-width:440px">
+      <div class="modal-header">
+        <h2>⚙ Mixed Port &amp; Network Settings</h2>
+        <button class="btn btn-ghost btn-table" id="mpm-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid">
+          <div class="field">
+            <label>Mixed Port (127.0.0.1 HTTP + SOCKS5)</label>
+            <input id="mpm-mixed-port" class="input mono" type="number" min="1024" max="65535" placeholder="10808">
+          </div>
+          <div class="field">
+            <label>Clash API Port (Local Telemetry)</label>
+            <input id="mpm-clash-port" class="input mono" type="number" min="1024" max="65535" placeholder="19098">
+          </div>
+          <div class="field">
+            <label>Remote DNS Server</label>
+            <input id="mpm-remote-dns" class="input mono" type="text" placeholder="1.1.1.1">
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="mpm-bypass-lan">
+            <span>Bypass Private / LAN IPs (192.168.0.0/16, localhost)</span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="mpm-cancel">Cancel</button>
+        <button class="btn btn-primary" id="mpm-save">Save &amp; Apply</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Themes (Presets + Dark/Light Mode + Custom Color Builder & Saver) -->
   <div class="modal-backdrop hidden" id="theme-modal">
     <div class="modal modal-lg" style="max-width:600px">
       <div class="modal-header">
-        <h2>🎨 Theme Studio</h2>
+        <h2>🎨 Themes</h2>
         <button class="btn btn-ghost btn-table" id="thm-close">✕</button>
       </div>
       <div class="modal-body">
