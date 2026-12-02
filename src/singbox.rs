@@ -1595,10 +1595,30 @@ impl SingBoxProcess {
     }
 }
 
+fn strip_ansi_codes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if let Some('[') = chars.next() {
+                for esc in chars.by_ref() {
+                    if esc.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn extract_singbox_conn_id(line: &str) -> Option<String> {
-    // Matches sing-box log prefix `INFO[0014] [3305664290 14ms] ...`
-    let after_level = line.find("] [")?;
-    let rest = &line[after_level + 3..];
+    // Strip ANSI escape codes first (`\x1b[38;5;114m3419239266\x1b[0m` -> `3419239266`)
+    let clean = strip_ansi_codes(line);
+    let after_level = clean.find("] [")?;
+    let rest = &clean[after_level + 3..];
     let cid = rest.split_whitespace().next()?;
     if cid.chars().all(|c| c.is_ascii_digit()) && !cid.is_empty() {
         Some(cid.to_string())
