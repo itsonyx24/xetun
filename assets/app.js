@@ -64,9 +64,9 @@ let sortField = null;
 let sortAsc = true;
 let editingProxyId = null;
 let editingLbId = null;
-let portModalProxyId = null;
 let renameAction = null;
 let pendingImportJson = null;
+let pendingReadyUpdateVersion = null;
 let appsCache = null;
 let prevRingCss = '';
 let prevActiveSig = '';
@@ -1091,7 +1091,6 @@ function openProxyRowContextMenu(ev, p) {
     },
     { label: 'Rename...', onClick: () => openRenameProxyModal(p) },
     { label: 'Edit Config...', onClick: () => openProxyModal(p) },
-    { label: 'Dedicated Local Port...', onClick: () => openPortModal(p) },
     {
       label: 'Copy URI',
       onClick: async () => {
@@ -1189,15 +1188,25 @@ function appendExpandedLbMemberRows(tbody, lb, showGroupCol) {
       tdAct.appendChild(btnRem);
     }
 
+    const tdPortEn = document.createElement('td');
+    tdPortEn.style.textAlign = 'center';
+    tdPortEn.innerHTML = '<span class="muted-inline">—</span>';
+
+    const tdPortNum = document.createElement('td');
+    tdPortNum.className = 'mono';
+    tdPortNum.innerHTML = p.local_port_enabled && p.local_port
+      ? `<span style="color:var(--accent)">:${p.local_port}</span>`
+      : '<span class="muted-inline">—</span>';
+
     if (showGroupCol) {
       const tdGrp = document.createElement('td');
       const gb = document.createElement('span');
       gb.className = 'grp-badge';
       gb.textContent = gname;
       tdGrp.appendChild(gb);
-      subTr.append(tdEmpty, tdIdx, tdGrp, tdType, tdAddr, tdName, tdLat, tdTraf, tdAct);
+      subTr.append(tdEmpty, tdIdx, tdGrp, tdType, tdAddr, tdName, tdLat, tdTraf, tdPortEn, tdPortNum, tdAct);
     } else {
-      subTr.append(tdEmpty, tdIdx, tdType, tdAddr, tdName, tdLat, tdTraf, tdAct);
+      subTr.append(tdEmpty, tdIdx, tdType, tdAddr, tdName, tdLat, tdTraf, tdPortEn, tdPortNum, tdAct);
     }
 
     tbody.appendChild(subTr);
@@ -1237,7 +1246,7 @@ function renderUnifiedTable(isLbHub) {
   tbody.innerHTML = '';
 
   const q = $('proxy-filter').value.trim().toLowerCase();
-  const colSpan = isLbHub ? 9 : 8;
+  const colSpan = isLbHub ? 11 : 10;
   const selSet = groupSelectedIds;
 
   const lbs = (config.load_balancers || [])
@@ -1374,6 +1383,13 @@ function renderUnifiedTable(isLbHub) {
     actWrap.append(btnEdit, extraBtns, btnMore);
     tdAct.appendChild(actWrap);
 
+    const tdPortEn = document.createElement('td');
+    tdPortEn.style.textAlign = 'center';
+    tdPortEn.innerHTML = '<span class="muted-inline">—</span>';
+
+    const tdPortNum = document.createElement('td');
+    tdPortNum.innerHTML = '<span class="muted-inline">—</span>';
+
     if (isLbHub) {
       const tdGrp = document.createElement('td');
       const gb = document.createElement('span');
@@ -1382,9 +1398,9 @@ function renderUnifiedTable(isLbHub) {
         ? `Auto · ${getGroupName(lb.group_id)}`
         : getGroupName(lb.group_id);
       tdGrp.appendChild(gb);
-      tr.append(tdChk, tdIdx, tdGrp, tdType, tdAddr, tdName, tdLat, tdTraf, tdAct);
+      tr.append(tdChk, tdIdx, tdGrp, tdType, tdAddr, tdName, tdLat, tdTraf, tdPortEn, tdPortNum, tdAct);
     } else {
-      tr.append(tdChk, tdIdx, tdType, tdAddr, tdName, tdLat, tdTraf, tdAct);
+      tr.append(tdChk, tdIdx, tdType, tdAddr, tdName, tdLat, tdTraf, tdPortEn, tdPortNum, tdAct);
     }
     tbody.appendChild(tr);
 
@@ -1441,8 +1457,7 @@ function renderUnifiedTable(isLbHub) {
     tdAddr.className = 'mono';
     const addrWrap = document.createElement('span');
     addrWrap.className = 'cell-trunc';
-    const addrTxt = (p.protocol === 'white_dns' ? (p.wdns_domains || p.server) : `${p.server}:${p.port}`) +
-      (p.local_port_enabled && p.local_port ? ` [:${p.local_port}]` : '');
+    const addrTxt = p.protocol === 'white_dns' ? (p.wdns_domains || p.server) : `${p.server}:${p.port}`;
     bindTruncHover(addrWrap, addrTxt);
     tdAddr.appendChild(addrWrap);
 
@@ -1484,60 +1499,83 @@ function renderUnifiedTable(isLbHub) {
     const [pu, pd] = getProfileTraffic(p.id);
     tdTraf.textContent = formatTrafficPair(pu, pd);
 
+    // Inline Dedicated Local Port columns: [ Port On checkbox ] + [ Local Port number input ]
+    const tdPortEn = document.createElement('td');
+    tdPortEn.className = 'col-port-en';
+    const chkPort = document.createElement('input');
+    chkPort.type = 'checkbox';
+    chkPort.checked = Boolean(p.local_port_enabled);
+    chkPort.title = p.local_port_enabled
+      ? `Dedicated port 127.0.0.1:${p.local_port} enabled — uncheck to disable`
+      : 'Check to enable a dedicated 127.0.0.1 HTTP+SOCKS5 port for this config';
+    chkPort.onclick = (ev) => ev.stopPropagation();
+    chkPort.ondblclick = (ev) => ev.stopPropagation();
+    tdPortEn.appendChild(chkPort);
+
+    const tdPortNum = document.createElement('td');
+    tdPortNum.className = 'col-port-num';
+    const inpPort = document.createElement('input');
+    inpPort.type = 'number';
+    inpPort.min = '1024';
+    inpPort.max = '65535';
+    inpPort.placeholder = '2080';
+    inpPort.value = p.local_port ? String(p.local_port) : '';
+    inpPort.disabled = !p.local_port_enabled;
+    inpPort.className = `port-inline-input mono${p.local_port_enabled ? ' port-active-inp' : ''}`;
+    inpPort.title = p.local_port_enabled
+      ? `Serving HTTP + SOCKS5 on 127.0.0.1:${p.local_port} (press Enter or click away to change)`
+      : 'Check "Port On" to enable and edit this dedicated port';
+    inpPort.onclick = (ev) => ev.stopPropagation();
+    inpPort.ondblclick = (ev) => ev.stopPropagation();
+    inpPort.onkeydown = (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        inpPort.blur();
+      }
+    };
+    tdPortNum.appendChild(inpPort);
+
+    const saveInlinePort = async (enabled, rawVal) => {
+      let portNum = Number(rawVal);
+      if (enabled) {
+        if (!portNum) {
+          portNum = p.local_port || suggestNextFreePort();
+          inpPort.value = String(portNum);
+        }
+        if (!Number.isInteger(portNum) || portNum < 1024 || portNum > 65535) {
+          showToast('Enter a valid port between 1024 and 65535');
+          await refreshState();
+          return;
+        }
+      }
+      try {
+        const res = await api(`/api/profiles/${encodeURIComponent(p.id)}/port`, {
+          method: 'POST',
+          body: { enabled, port: portNum >= 1024 && portNum <= 65535 ? portNum : (p.local_port || null) }
+        });
+        if (res.error) showToast(res.error);
+        else showToast(enabled ? `✓ Serving on 127.0.0.1:${portNum}` : 'Dedicated port disabled');
+      } catch (e) {
+        showToast(e.message);
+      }
+      await refreshState();
+    };
+
+    chkPort.onchange = async () => {
+      const enabled = chkPort.checked;
+      inpPort.disabled = !enabled;
+      inpPort.classList.toggle('port-active-inp', enabled);
+      await saveInlinePort(enabled, inpPort.value);
+    };
+
+    inpPort.onchange = async () => {
+      if (!chkPort.checked) return;
+      await saveInlinePort(true, inpPort.value);
+    };
+
     const tdAct = document.createElement('td');
     const actWrap = document.createElement('div');
     actWrap.className = 'row-actions';
-
-    // Always-visible Dedicated Local Port controls: [ Port / :2080 ] + [ Enable / Disable ]
-    const btnPort = document.createElement('button');
-    btnPort.type = 'button';
-    btnPort.className = `btn btn-table${p.local_port_enabled ? ' btn-port-active' : ''}`;
-    btnPort.textContent = p.local_port ? `:${p.local_port}` : 'Port';
-    btnPort.title = p.local_port
-      ? `Dedicated Local Port 127.0.0.1:${p.local_port} (click to change port)`
-      : 'Assign a Dedicated Local Port for this config';
-    btnPort.onclick = (ev) => {
-      ev.stopPropagation();
-      openPortModal(p);
-    };
-
-    const btnPortToggle = document.createElement('button');
-    btnPortToggle.type = 'button';
-    btnPortToggle.className = `btn btn-table${p.local_port_enabled ? ' btn-port-disable' : ''}`;
-    btnPortToggle.textContent = p.local_port_enabled ? 'Disable' : 'Enable';
-    btnPortToggle.title = p.local_port_enabled
-      ? `Disable dedicated port 127.0.0.1:${p.local_port}`
-      : p.local_port
-        ? `Enable dedicated port 127.0.0.1:${p.local_port}`
-        : 'Assign and enable a dedicated local port';
-    btnPortToggle.onclick = async (ev) => {
-      ev.stopPropagation();
-      if (p.local_port_enabled) {
-        try {
-          const res = await api(`/api/profiles/${encodeURIComponent(p.id)}/port`, {
-            method: 'POST',
-            body: { enabled: false, port: p.local_port || null }
-          });
-          showToast(res.error || `Disabled dedicated port :${p.local_port}`);
-        } catch (e) {
-          showToast(e.message);
-        }
-        await refreshState();
-      } else if (p.local_port) {
-        try {
-          const res = await api(`/api/profiles/${encodeURIComponent(p.id)}/port`, {
-            method: 'POST',
-            body: { enabled: true, port: p.local_port }
-          });
-          showToast(res.error || `Serving on 127.0.0.1:${p.local_port}`);
-        } catch (e) {
-          showToast(e.message);
-        }
-        await refreshState();
-      } else {
-        openPortModal(p, true);
-      }
-    };
 
     const extraBtns = document.createElement('span');
     extraBtns.className = 'extra-inline-btns';
@@ -1586,10 +1624,10 @@ function renderUnifiedTable(isLbHub) {
       openProxyRowContextMenu({ preventDefault() {}, stopPropagation() { ev.stopPropagation(); }, clientX: r.right - 180, clientY: r.bottom + 4 }, p);
     };
 
-    actWrap.append(btnPort, btnPortToggle, extraBtns, btnMore);
+    actWrap.append(extraBtns, btnMore);
     tdAct.appendChild(actWrap);
 
-    tr.append(tdChk, tdIdx, tdType, tdAddr, tdName, tdLat, tdTraf, tdAct);
+    tr.append(tdChk, tdIdx, tdType, tdAddr, tdName, tdLat, tdTraf, tdPortEn, tdPortNum, tdAct);
     tbody.appendChild(tr);
   }
 }
@@ -1647,15 +1685,6 @@ function suggestNextFreePort() {
   let candidate = 2080;
   while (used.has(candidate) && candidate < 65000) candidate++;
   return candidate;
-}
-
-function openPortModal(p, defaultEnable = null) {
-  portModalProxyId = p.id;
-  $('ptm-title').textContent = `Dedicated Port · ${p.name}`;
-  $('ptm-enabled').checked = defaultEnable !== null ? defaultEnable : Boolean(p.local_port_enabled);
-  $('ptm-port').value = p.local_port || suggestNextFreePort();
-  $('port-modal').classList.remove('hidden');
-  setTimeout(() => $('ptm-port').select(), 30);
 }
 
 // ==========================================================================
@@ -2300,6 +2329,7 @@ function switchPage(page) {
   document.querySelectorAll('.top-tile[data-page]').forEach((b) =>
     b.classList.toggle('active', b.getAttribute('data-page') === page)
   );
+  $('dd-tools-btn').classList.toggle('active', page === 'settings' || page === 'about');
   ['proxies', 'autoswitch', 'activity', 'settings', 'about'].forEach((p) =>
     $(`page-${p}`).classList.toggle('hidden', p !== page)
   );
@@ -2308,6 +2338,11 @@ function switchPage(page) {
 document.querySelectorAll('.top-tile[data-page]').forEach((btn) => {
   btn.onclick = () => switchPage(btn.getAttribute('data-page'));
 });
+
+$('dd-btn-open-settings').onclick = () => {
+  closeAllHeaderMenus();
+  switchPage('settings');
+};
 
 $('dd-btn-about').onclick = () => {
   closeAllHeaderMenus();
@@ -2723,7 +2758,7 @@ function closeThemeModal() {
   }
 }
 
-[$('btn-open-themes'), $('dd-btn-themes'), $('btn-settings-themes')].forEach((b) => {
+[$('dd-btn-themes'), $('btn-settings-themes')].forEach((b) => {
   if (b) b.onclick = openThemeModal;
 });
 [$('thm-close'), $('thm-done')].forEach((b) => {
@@ -2830,22 +2865,108 @@ async function handleCheckUpdate(openSettingsIfFound = false) {
   btn.textContent = '↻ Check Update';
 }
 
+function openUpdateConfirmModal(version) {
+  const v = version || pendingReadyUpdateVersion || 'latest';
+  $('ucm-message').textContent = `Xetun v${v} has finished downloading and passed verification. Close Xetun, install the update, and relaunch now?`;
+  $('ucm-install').disabled = false;
+  $('ucm-install').textContent = 'Restart & Install Now';
+  $('update-confirm-modal').classList.remove('hidden');
+}
+
+function handleUpdateProgressEvent(msg) {
+  const wrap = $('footer-update-wrap');
+  const txt = $('footer-update-text');
+  const fill = $('footer-update-fill');
+  const installBtn = $('btn-install-update');
+  const statusLbl = $('lbl-update-status');
+
+  const stage = msg.stage || '';
+  const ver = msg.version || '';
+  const pct = Math.max(0, Math.min(100, Number(msg.percent) || 0));
+
+  if (stage === 'downloading') {
+    wrap.classList.remove('hidden');
+    fill.style.width = `${pct}%`;
+    const dlStr = msg.total > 0
+      ? `${pct}% (${formatBytes(msg.downloaded || 0)} / ${formatBytes(msg.total)})`
+      : formatBytes(msg.downloaded || 0);
+    txt.textContent = `⬇ v${ver} · ${dlStr}`;
+    statusLbl.textContent = `Downloading v${ver}... ${dlStr}`;
+  } else if (stage === 'verifying') {
+    wrap.classList.remove('hidden');
+    fill.style.width = '99%';
+    txt.textContent = `⬇ Verifying v${ver}...`;
+    statusLbl.textContent = `Verifying downloaded binary v${ver}...`;
+  } else if (stage === 'ready') {
+    pendingReadyUpdateVersion = ver;
+    wrap.classList.remove('hidden');
+    fill.style.width = '100%';
+    txt.textContent = `✓ v${ver} ready — click to install`;
+    statusLbl.textContent = `Update v${ver} downloaded and ready to install.`;
+    installBtn.disabled = false;
+    installBtn.textContent = `⬆ Install v${ver} Now`;
+    installBtn.classList.remove('hidden');
+    openUpdateConfirmModal(ver);
+  } else if (stage === 'error') {
+    wrap.classList.add('hidden');
+    pendingReadyUpdateVersion = null;
+    const errMsg = msg.error || msg.message || 'Update download failed';
+    statusLbl.textContent = errMsg;
+    showToast(errMsg);
+    installBtn.disabled = false;
+    installBtn.textContent = '⬇ Retry Update';
+  }
+}
+
 async function handleInstallUpdate() {
+  if (pendingReadyUpdateVersion) {
+    openUpdateConfirmModal(pendingReadyUpdateVersion);
+    return;
+  }
   const btn = $('btn-install-update');
   btn.disabled = true;
   btn.textContent = 'Downloading...';
-  $('lbl-update-status').textContent = 'Downloading & installing new release from GitHub...';
+  $('lbl-update-status').textContent = 'Starting update download from GitHub...';
+  $('footer-update-wrap').classList.remove('hidden');
+  $('footer-update-fill').style.width = '0%';
+  $('footer-update-text').textContent = '⬇ Starting download...';
   try {
-    const res = await api('/api/update/install', { method: 'POST' });
-    showToast(res.message);
-    $('lbl-update-status').textContent = res.message;
+    const res = await api('/api/update/download', { method: 'POST' });
+    showToast(res.message || 'Downloading update in background...');
   } catch (e) {
+    $('footer-update-wrap').classList.add('hidden');
     showToast(e.message);
     $('lbl-update-status').textContent = e.message;
     btn.disabled = false;
     btn.textContent = '⬇ Update Now';
   }
 }
+
+$('footer-update-wrap').onclick = () => {
+  if (pendingReadyUpdateVersion) {
+    openUpdateConfirmModal(pendingReadyUpdateVersion);
+  }
+};
+
+[$('ucm-close'), $('ucm-later')].forEach((b) => {
+  b.onclick = () => $('update-confirm-modal').classList.add('hidden');
+});
+
+$('ucm-install').onclick = async () => {
+  const btn = $('ucm-install');
+  btn.disabled = true;
+  btn.textContent = 'Installing & Restarting...';
+  try {
+    const res = await api('/api/update/apply', { method: 'POST' });
+    showToast(res.message || 'Applying update and restarting Xetun...');
+    $('lbl-update-status').textContent = res.message || 'Restarting Xetun...';
+    $('update-confirm-modal').classList.add('hidden');
+  } catch (e) {
+    showToast(e.message);
+    btn.disabled = false;
+    btn.textContent = 'Restart & Install Now';
+  }
+};
 
 $('btn-check-update').onclick = () => handleCheckUpdate(false);
 $('dd-btn-check-update').onclick = () => handleCheckUpdate(true);
@@ -2873,7 +2994,6 @@ $('rules-filter').oninput = renderRules;
 
 // Other Modals
 [$('pm-close'), $('pm-cancel')].forEach((b) => (b.onclick = () => $('proxy-modal').classList.add('hidden')));
-[$('ptm-close'), $('ptm-cancel')].forEach((b) => (b.onclick = () => $('port-modal').classList.add('hidden')));
 [$('um-close'), $('um-cancel')].forEach((b) => (b.onclick = () => $('uri-modal').classList.add('hidden')));
 $('tm-close').onclick = () => $('targets-modal').classList.add('hidden');
 $('am-close').onclick = () => $('app-modal').classList.add('hidden');
@@ -2939,29 +3059,6 @@ $('pm-save').onclick = async () => {
   } catch (e) {
     showToast(e.message);
   }
-};
-
-$('ptm-save').onclick = async () => {
-  const enabled = $('ptm-enabled').checked;
-  const port = Number($('ptm-port').value);
-  if (enabled && (!port || port < 1024 || port > 65535)) {
-    showToast('Enter a valid port between 1024 and 65535');
-    return;
-  }
-  try {
-    const res = await api(`/api/profiles/${portModalProxyId}/port`, {
-      method: 'POST',
-      body: { enabled, port: port || null }
-    });
-    if (res.error) showToast(res.error);
-    else {
-      $('port-modal').classList.add('hidden');
-      showToast(enabled ? `Serving on 127.0.0.1:${port}` : 'Dedicated port disabled');
-    }
-  } catch (e) {
-    showToast(e.message);
-  }
-  await refreshState();
 };
 
 $('btn-import-uri').onclick = async () => {
@@ -3081,9 +3178,26 @@ $('btn-save-settings').onclick = async () => {
   await refreshState();
 };
 
-function triggerBackupExport() {
+async function triggerBackupExport() {
   closeAllHeaderMenus();
-  window.location.href = `/api/export?token=${encodeURIComponent(TOKEN)}`;
+  const statusEl = $('export-status-msg');
+  try {
+    const res = await api('/api/export/save', { method: 'POST' });
+    if (res.ok && res.path) {
+      const msg = `✓ Backup saved to: ${res.path}`;
+      showToast(msg);
+      if (statusEl) {
+        statusEl.textContent = msg;
+        statusEl.classList.remove('hidden');
+      }
+    } else if (res.canceled) {
+      showToast('Export canceled');
+    } else {
+      showToast(res.error || 'Export failed');
+    }
+  } catch (e) {
+    showToast(e.message || 'Export failed');
+  }
 }
 $('btn-export-json').onclick = triggerBackupExport;
 $('dd-btn-export').onclick = triggerBackupExport;
@@ -3273,6 +3387,8 @@ function connectWs() {
         coreLogs.push(msg.line);
         if (coreLogs.length > 250) coreLogs.shift();
         if (activePage === 'activity' && activeActivityTab === 'logs') renderCoreLogs();
+      } else if (msg.type === 'update_progress') {
+        handleUpdateProgressEvent(msg);
       } else if (msg.type === 'state_changed') {
         refreshState();
       }

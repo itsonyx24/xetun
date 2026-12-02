@@ -171,6 +171,7 @@ fn main() {
             tray: Arc::new(Mutex::new(tray_ctrl)),
             state_tx,
             ui_pid: Arc::new(Mutex::new(None)),
+            staged_update: Arc::new(Mutex::new(None)),
         };
 
         if let Some(parent) = daemon_info_path().parent() {

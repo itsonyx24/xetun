@@ -26,22 +26,12 @@
           <span>Activity (<span id="cnt-logs">0</span>)</span>
         </button>
 
-        <button type="button" class="top-tile" data-page="settings">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2" fill="var(--bg-surface)"/><circle cx="15" cy="12" r="2" fill="var(--bg-surface)"/><circle cx="10" cy="18" r="2" fill="var(--bg-surface)"/></svg>
-          <span>Settings</span>
-        </button>
-
-        <button type="button" class="top-tile" id="btn-open-themes" title="Open Theme Studio">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a10 10 0 0 0 0 20 2 2 0 0 0 2-2v-.5a1.5 1.5 0 0 1 1.5-1.5H17a5 5 0 0 0 5-5c0-5.52-4.48-11-10-11z"/><circle cx="7.5" cy="10.5" r="1"/><circle cx="10.5" cy="7.5" r="1"/><circle cx="14.5" cy="7.5" r="1"/><circle cx="16.5" cy="10.5" r="1"/></svg>
-          <span>Theme</span>
-        </button>
-
         <div class="dd-wrap" id="wrap-tools">
           <button type="button" class="top-tile" id="dd-tools-btn">
-            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
-            <span>Tools ▾</span>
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2" fill="var(--bg-surface)"/><circle cx="15" cy="12" r="2" fill="var(--bg-surface)"/><circle cx="10" cy="18" r="2" fill="var(--bg-surface)"/></svg>
+            <span>Settings ▾</span>
           </button>
-          <div class="dd-menu hidden" id="dd-tools-menu" style="width:244px; left:0; right:auto;">
+          <div class="dd-menu hidden" id="dd-tools-menu" style="width:252px; left:0; right:auto;">
             <button type="button" class="dd-item" id="dd-btn-add-proxy"><span>+ Add Single Config</span></button>
             <button type="button" class="dd-item" id="dd-btn-import-uri"><span>📋 Import URI / Configs</span></button>
             <button type="button" class="dd-item" id="dd-btn-new-group"><span>📁 New Group...</span></button>
@@ -50,6 +40,9 @@
             <div class="dd-divider"></div>
             <button type="button" class="dd-item" id="dd-btn-themes">
               <span>🎨 Theme Studio...</span>
+            </button>
+            <button type="button" class="dd-item" id="dd-btn-open-settings">
+              <span>⚙ Network, Backup &amp; Updates</span>
             </button>
             <button type="button" class="dd-item" id="dd-btn-check-update">
               <span>↻ Check for Updates</span>
@@ -196,6 +189,8 @@
                 <th class="col-name sortable" data-sort="name">Name ↕</th>
                 <th class="col-lat sortable" data-sort="latency">Latency ↕</th>
                 <th class="col-traf">Traffic</th>
+                <th class="col-port-en" title="Enable or disable a Dedicated Local Port (127.0.0.1) for this config">Port On</th>
+                <th class="col-port-num" title="Local 127.0.0.1 HTTP+SOCKS5 port dedicated strictly to this config (e.g. 2080)">Local Port</th>
                 <th class="col-actions">Actions</th>
               </tr>
             </thead>
@@ -355,7 +350,8 @@
         <div class="card">
           <h3>Backup &amp; Migration</h3>
           <p class="muted">Supports Xetun JSON backups, sing-box JSON, CrimsonProxy JSON, and SwitchyOmega <code>.bak</code> files.</p>
-          <button class="btn btn-primary" id="btn-export-json" style="margin-bottom:12px">Export JSON Backup</button>
+          <button class="btn btn-primary" id="btn-export-json" style="margin-bottom:8px">Export JSON Backup</button>
+          <div class="muted mono hidden" id="export-status-msg" style="margin-bottom:10px; font-size:11.5px; word-break:break-all;"></div>
           <label class="dropzone" id="import-drop">
             <input type="file" id="import-file" accept=".json,.bak,application/json" hidden>
             <span>Click or drop <strong>.json</strong> / <strong>.bak</strong> file here</span>
@@ -401,11 +397,17 @@
       </div>
     </main>
 
-    <!-- Live Status Bar -->
+    <!-- Live Status Bar (with Inline Update Download Progress Bar) -->
     <footer class="status-bar">
       <div class="status-left">
         <span class="dot" id="footer-dot" style="background:#52525b"></span>
         <span id="footer-status">Off</span>
+      </div>
+      <div class="footer-update-wrap hidden" id="footer-update-wrap" title="Click to install when ready">
+        <span class="mono" id="footer-update-text">Downloading...</span>
+        <div class="footer-update-track">
+          <div class="footer-update-fill" id="footer-update-fill" style="width:0%"></div>
+        </div>
       </div>
       <div class="status-center mono" id="footer-ports">Mixed: 127.0.0.1:10808</div>
       <div class="status-right mono" id="footer-traffic">↓ 0 B/s ↑ 0 B/s  |  Total: 0 B↓ 0 B↑</div>
@@ -764,27 +766,21 @@
     </div>
   </div>
 
-  <!-- Modal: Dedicated Local Port -->
-  <div class="modal-backdrop hidden" id="port-modal">
-    <div class="modal" style="max-width:410px">
+  <!-- Modal: Update Downloaded — Confirm Restart & Install -->
+  <div class="modal-backdrop hidden" id="update-confirm-modal">
+    <div class="modal" style="max-width:430px">
       <div class="modal-header">
-        <h2 id="ptm-title">Dedicated Local Port</h2>
-        <button class="btn btn-ghost btn-table" id="ptm-close">✕</button>
+        <h2>⬆ Update Ready to Install</h2>
+        <button class="btn btn-ghost btn-table" id="ucm-close">✕</button>
       </div>
       <div class="modal-body">
-        <p class="muted">Serve this config directly on <code>127.0.0.1:&lt;port&gt;</code> (HTTP + SOCKS5), independent of Auto-Switch or Tunnel mode.</p>
-        <label class="checkbox-row" style="margin-bottom:10px">
-          <input type="checkbox" id="ptm-enabled">
-          <span>Enable dedicated local port</span>
-        </label>
-        <div class="field">
-          <label>Local Port (1024 – 65535)</label>
-          <input id="ptm-port" class="input mono" type="number" min="1024" max="65535" placeholder="2080">
-        </div>
+        <p id="ucm-message" style="margin:0; line-height:1.6;">
+          A new version of Xetun has been downloaded and verified. Close Xetun, apply the update, and relaunch now?
+        </p>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-ghost" id="ptm-cancel">Cancel</button>
-        <button class="btn btn-primary" id="ptm-save">Apply</button>
+        <button class="btn btn-ghost" id="ucm-later">Later</button>
+        <button class="btn btn-primary" id="ucm-install">Restart &amp; Install Now</button>
       </div>
     </div>
   </div>

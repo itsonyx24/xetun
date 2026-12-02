@@ -31,7 +31,9 @@ use crate::singbox::{
 };
 use crate::sysproxy::apply_system_proxy;
 use crate::tray_icon::{TrayController, TraySnapshot};
-use crate::updater::{check_github_update, download_and_install_update, APP_VERSION};
+use crate::updater::{
+    apply_staged_update, check_github_update, download_and_stage_update, StagedUpdate, APP_VERSION,
+};
 use crate::uri_parser::{
     export_profile_uri, parse_bulk_text_configs, parse_import_json, parse_subscription_body,
     parse_subscription_userinfo,
@@ -54,6 +56,7 @@ pub struct AppState {
     pub tray: Arc<Mutex<Option<TrayController>>>,
     pub state_tx: broadcast::Sender<Value>,
     pub ui_pid: Arc<Mutex<Option<u32>>>,
+    pub staged_update: Arc<Mutex<Option<StagedUpdate>>>,
 }
 
 impl AppState {
@@ -249,12 +252,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/ui/show", post(api_show_ui))
         .route("/api/desktop-shortcut", post(api_create_desktop_shortcut))
         .route("/api/update/check", get(api_check_update))
-        .route("/api/update/install", post(api_install_update))
+        .route("/api/update/download", post(api_download_update))
+        .route("/api/update/apply", post(api_apply_staged_update))
+        .route("/api/update/install", post(api_download_update))
         .route("/api/clipboard", get(api_get_clipboard))
         .route("/api/apps", get(api_get_apps))
         .route("/api/logs", get(api_get_logs).delete(api_clear_logs))
         .route("/api/core-logs", get(api_get_core_logs).delete(api_clear_core_logs))
         .route("/api/export", get(api_export))
+        .route("/api/export/save", post(api_export_save))
         .route("/api/import", post(api_import))
         .route("/ws/events", get(ws_events))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
@@ -1093,6 +1099,33 @@ struct TestProfileReq {
     url: Option<String>,
 }
 
+async fn read_probe_body_text(resp: reqwest::Response) -> Result<String, String> {
+    let is_gzip = resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("gzip"))
+        .unwrap_or(false);
+
+    let raw = resp.bytes().await.map_err(|e| {
+        if e.is_timeout() {
+            "Timeout".to_string()
+        } else {
+            "Read error".to_string()
+        }
+    })?;
+
+    if is_gzip && raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        use std::io::Read;
+        let mut dec = flate2::read::GzDecoder::new(&raw[..]);
+        let mut out = String::new();
+        if dec.read_to_string(&mut out).is_ok() {
+            return Ok(out);
+        }
+    }
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
 async fn api_test_profile(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1145,20 +1178,37 @@ async fn api_test_profile(
     if let Ok((_cp, Some(pport))) = probe_ports_res {
         if let Ok(px) = reqwest::Proxy::all(format!("http://127.0.0.1:{pport}")) {
             let px_authed = px.basic_auth(&id, "xetun-probe");
+            let total_timeout_ms = if is_gemini || is_chatgpt {
+                timeout_ms.max(10000)
+            } else {
+                timeout_ms
+            };
             if let Ok(client) = reqwest::Client::builder()
                 .proxy(px_authed)
                 .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-                .timeout(std::time::Duration::from_millis(timeout_ms))
+                .connect_timeout(std::time::Duration::from_millis(timeout_ms))
+                .timeout(std::time::Duration::from_millis(total_timeout_ms))
                 .build()
             {
                 let start = std::time::Instant::now();
-                match client
+                let mut req_builder = client
                     .get(&effective_url)
-                    .header("Accept-Language", "en-US,en;q=0.9")
-                    .send()
-                    .await
-                {
+                    .header("Accept-Language", "en-US,en;q=0.9");
+                if is_gemini || is_chatgpt {
+                    // Request gzip so Gemini's ~940 KB HTML shrinks to ~145 KB (fast & reliable)
+                    req_builder = req_builder.header("Accept-Encoding", "gzip");
+                }
+                if is_gemini {
+                    // Bypass EU GDPR cookie consent interstitial so European proxies load the real Gemini app
+                    req_builder = req_builder.header(
+                        "Cookie",
+                        "SOCS=CAISNQgDEitib3FfaWRlbnRpdHlmcm9udGVuZHVpc2VydmVyXzIwMjMwODI5LjA3X3AxGgJlbiACGgYIgJnPpwY",
+                    );
+                }
+                match req_builder.send().await {
                     Ok(resp) => {
+                        // Measure true HTTP response TTFB latency before reading body
+                        let delay = start.elapsed().as_millis().max(1) as u64;
                         let status = resp.status();
                         let final_url = resp.url().as_str().to_ascii_lowercase();
 
@@ -1208,13 +1258,26 @@ async fn api_test_profile(
                                 .into_response();
                             }
 
-                            let body = resp.text().await.unwrap_or_default();
+                            let body = match read_probe_body_text(resp).await {
+                                Ok(b) => b,
+                                Err(err_msg) => {
+                                    state.latencies.write().await.remove(&id);
+                                    return Json(json!({
+                                        "ok": false,
+                                        "error": err_msg,
+                                        "target_name": chosen_target.name
+                                    }))
+                                    .into_response();
+                                }
+                            };
                             let lower = body.to_ascii_lowercase();
                             if lower.contains("isn't currently supported")
                                 || lower.contains("is not currently supported")
                                 || lower.contains("not available in your country")
                                 || lower.contains("not supported in your country")
+                                || lower.contains("not available in your location")
                                 || lower.contains("not available in your region")
+                                || lower.contains("region is not supported")
                                 || lower.contains("af-error-container")
                             {
                                 state.latencies.write().await.remove(&id);
@@ -1238,7 +1301,18 @@ async fn api_test_profile(
                                 .into_response();
                             }
                         } else if is_chatgpt {
-                            let body = resp.text().await.unwrap_or_default();
+                            let body = match read_probe_body_text(resp).await {
+                                Ok(b) => b,
+                                Err(err_msg) => {
+                                    state.latencies.write().await.remove(&id);
+                                    return Json(json!({
+                                        "ok": false,
+                                        "error": err_msg,
+                                        "target_name": chosen_target.name
+                                    }))
+                                    .into_response();
+                                }
+                            };
                             let lower = body.to_ascii_lowercase();
                             if lower.contains("unable to load site")
                                 || lower.contains("unsupported country")
@@ -1255,7 +1329,6 @@ async fn api_test_profile(
                             }
                         }
 
-                        let delay = start.elapsed().as_millis().max(1) as u64;
                         state.latencies.write().await.insert(id.clone(), delay);
                         state.refresh_tray().await;
                         return Json(json!({
@@ -1577,14 +1650,71 @@ async fn api_check_update(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
-async fn api_install_update(State(state): State<AppState>) -> impl IntoResponse {
+async fn api_download_update(State(state): State<AppState>) -> impl IntoResponse {
     let pport = current_local_proxy_port(&state).await;
-    match download_and_install_update(pport).await {
+    let tx = state.state_tx.clone();
+    let staged_slot = Arc::clone(&state.staged_update);
+
+    tokio::spawn(async move {
+        let tx_prog = tx.clone();
+        let res = download_and_stage_update(pport, move |downloaded, total, percent, version, stage| {
+            let _ = tx_prog.send(json!({
+                "type": "update_progress",
+                "stage": stage,
+                "version": version,
+                "downloaded": downloaded,
+                "total": total,
+                "percent": percent
+            }));
+        })
+        .await;
+
+        match res {
+            Ok(staged) => {
+                let ver = staged.version.clone();
+                *staged_slot.lock().await = Some(staged);
+                let _ = tx.send(json!({
+                    "type": "update_progress",
+                    "stage": "ready",
+                    "version": ver,
+                    "percent": 100,
+                    "message": format!("Xetun v{ver} downloaded and ready to install.")
+                }));
+            }
+            Err(e) => {
+                let _ = tx.send(json!({
+                    "type": "update_progress",
+                    "stage": "error",
+                    "message": e
+                }));
+            }
+        }
+    });
+
+    Json(json!({
+        "ok": true,
+        "started": true,
+        "message": "Downloading update in background..."
+    }))
+    .into_response()
+}
+
+async fn api_apply_staged_update(State(state): State<AppState>) -> impl IntoResponse {
+    let staged_opt = state.staged_update.lock().await.take();
+    let Some(staged) = staged_opt else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "No downloaded update is ready to install." })),
+        )
+            .into_response();
+    };
+
+    match apply_staged_update(&staged) {
         Ok(res) => {
             let bin_to_spawn = res.binary_path.clone();
             let restart_state = state.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(550)).await;
                 {
                     let mut sb = restart_state.singbox.lock().await;
                     sb.stop();
@@ -1718,6 +1848,105 @@ async fn api_get_core_logs(State(state): State<AppState>) -> impl IntoResponse {
 async fn api_clear_core_logs(State(state): State<AppState>) -> impl IntoResponse {
     state.singbox.lock().await.clear_core_logs();
     Json(json!({ "ok": true }))
+}
+
+async fn api_export_save(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.config.read().await.clone();
+    let json_str = match serde_json::to_string_pretty(&cfg) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("Serialization failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let default_dir = dirs::download_dir()
+        .or_else(dirs::desktop_dir)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    let _ = std::fs::create_dir_all(&default_dir);
+    let default_path = default_dir.join(format!("xetun-backup-{ts}.json"));
+    let default_str = default_path.to_string_lossy().to_string();
+
+    let chosen_res = tokio::task::spawn_blocking(move || -> Result<Option<std::path::PathBuf>, String> {
+        #[cfg(target_os = "linux")]
+        {
+            // Try native KDE / GTK save dialog first if available on desktop
+            if let Ok(out) = Command::new("kdialog")
+                .args([
+                    "--getsavefilename",
+                    &default_str,
+                    "application/json",
+                    "--title",
+                    "Save Xetun Backup",
+                ])
+                .output()
+            {
+                if out.status.success() {
+                    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    return Ok(if p.is_empty() { None } else { Some(std::path::PathBuf::from(p)) });
+                } else if out.status.code() == Some(1) {
+                    return Ok(None); // User clicked Cancel
+                }
+            }
+            if let Ok(out) = Command::new("zenity")
+                .args([
+                    "--file-selection",
+                    "--save",
+                    "--confirm-overwrite",
+                    "--title=Save Xetun Backup",
+                    &format!("--filename={default_str}"),
+                ])
+                .output()
+            {
+                if out.status.success() {
+                    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    return Ok(if p.is_empty() { None } else { Some(std::path::PathBuf::from(p)) });
+                } else if out.status.code() == Some(1) {
+                    return Ok(None); // User clicked Cancel
+                }
+            }
+        }
+        Ok(Some(default_path))
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+
+    match chosen_res {
+        Ok(None) => Json(json!({ "ok": false, "canceled": true, "message": "Export canceled" })).into_response(),
+        Ok(Some(dest)) => {
+            if let Some(parent) = dest.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::write(&dest, json_str.as_bytes()) {
+                Ok(_) => {
+                    let path_str = dest.to_string_lossy().to_string();
+                    Json(json!({
+                        "ok": true,
+                        "path": path_str,
+                        "size_bytes": json_str.len(),
+                        "message": format!("Backup saved to {path_str}")
+                    }))
+                    .into_response()
+                }
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("Failed writing backup: {e}") })),
+                )
+                    .into_response(),
+            }
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_export(State(state): State<AppState>) -> impl IntoResponse {

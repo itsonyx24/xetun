@@ -31,6 +31,13 @@ pub struct UpdateInstallResult {
     pub message: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct StagedUpdate {
+    pub version: String,
+    pub staged_path: PathBuf,
+    pub target_path: PathBuf,
+}
+
 pub fn parse_semver(raw: &str) -> (u32, u32, u32) {
     let trimmed = raw.trim().trim_start_matches('v').trim_start_matches('V');
     let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
@@ -190,15 +197,18 @@ pub async fn check_github_update(local_proxy_port: Option<u16>) -> Result<Update
     })
 }
 
-pub async fn download_and_install_update(
+/// Stream-download the latest GitHub Release asset with live progress callbacks,
+/// verify its binary header, and stage it to disk WITHOUT closing the running app yet.
+pub async fn download_and_stage_update<F>(
     local_proxy_port: Option<u16>,
-) -> Result<UpdateInstallResult, String> {
+    mut on_progress: F,
+) -> Result<StagedUpdate, String>
+where
+    F: FnMut(u64, Option<u64>, u8, &str, &str),
+{
     let info = check_github_update(local_proxy_port).await?;
     if !info.update_available {
-        return Err(format!(
-            "Already up to date (v{}).",
-            info.current_version
-        ));
+        return Err(format!("Already up to date (v{}).", info.current_version));
     }
 
     let Some(asset_url) = info.asset_url else {
@@ -211,15 +221,36 @@ pub async fn download_and_install_update(
     let asset_name = info.asset_name.unwrap_or_default();
     let target_ver = info.latest_version.unwrap_or_else(|| "latest".to_string());
 
-    let resp = github_get_with_fallback(&asset_url, local_proxy_port, 120).await?;
+    on_progress(0, None, 0, &target_ver, "downloading");
+
+    let mut resp = github_get_with_fallback(&asset_url, local_proxy_port, 180).await?;
     if !resp.status().is_success() {
         return Err(format!("Asset download failed: HTTP {}", resp.status()));
     }
 
-    let raw_bytes = resp
-        .bytes()
+    let total_bytes = resp.content_length();
+    let mut raw_bytes: Vec<u8> = Vec::with_capacity(total_bytes.unwrap_or(4_000_000) as usize);
+    let mut downloaded: u64 = 0;
+    let mut last_emit = std::time::Instant::now();
+
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("Failed reading downloaded binary: {e}"))?;
+        .map_err(|e| format!("Failed reading update stream: {e}"))?
+    {
+        raw_bytes.extend_from_slice(&chunk);
+        downloaded = raw_bytes.len() as u64;
+        if last_emit.elapsed() >= Duration::from_millis(120) {
+            let pct = total_bytes
+                .filter(|&t| t > 0)
+                .map(|t| ((downloaded.saturating_mul(100)) / t).min(99) as u8)
+                .unwrap_or(50);
+            on_progress(downloaded, total_bytes, pct, &target_ver, "downloading");
+            last_emit = std::time::Instant::now();
+        }
+    }
+
+    on_progress(downloaded, total_bytes.or(Some(downloaded)), 99, &target_ver, "verifying");
 
     let bin_bytes: Vec<u8> = if asset_name.to_ascii_lowercase().ends_with(".gz") {
         let mut dec = GzDecoder::new(&raw_bytes[..]);
@@ -228,7 +259,7 @@ pub async fn download_and_install_update(
             .map_err(|e| format!("Failed decompressing .gz asset: {e}"))?;
         out
     } else {
-        raw_bytes.to_vec()
+        raw_bytes
     };
 
     if bin_bytes.len() < 512_000 {
@@ -249,26 +280,18 @@ pub async fn download_and_install_update(
         .and_then(|p| fs::canonicalize(&p).or(Ok(p)))
         .map_err(|e| format!("Cannot resolve current executable path: {e}"))?;
 
-    let install_target: PathBuf = {
+    let (staged_path, target_path): (PathBuf, PathBuf) = {
         let parent = cur_exe
             .parent()
             .ok_or_else(|| "Invalid executable parent directory".to_string())?;
-        let tmp_test = parent.join(".xetun.update.tmp");
-        if fs::write(&tmp_test, &bin_bytes).is_ok() {
+        let candidate_staged = parent.join(".xetun.update.staged");
+        if fs::write(&candidate_staged, &bin_bytes).is_ok() {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&tmp_test, fs::Permissions::from_mode(0o755));
+                let _ = fs::set_permissions(&candidate_staged, fs::Permissions::from_mode(0o755));
             }
-            #[cfg(windows)]
-            {
-                let old_bak = cur_exe.with_extension("old.exe");
-                let _ = fs::remove_file(&old_bak);
-                let _ = fs::rename(&cur_exe, &old_bak);
-            }
-            fs::rename(&tmp_test, &cur_exe)
-                .map_err(|e| format!("Failed replacing executable: {e}"))?;
-            cur_exe.clone()
+            (candidate_staged, cur_exe.clone())
         } else {
             let local_bin = dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("/tmp"))
@@ -277,26 +300,47 @@ pub async fn download_and_install_update(
             fs::create_dir_all(&local_bin)
                 .map_err(|e| format!("Cannot write to executable dir or ~/.local/bin: {e}"))?;
             let dest = local_bin.join("xetun");
-            let tmp = local_bin.join(".xetun.update.tmp");
-            fs::write(&tmp, &bin_bytes)
-                .map_err(|e| format!("Failed writing updated binary: {e}"))?;
+            let staged = local_bin.join(".xetun.update.staged");
+            fs::write(&staged, &bin_bytes)
+                .map_err(|e| format!("Failed staging updated binary: {e}"))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+                let _ = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755));
             }
-            fs::rename(&tmp, &dest)
-                .map_err(|e| format!("Failed moving updated binary into place: {e}"))?;
-            dest
+            (staged, dest)
         }
     };
 
+    on_progress(downloaded, total_bytes.or(Some(downloaded)), 100, &target_ver, "ready");
+
+    Ok(StagedUpdate {
+        version: target_ver,
+        staged_path,
+        target_path,
+    })
+}
+
+/// Atomically replace the executable using a previously verified `StagedUpdate`.
+pub fn apply_staged_update(staged: &StagedUpdate) -> Result<UpdateInstallResult, String> {
+    if !staged.staged_path.exists() {
+        return Err("Staged update file is no longer available. Please download again.".into());
+    }
+    #[cfg(windows)]
+    {
+        let old_bak = staged.target_path.with_extension("old.exe");
+        let _ = fs::remove_file(&old_bak);
+        let _ = fs::rename(&staged.target_path, &old_bak);
+    }
+    fs::rename(&staged.staged_path, &staged.target_path)
+        .map_err(|e| format!("Failed replacing executable: {e}"))?;
+
     Ok(UpdateInstallResult {
         ok: true,
-        installed_version: target_ver.clone(),
-        binary_path: install_target.to_string_lossy().to_string(),
+        installed_version: staged.version.clone(),
+        binary_path: staged.target_path.to_string_lossy().to_string(),
         restart_scheduled: true,
-        message: format!("Updated to v{target_ver}! Restarting Xetun..."),
+        message: format!("Updated to v{}! Restarting Xetun...", staged.version),
     })
 }
 

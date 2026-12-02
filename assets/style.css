@@ -847,9 +847,11 @@ html, body {
 .proxy-main-table th.col-type    { width: 124px; }
 .proxy-main-table th.col-addr    { width: 195px; }
 .proxy-main-table th.col-name    { width: auto; }
-.proxy-main-table th.col-lat     { width: 88px; }
-.proxy-main-table th.col-traf    { width: 144px; }
-.proxy-main-table th.col-actions { width: 256px; }
+.proxy-main-table th.col-lat      { width: 84px; }
+.proxy-main-table th.col-traf     { width: 136px; }
+.proxy-main-table th.col-port-en  { width: 64px; text-align: center; }
+.proxy-main-table th.col-port-num { width: 88px; }
+.proxy-main-table th.col-actions  { width: 158px; }
 
 .data-table thead th {
   position: sticky;
@@ -936,9 +938,39 @@ html, body {
   color: var(--danger);
 }
 
+.port-inline-input {
+  width: 68px;
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11.5px;
+  background: var(--bg-elevated);
+  color: var(--text-main);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  outline: none;
+  -moz-appearance: textfield;
+}
+.port-inline-input::-webkit-outer-spin-button,
+.port-inline-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.port-inline-input:focus {
+  border-color: var(--accent);
+}
+.port-inline-input.port-active-inp {
+  border-color: rgba(34, 197, 94, 0.7);
+  color: #22c55e;
+  font-weight: 700;
+}
+.port-inline-input:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
 @media (max-width: 1260px) {
   .proxy-main-table th.col-actions {
-    width: 162px;
+    width: 48px;
   }
   .extra-inline-btns {
     display: none !important;
@@ -1533,6 +1565,34 @@ html, body {
 .status-right {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.footer-update-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 9px;
+  border-radius: 99px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent);
+  color: var(--text-main);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.footer-update-track {
+  width: 96px;
+  height: 6px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+.footer-update-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 99px;
+  transition: width 0.18s ease;
 }
 
 /* Modals */
