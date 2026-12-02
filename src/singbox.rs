@@ -14,6 +14,7 @@ use crate::config::{
     Protocol, ProxyProfile, RuleMatchType, XetunConfig,
 };
 use crate::load_balancer::SmartLoadBalancerManager;
+use crate::ring_log::RingLogStore;
 use crate::whitedns::WhiteDnsManager;
 
 #[cfg(not(target_os = "windows"))]
@@ -1344,6 +1345,7 @@ pub struct SingBoxProcess {
     pub last_error: Option<String>,
     pub core_logs: Arc<StdMutex<VecDeque<String>>>,
     log_tx: Option<broadcast::Sender<Value>>,
+    activity_store: Option<Arc<RingLogStore>>,
     whitedns: WhiteDnsManager,
     load_balancer: SmartLoadBalancerManager,
 }
@@ -1357,9 +1359,15 @@ impl SingBoxProcess {
             last_error: None,
             core_logs: Arc::new(StdMutex::new(VecDeque::with_capacity(250))),
             log_tx,
+            activity_store: None,
             whitedns: WhiteDnsManager::new(),
             load_balancer: SmartLoadBalancerManager::new(),
         }
+    }
+
+    pub fn with_activity_store(mut self, store: Arc<RingLogStore>) -> Self {
+        self.activity_store = Some(store);
+        self
     }
 
     pub fn core_logs_snapshot(&self) -> Vec<String> {
@@ -1536,12 +1544,18 @@ impl SingBoxProcess {
         self.child = Some(child);
         self.probe_only_active = probe_only;
 
+        let probe_cids: Arc<StdMutex<VecDeque<String>>> =
+            Arc::new(StdMutex::new(VecDeque::with_capacity(256)));
+
         let logs_ref1 = Arc::clone(&self.core_logs);
         let tx_ref1 = self.log_tx.clone();
+        let act_ref1 = self.activity_store.clone();
+        let pcid_ref1 = Arc::clone(&probe_cids);
         if let Some(out_pipe) = stdout {
             std::thread::spawn(move || {
                 let reader = BufReader::new(out_pipe);
                 for line in reader.lines().map_while(Result::ok) {
+                    detect_and_pulse_outbound(&line, &pcid_ref1, &act_ref1);
                     push_core_log(&logs_ref1, &tx_ref1, line);
                 }
             });
@@ -1549,10 +1563,13 @@ impl SingBoxProcess {
 
         let logs_ref2 = Arc::clone(&self.core_logs);
         let tx_ref2 = self.log_tx.clone();
+        let act_ref2 = self.activity_store.clone();
+        let pcid_ref2 = Arc::clone(&probe_cids);
         if let Some(err_pipe) = stderr {
             std::thread::spawn(move || {
                 let reader = BufReader::new(err_pipe);
                 for line in reader.lines().map_while(Result::ok) {
+                    detect_and_pulse_outbound(&line, &pcid_ref2, &act_ref2);
                     push_core_log(&logs_ref2, &tx_ref2, line);
                 }
             });
@@ -1575,6 +1592,68 @@ impl SingBoxProcess {
         }
 
         Ok(())
+    }
+}
+
+fn extract_singbox_conn_id(line: &str) -> Option<String> {
+    // Matches sing-box log prefix `INFO[0014] [3305664290 14ms] ...`
+    let after_level = line.find("] [")?;
+    let rest = &line[after_level + 3..];
+    let cid = rest.split_whitespace().next()?;
+    if cid.chars().all(|c| c.is_ascii_digit()) && !cid.is_empty() {
+        Some(cid.to_string())
+    } else {
+        None
+    }
+}
+
+fn detect_and_pulse_outbound(
+    line: &str,
+    probe_cids: &Arc<StdMutex<VecDeque<String>>>,
+    activity_store: &Option<Arc<RingLogStore>>,
+) {
+    let Some(store) = activity_store else {
+        return;
+    };
+
+    if line.contains("inbound/mixed[probe-in]") {
+        if let Some(cid) = extract_singbox_conn_id(line) {
+            let mut q = probe_cids.lock().unwrap();
+            if q.len() >= 256 {
+                q.pop_front();
+            }
+            q.push_back(cid);
+        }
+        return;
+    }
+
+    // Matches `outbound/<type>[<tag>]: outbound ...` and `endpoint/wireguard[<tag>]: outbound ...`
+    let marker = line
+        .find("outbound/")
+        .map(|p| p + 9)
+        .or_else(|| line.find("endpoint/").map(|p| p + 9));
+    if let Some(start_pos) = marker {
+        let rest = &line[start_pos..];
+        let Some(lb) = rest.find('[') else { return };
+        let after_lb = &rest[lb + 1..];
+        let Some(rb) = after_lb.find("]: ") else { return };
+        let raw_tag = &after_lb[..rb];
+        let msg = &after_lb[rb + 3..];
+        if !msg.starts_with("outbound ") {
+            return;
+        }
+        if raw_tag == "direct" || raw_tag == "reject" || raw_tag == "dns-out" || raw_tag.is_empty()
+        {
+            return;
+        }
+        if let Some(cid) = extract_singbox_conn_id(line) {
+            let is_probe = probe_cids.lock().unwrap().iter().any(|x| x == &cid);
+            if is_probe {
+                return;
+            }
+        }
+        let norm_tag = raw_tag.strip_suffix("-urltest").unwrap_or(raw_tag);
+        store.record_log_outbound_pulse(norm_tag.to_string());
     }
 }
 

@@ -170,7 +170,9 @@ fn main() {
             token: token.clone(),
             web_port: bound_port,
             config: Arc::new(RwLock::new(cfg)),
-            singbox: Arc::new(Mutex::new(SingBoxProcess::new(Some(state_tx.clone())))),
+            singbox: Arc::new(Mutex::new(
+                SingBoxProcess::new(Some(state_tx.clone())).with_activity_store(Arc::clone(&logs)),
+            )),
             clash_port,
             logs,
             latencies,

@@ -11,6 +11,7 @@ use tokio::sync::{broadcast, RwLock};
 use tokio_tungstenite::connect_async;
 
 pub const MAX_REQUEST_LOGS: usize = 1000;
+const ACTIVE_OUTBOUND_HOLD_MS: u64 = 3000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestLogEntry {
@@ -62,6 +63,7 @@ pub struct RingLogStore {
     seen_set: RwLock<HashSet<String>>,
     telemetry: RwLock<LiveTrafficTelemetry>,
     speed_tracker: RwLock<SpeedTracker>,
+    active_pulse: std::sync::Mutex<HashMap<String, (Instant, u64)>>,
     pub tx: broadcast::Sender<RequestLogEntry>,
     pub telemetry_tx: broadcast::Sender<LiveTrafficTelemetry>,
 }
@@ -80,9 +82,56 @@ impl RingLogStore {
                 prev_total_down: 0,
                 last_tick: None,
             }),
+            active_pulse: std::sync::Mutex::new(HashMap::new()),
             tx,
             telemetry_tx,
         }
+    }
+
+    fn compute_active_list(map: &mut HashMap<String, (Instant, u64)>, now: Instant) -> Vec<String> {
+        let hold = std::time::Duration::from_millis(ACTIVE_OUTBOUND_HOLD_MS);
+        map.retain(|_, (ts, _)| now.duration_since(*ts) <= hold);
+        if map.is_empty() {
+            return Vec::new();
+        }
+        let has_leaf_proxy = map.keys().any(|k| !k.starts_with("lb_"));
+        let mut pairs: Vec<(String, u64)> = map
+            .iter()
+            .filter(|(k, _)| !has_leaf_proxy || !k.starts_with("lb_"))
+            .map(|(k, (_, w))| (k.clone(), *w))
+            .collect();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        pairs.into_iter().map(|(k, _)| k).collect()
+    }
+
+    /// Instantly pulse an outbound tag directly from real-time `sing-box` logs
+    /// (catches fast <1s requests that close between Clash WebSocket snapshots!).
+    pub fn record_log_outbound_pulse(&self, tag: String) {
+        let now = Instant::now();
+        let next_active = {
+            let mut map = self.active_pulse.lock().unwrap();
+            let prev_w = map.get(&tag).map(|(_, w)| *w).unwrap_or(0);
+            map.insert(tag, (now, prev_w.max(1)));
+            Self::compute_active_list(&mut map, now)
+        };
+        if let Ok(mut tel) = self.telemetry.try_write() {
+            if tel.active_outbounds != next_active {
+                tel.active_outbounds = next_active;
+                let _ = self.telemetry_tx.send(tel.clone());
+            }
+        }
+    }
+
+    pub fn merge_and_prune_active_outbounds(
+        &self,
+        deltas: HashMap<String, u64>,
+        now: Instant,
+    ) -> Vec<String> {
+        let mut map = self.active_pulse.lock().unwrap();
+        for (tag, weight) in deltas {
+            map.insert(tag, (now, weight));
+        }
+        Self::compute_active_list(&mut map, now)
     }
 
     pub async fn update_frame_telemetry(
@@ -171,6 +220,7 @@ impl RingLogStore {
                 notify = Some(tel.clone());
             }
         }
+        self.active_pulse.lock().unwrap().clear();
         let mut st = self.speed_tracker.write().await;
         st.last_tick = None;
         if let Some(snap) = notify {
@@ -239,7 +289,6 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
             match connect_async(&ws_url).await {
                 Ok((mut ws_stream, _)) => {
                     let mut prev_conn_bytes: HashMap<String, (u64, u64)> = HashMap::new();
-                    let mut last_active_at: HashMap<String, (Instant, u64)> = HashMap::new();
                     let mut initialized = false;
 
                     while let Some(msg_res) = ws_stream.next().await {
@@ -258,15 +307,12 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
                                 let now = Instant::now();
 
                                 let mut real_conn_cnt = 0usize;
-                                let mut active_outbounds: Vec<String> = Vec::new();
                                 let mut outbound_up_dn: HashMap<String, (u64, u64)> = HashMap::new();
+                                let mut outbound_deltas: HashMap<String, u64> = HashMap::new();
 
                                 if let Some(conns) = conns_opt {
                                     let mut next_conn_bytes: HashMap<String, (u64, u64)> =
                                         HashMap::with_capacity(conns.len());
-                                    let mut outbound_deltas: HashMap<String, u64> = HashMap::new();
-
-                                    let mut open_proxy_outbounds: HashSet<String> = HashSet::new();
 
                                     for c in conns {
                                         let Some(cid) = c["id"].as_str() else {
@@ -312,29 +358,24 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
                                         };
                                         let delta = d_up + d_dn;
 
-                                        if let Some(chains) = c["chains"].as_array() {
-                                            let mut seen_tags: HashSet<String> = HashSet::new();
-                                            for out_val in chains {
-                                                if let Some(raw_tag) = out_val.as_str() {
-                                                    if raw_tag == "direct"
-                                                        || raw_tag == "reject"
-                                                        || raw_tag == "dns-out"
-                                                    {
-                                                        continue;
-                                                    }
-                                                    // Normalize urltest helper tag `lb_xxx-urltest` -> `lb_xxx`
-                                                    let norm_tag = raw_tag
-                                                        .strip_suffix("-urltest")
-                                                        .unwrap_or(raw_tag)
-                                                        .to_string();
-                                                    if !seen_tags.insert(norm_tag.clone()) {
-                                                        continue;
-                                                    }
-                                                    // Track ANY open proxied connection so Auto-Switch
-                                                    // icon color stays solidly lit while apps are connected!
-                                                    open_proxy_outbounds.insert(norm_tag.clone());
-
-                                                    if delta > 0 || (initialized && is_new_conn) {
+                                        if delta > 0 || (initialized && is_new_conn) {
+                                            if let Some(chains) = c["chains"].as_array() {
+                                                let mut seen_tags: HashSet<String> = HashSet::new();
+                                                for out_val in chains {
+                                                    if let Some(raw_tag) = out_val.as_str() {
+                                                        if raw_tag == "direct"
+                                                            || raw_tag == "reject"
+                                                            || raw_tag == "dns-out"
+                                                        {
+                                                            continue;
+                                                        }
+                                                        let norm_tag = raw_tag
+                                                            .strip_suffix("-urltest")
+                                                            .unwrap_or(raw_tag)
+                                                            .to_string();
+                                                        if !seen_tags.insert(norm_tag.clone()) {
+                                                            continue;
+                                                        }
                                                         *outbound_deltas
                                                             .entry(norm_tag.clone())
                                                             .or_insert(0) += delta.max(1);
@@ -353,47 +394,14 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
 
                                     prev_conn_bytes = next_conn_bytes;
                                     initialized = true;
-
-                                    for tag in open_proxy_outbounds {
-                                        let w = outbound_deltas.get(&tag).copied().unwrap_or(1);
-                                        last_active_at.insert(tag, (now, w));
-                                    }
-                                    for (tag, weight) in outbound_deltas {
-                                        last_active_at.insert(tag, (now, weight));
-                                    }
-                                    // Smooth 5s hold after transfer/close so Split-Cube right-half stays
-                                    // solidly lit while browsing and cleanly returns to Grey once idle!
-                                    let hold = std::time::Duration::from_millis(5000);
-                                    last_active_at.retain(|_, (ts, _)| now.duration_since(*ts) <= hold);
-
-                                    if !last_active_at.is_empty() {
-                                        let has_leaf_proxy = last_active_at
-                                            .keys()
-                                            .any(|k| !k.starts_with("lb_"));
-                                        let mut pairs: Vec<(String, u64)> = last_active_at
-                                            .iter()
-                                            .filter(|(k, _)| !has_leaf_proxy || !k.starts_with("lb_"))
-                                            .map(|(k, (_, w))| (k.clone(), *w))
-                                            .collect();
-                                        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                                        active_outbounds =
-                                            pairs.into_iter().map(|(k, _)| k).collect();
-                                    }
                                 } else {
                                     prev_conn_bytes.clear();
-                                    let hold = std::time::Duration::from_millis(3500);
-                                    last_active_at.retain(|_, (ts, _)| now.duration_since(*ts) <= hold);
-                                    if !last_active_at.is_empty() {
-                                        let mut pairs: Vec<(String, u64)> = last_active_at
-                                            .iter()
-                                            .map(|(k, (_, w))| (k.clone(), *w))
-                                            .collect();
-                                        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                                        active_outbounds =
-                                            pairs.into_iter().map(|(k, _)| k).collect();
-                                    }
                                     initialized = true;
                                 }
+
+                                // Strictly 3.0s hold after real data transfer or new outbound connection!
+                                let active_outbounds =
+                                    store.merge_and_prune_active_outbounds(outbound_deltas, now);
 
                                 store
                                     .update_frame_telemetry(
