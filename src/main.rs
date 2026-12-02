@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 mod config;
 mod desktop_shortcut;
 mod load_balancer;
@@ -89,6 +91,8 @@ pub fn open_or_focus_ui_process(
             webview_ui::focus_existing_xetun_window();
             return;
         }
+        #[cfg(not(unix))]
+        let _ = existing_pid;
     }
 
     if let Ok(exe) = std::env::current_exe() {
@@ -259,9 +263,18 @@ fn main() {
             });
         }
 
+        #[cfg(unix)]
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                 .expect("SIGTERM listener");
+
+        #[cfg(unix)]
+        let wait_term = async {
+            sigterm.recv().await;
+        };
+        #[cfg(not(unix))]
+        let wait_term = std::future::pending::<()>();
+        tokio::pin!(wait_term);
 
         loop {
             tokio::select! {
@@ -334,7 +347,7 @@ fn main() {
                     }
                 }
                 _ = tokio::signal::ctrl_c() => break,
-                _ = sigterm.recv() => break,
+                _ = &mut wait_term => break,
             }
         }
 
@@ -350,6 +363,14 @@ fn main() {
                     nix::unistd::Pid::from_raw(ui_pid as i32),
                     nix::sys::signal::Signal::SIGTERM,
                 );
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &ui_pid.to_string(), "/F"])
+                    .creation_flags(0x0800_0000)
+                    .output();
             }
         }
         apply_system_proxy(false, 10808);

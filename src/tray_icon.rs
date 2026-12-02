@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 use ksni::{menu::*, Icon, Tray, TrayService};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -287,7 +288,7 @@ fn sample_right_half_rgb(rgb_list: &[(f32, f32, f32)], ny: f32) -> (f32, f32, f3
 /// Renders the iconic 3D Isometric Split-Cube hexagon (64x64 ARGB, 2x2 supersampled anti-aliasing).
 /// - Left Half (`x <= -gap`): fixed mode shade (Grey / Deep Green / Deep Red) with 3D top-left & front-left facets.
 /// - Right Half (`x >= +gap`): single or multi-color active proxy shade with 3D top-right & front-right facets.
-pub fn render_split_cube_icon(left_hex: &str, right_colors: &[String]) -> Icon {
+pub fn render_split_cube_argb(left_hex: &str, right_colors: &[String]) -> (i32, i32, Vec<u8>) {
     let size = 64i32;
     let mut data = vec![0u8; (size * size * 4) as usize];
     let left_rgb = parse_hex_rgb(left_hex);
@@ -365,18 +366,117 @@ pub fn render_split_cube_icon(left_hex: &str, right_colors: &[String]) -> Icon {
         }
     }
 
+    (size, size, data)
+}
+
+/// Renders the 3D Isometric Split-Cube hexagon as RGBA (used for Window Icons and Windows Tray Icon).
+pub fn render_split_cube_rgba(left_hex: &str, right_colors: &[String]) -> (u32, u32, Vec<u8>) {
+    let (w, h, argb) = render_split_cube_argb(left_hex, right_colors);
+    let mut rgba = vec![0u8; argb.len()];
+    for chunk in argb.chunks_exact(4).enumerate() {
+        let (i, px) = chunk;
+        let base = i * 4;
+        rgba[base] = px[1];     // R
+        rgba[base + 1] = px[2]; // G
+        rgba[base + 2] = px[3]; // B
+        rgba[base + 3] = px[0]; // A
+    }
+    (w as u32, h as u32, rgba)
+}
+
+#[cfg(target_os = "linux")]
+pub fn render_split_cube_icon(left_hex: &str, right_colors: &[String]) -> Icon {
+    let (width, height, data) = render_split_cube_argb(left_hex, right_colors);
     Icon {
-        width: size,
-        height: size,
+        width,
+        height,
         data,
     }
 }
 
+fn build_tooltip_parts(snap: &TraySnapshot) -> (String, String) {
+    let title = match snap.mode {
+        OperatingMode::Direct => "Xetun · Off".to_string(),
+        OperatingMode::ProxyOnly => "Xetun · Proxy Ports".to_string(),
+        OperatingMode::AutoSwitch => {
+            if snap.auto_switch_tun {
+                "Xetun · Auto-Switch (TUN)".to_string()
+            } else {
+                "Xetun · Auto-Switch (Proxy)".to_string()
+            }
+        }
+        OperatingMode::Fixed => format!("Xetun · Tunnel ({})", snap.active_proxy_name),
+    };
+
+    let mut lines: Vec<String> = Vec::new();
+
+    match snap.mode {
+        OperatingMode::Direct => {
+            lines.push("Status: Completely Off".to_string());
+        }
+        OperatingMode::ProxyOnly => {
+            lines.push(format!(
+                "Mixed: 127.0.0.1:{} · Dedicated Ports: {}",
+                snap.mixed_port, snap.dedicated_ports_count
+            ));
+            lines.push(format!("Mixed Target: {}", snap.active_proxy_name));
+        }
+        OperatingMode::AutoSwitch => {
+            let lb_info = if snap.total_lbs_count > 0 {
+                format!(" · {} LB Group(s)", snap.total_lbs_count)
+            } else {
+                String::new()
+            };
+            lines.push(format!("Rules: {} active{lb_info}", snap.enabled_rules_count));
+            if !snap.active_flow_names.is_empty() {
+                lines.push(format!("Live Flow: {}", snap.active_flow_names.join(" + ")));
+            }
+        }
+        OperatingMode::Fixed => {
+            let ping_str = snap
+                .active_ping_ms
+                .map(|ms| format!(" · {ms} ms"))
+                .unwrap_or_default();
+            let proto_str = if !snap.active_proxy_proto.is_empty() {
+                format!(" ({})", snap.active_proxy_proto)
+            } else {
+                String::new()
+            };
+            lines.push(format!("Node: {}{proto_str}{ping_str}", snap.active_proxy_name));
+        }
+    }
+
+    if snap.mode != OperatingMode::Direct {
+        lines.push(format!(
+            "Speed: ↓ {}/s  ·  ↑ {}/s",
+            format_bytes(snap.telemetry.down_bytes_per_sec),
+            format_bytes(snap.telemetry.up_bytes_per_sec)
+        ));
+        lines.push(format!(
+            "Session: ↓ {}  ·  ↑ {}",
+            format_bytes(snap.telemetry.total_download),
+            format_bytes(snap.telemetry.total_upload)
+        ));
+        lines.push(format!(
+            "Active: {} conns  ·  Mixed 127.0.0.1:{}",
+            snap.telemetry.active_connections, snap.mixed_port
+        ));
+    }
+
+    if let Some(err) = &snap.last_error {
+        lines.push(format!("⚠ {err}"));
+    }
+
+    (title, lines.join("\n"))
+}
+
+#[cfg(target_os = "linux")]
 struct XetunTray {
     snapshot: Arc<Mutex<TraySnapshot>>,
     tx: mpsc::UnboundedSender<TrayAction>,
 }
 
+#[cfg(target_os = "linux")]
 impl Tray for XetunTray {
     fn id(&self) -> String {
         "xetun-proxy".to_string()
@@ -393,81 +493,10 @@ impl Tray for XetunTray {
 
     fn tool_tip(&self) -> ksni::ToolTip {
         let snap = self.snapshot.lock().unwrap();
-        let title = match snap.mode {
-            OperatingMode::Direct => "Xetun · Off".to_string(),
-            OperatingMode::ProxyOnly => "Xetun · Proxy Ports".to_string(),
-            OperatingMode::AutoSwitch => {
-                if snap.auto_switch_tun {
-                    "Xetun · Auto-Switch (TUN)".to_string()
-                } else {
-                    "Xetun · Auto-Switch (Proxy)".to_string()
-                }
-            }
-            OperatingMode::Fixed => format!("Xetun · Tunnel ({})", snap.active_proxy_name),
-        };
-
-        let mut lines: Vec<String> = Vec::new();
-
-        match snap.mode {
-            OperatingMode::Direct => {
-                lines.push("Status: Completely Off".to_string());
-            }
-            OperatingMode::ProxyOnly => {
-                lines.push(format!(
-                    "Mixed: 127.0.0.1:{} · Dedicated Ports: {}",
-                    snap.mixed_port, snap.dedicated_ports_count
-                ));
-                lines.push(format!("Mixed Target: {}", snap.active_proxy_name));
-            }
-            OperatingMode::AutoSwitch => {
-                let lb_info = if snap.total_lbs_count > 0 {
-                    format!(" · {} LB Group(s)", snap.total_lbs_count)
-                } else {
-                    String::new()
-                };
-                lines.push(format!("Rules: {} active{lb_info}", snap.enabled_rules_count));
-                if !snap.active_flow_names.is_empty() {
-                    lines.push(format!("Live Flow: {}", snap.active_flow_names.join(" + ")));
-                }
-            }
-            OperatingMode::Fixed => {
-                let ping_str = snap
-                    .active_ping_ms
-                    .map(|ms| format!(" · {ms} ms"))
-                    .unwrap_or_default();
-                let proto_str = if !snap.active_proxy_proto.is_empty() {
-                    format!(" ({})", snap.active_proxy_proto)
-                } else {
-                    String::new()
-                };
-                lines.push(format!("Node: {}{proto_str}{ping_str}", snap.active_proxy_name));
-            }
-        }
-
-        if snap.mode != OperatingMode::Direct {
-            lines.push(format!(
-                "Speed: ↓ {}/s  ·  ↑ {}/s",
-                format_bytes(snap.telemetry.down_bytes_per_sec),
-                format_bytes(snap.telemetry.up_bytes_per_sec)
-            ));
-            lines.push(format!(
-                "Session: ↓ {}  ·  ↑ {}",
-                format_bytes(snap.telemetry.total_download),
-                format_bytes(snap.telemetry.total_upload)
-            ));
-            lines.push(format!(
-                "Active: {} conns  ·  Mixed 127.0.0.1:{}",
-                snap.telemetry.active_connections, snap.mixed_port
-            ));
-        }
-
-        if let Some(err) = &snap.last_error {
-            lines.push(format!("⚠ {err}"));
-        }
-
+        let (title, description) = build_tooltip_parts(&snap);
         ksni::ToolTip {
             title,
-            description: lines.join("\n"),
+            description,
             icon_name: String::new(),
             icon_pixmap: Vec::new(),
         }
@@ -648,12 +677,14 @@ struct DbusPushGuard {
     prev_had_speed: bool,
 }
 
+#[cfg(target_os = "linux")]
 pub struct TrayController {
     snapshot: Arc<Mutex<TraySnapshot>>,
     guard: Mutex<DbusPushGuard>,
     handle: ksni::Handle<XetunTray>,
 }
 
+#[cfg(target_os = "linux")]
 impl TrayController {
     pub fn spawn(
         initial: TraySnapshot,
@@ -726,37 +757,267 @@ impl TrayController {
     }
 }
 
+#[cfg(target_os = "windows")]
+enum WinTrayEvent {
+    Update(TraySnapshot),
+    Icon(tray_icon::TrayIconEvent),
+    Menu(tray_icon::menu::MenuEvent),
+}
+
+#[cfg(target_os = "windows")]
+pub struct TrayController {
+    guard: Mutex<DbusPushGuard>,
+    proxy: tao::event_loop::EventLoopProxy<WinTrayEvent>,
+}
+
+#[cfg(target_os = "windows")]
+impl TrayController {
+    pub fn spawn(
+        initial: TraySnapshot,
+        tx: mpsc::UnboundedSender<TrayAction>,
+    ) -> Result<Self, String> {
+        use tao::event::{Event, StartCause};
+        use tao::event_loop::{ControlFlow, EventLoopBuilder};
+        use tao::platform::windows::EventLoopBuilderExtWindows;
+        use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+        use tray_icon::{Icon as WinIcon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+        let guard = Mutex::new(DbusPushGuard {
+            left_color: initial.left_color.clone(),
+            right_colors: initial.right_colors.clone(),
+            mode: initial.mode.clone(),
+            active_proxy_id: initial.active_proxy_id.clone(),
+            last_error: initial.last_error.clone(),
+            menu_sig: (initial.total_lbs_count, initial.total_configs_count),
+            last_push: Instant::now(),
+            prev_had_speed: false,
+        });
+
+        let (proxy_tx, proxy_rx) = std::sync::mpsc::sync_channel(1);
+
+        std::thread::spawn(move || {
+            let event_loop = EventLoopBuilder::<WinTrayEvent>::with_user_event()
+                .with_any_thread(true)
+                .build();
+            let proxy = event_loop.create_proxy();
+
+            let icon_proxy = proxy.clone();
+            TrayIconEvent::set_event_handler(Some(move |ev| {
+                let _ = icon_proxy.send_event(WinTrayEvent::Icon(ev));
+            }));
+            let menu_proxy = proxy.clone();
+            MenuEvent::set_event_handler(Some(move |ev| {
+                let _ = menu_proxy.send_event(WinTrayEvent::Menu(ev));
+            }));
+
+            let item_status = MenuItem::with_id("status", "Xetun", false, None);
+            let item_off = CheckMenuItem::with_id("mode_off", "Off", true, initial.mode == OperatingMode::Direct, None);
+            let item_proxy = CheckMenuItem::with_id(
+                "mode_proxy",
+                format!("Proxy Ports (:{} · {} custom)", initial.mixed_port, initial.dedicated_ports_count),
+                true,
+                initial.mode == OperatingMode::ProxyOnly,
+                None,
+            );
+            let item_auto = CheckMenuItem::with_id(
+                "mode_auto",
+                if initial.auto_switch_tun { "Auto-Switch (TUN)" } else { "Auto-Switch" },
+                true,
+                initial.mode == OperatingMode::AutoSwitch,
+                None,
+            );
+            let item_tunnel = CheckMenuItem::with_id(
+                "mode_tunnel",
+                format!("Tunnel ({})", initial.tunnel_target_label),
+                initial.can_enable_tunnel,
+                initial.mode == OperatingMode::Fixed,
+                None,
+            );
+            let item_open = MenuItem::with_id("open_ui", "Open Xetun", true, None);
+            let item_quit = MenuItem::with_id("quit", "Quit Xetun", true, None);
+
+            let menu = Menu::new();
+            let _ = menu.append(&item_status);
+            let _ = menu.append(&PredefinedMenuItem::separator());
+            let _ = menu.append(&item_off);
+            let _ = menu.append(&item_proxy);
+            let _ = menu.append(&item_auto);
+            let _ = menu.append(&item_tunnel);
+            let _ = menu.append(&PredefinedMenuItem::separator());
+            let _ = menu.append(&item_open);
+            let _ = menu.append(&item_quit);
+
+            let (w, h, rgba) = render_split_cube_rgba(&initial.left_color, &initial.right_colors);
+            let init_icon = WinIcon::from_rgba(rgba, w, h).ok();
+            let (title, desc) = build_tooltip_parts(&initial);
+            let tip = format!("{title}\n{desc}");
+            let tip_trunc: String = tip.chars().take(125).collect();
+            item_status.set_text(&title);
+
+            let mut tb = TrayIconBuilder::new()
+                .with_menu(Box::new(menu))
+                .with_tooltip(&tip_trunc)
+                .with_menu_on_left_click(false);
+            if let Some(ic) = init_icon {
+                tb = tb.with_icon(ic);
+            }
+            let tray_res = tb.build();
+            let _ = proxy_tx.send(tray_res.as_ref().map(|_| proxy.clone()).map_err(|e| format!("{e}")));
+            let Ok(tray) = tray_res else {
+                return;
+            };
+
+            event_loop.run(move |event, _, control_flow| {
+                *control_flow = ControlFlow::Wait;
+                match event {
+                    Event::NewEvents(StartCause::Init) => {}
+                    Event::UserEvent(WinTrayEvent::Update(snap)) => {
+                        let (w, h, rgba) = render_split_cube_rgba(&snap.left_color, &snap.right_colors);
+                        if let Ok(ic) = WinIcon::from_rgba(rgba, w, h) {
+                            let _ = tray.set_icon(Some(ic));
+                        }
+                        let (title, desc) = build_tooltip_parts(&snap);
+                        let tip = format!("{title}\n{desc}");
+                        let tip_trunc: String = tip.chars().take(125).collect();
+                        let _ = tray.set_tooltip(Some(tip_trunc));
+                        item_status.set_text(&title);
+                        item_off.set_checked(snap.mode == OperatingMode::Direct);
+                        item_proxy.set_checked(snap.mode == OperatingMode::ProxyOnly);
+                        item_proxy.set_text(format!(
+                            "Proxy Ports (:{} · {} custom)",
+                            snap.mixed_port, snap.dedicated_ports_count
+                        ));
+                        item_auto.set_checked(snap.mode == OperatingMode::AutoSwitch);
+                        item_auto.set_text(if snap.auto_switch_tun {
+                            "Auto-Switch (TUN)"
+                        } else {
+                            "Auto-Switch"
+                        });
+                        item_tunnel.set_checked(snap.mode == OperatingMode::Fixed);
+                        item_tunnel.set_enabled(snap.can_enable_tunnel);
+                        item_tunnel.set_text(format!("Tunnel ({})", snap.tunnel_target_label));
+                    }
+                    Event::UserEvent(WinTrayEvent::Icon(TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    })) => {
+                        let _ = tx.send(TrayAction::OpenUi);
+                    }
+                    Event::UserEvent(WinTrayEvent::Menu(ev)) => match ev.id.0.as_str() {
+                        "mode_off" => {
+                            let _ = tx.send(TrayAction::SetModeDirect);
+                        }
+                        "mode_proxy" => {
+                            let _ = tx.send(TrayAction::SetModeProxyOnly);
+                        }
+                        "mode_auto" => {
+                            let _ = tx.send(TrayAction::SetModeAutoSwitch);
+                        }
+                        "mode_tunnel" => {
+                            let _ = tx.send(TrayAction::SetModeTunnel);
+                        }
+                        "open_ui" => {
+                            let _ = tx.send(TrayAction::OpenUi);
+                        }
+                        "quit" => {
+                            let _ = tx.send(TrayAction::Quit);
+                            *control_flow = ControlFlow::Exit;
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            });
+        });
+
+        let proxy = proxy_rx
+            .recv()
+            .map_err(|e| format!("Tray thread failed: {e}"))??;
+        Ok(Self { guard, proxy })
+    }
+
+    pub fn update(&self, next: TraySnapshot) {
+        let should_push = {
+            let mut g = self.guard.lock().unwrap();
+            let menu_sig = (next.total_lbs_count, next.total_configs_count);
+            let visual_or_state_changed = g.left_color != next.left_color
+                || g.right_colors != next.right_colors
+                || g.mode != next.mode
+                || g.active_proxy_id != next.active_proxy_id
+                || g.last_error != next.last_error
+                || g.menu_sig != menu_sig;
+            let has_speed =
+                next.telemetry.up_bytes_per_sec > 0 || next.telemetry.down_bytes_per_sec > 0;
+            let tooltip_due =
+                (has_speed || g.prev_had_speed) && g.last_push.elapsed() >= Duration::from_secs(3);
+
+            if visual_or_state_changed || tooltip_due {
+                g.left_color = next.left_color.clone();
+                g.right_colors = next.right_colors.clone();
+                g.mode = next.mode.clone();
+                g.active_proxy_id = next.active_proxy_id.clone();
+                g.last_error = next.last_error.clone();
+                g.menu_sig = menu_sig;
+                g.last_push = Instant::now();
+                g.prev_had_speed = has_speed;
+                true
+            } else {
+                false
+            }
+        };
+
+        if should_push {
+            let _ = self.proxy.send_event(WinTrayEvent::Update(next));
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub struct TrayController;
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+impl TrayController {
+    pub fn spawn(
+        _initial: TraySnapshot,
+        _tx: mpsc::UnboundedSender<TrayAction>,
+    ) -> Result<Self, String> {
+        Ok(Self)
+    }
+    pub fn update(&self, _next: TraySnapshot) {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn renders_split_cube_with_center_gap_and_dynamic_right_colors() {
-        let icon = render_split_cube_icon(
+        let (width, height, data) = render_split_cube_argb(
             CUBE_RED_LEFT,
             &["#2563eb".to_string(), "#0ee868".to_string()],
         );
-        assert_eq!(icon.width, 64);
-        assert_eq!(icon.height, 64);
-        assert_eq!(icon.data.len(), 64 * 64 * 4);
+        assert_eq!(width, 64);
+        assert_eq!(height, 64);
+        assert_eq!(data.len(), 64 * 64 * 4);
 
         // Center vertical split gap at x=32, y=32 must be completely transparent
         let idx_gap = ((32 * 64 + 32) * 4) as usize;
-        assert_eq!(icon.data[idx_gap], 0);
+        assert_eq!(data[idx_gap], 0);
 
         // Left half pixel (x=18, y=36) must be opaque reddish (R > B)
         let idx_left = ((36 * 64 + 18) * 4) as usize;
-        assert_eq!(icon.data[idx_left], 255);
-        assert!(icon.data[idx_left + 1] > icon.data[idx_left + 3]);
+        assert_eq!(data[idx_left], 255);
+        assert!(data[idx_left + 1] > data[idx_left + 3]);
 
         // Upper-right half pixel (x=44, y=22) must be opaque blueish (#2563eb -> B > G)
         let idx_right_top = ((22 * 64 + 44) * 4) as usize;
-        assert_eq!(icon.data[idx_right_top], 255);
-        assert!(icon.data[idx_right_top + 3] > icon.data[idx_right_top + 1]);
+        assert_eq!(data[idx_right_top], 255);
+        assert!(data[idx_right_top + 3] > data[idx_right_top + 1]);
 
         // Lower-right half pixel (x=44, y=44) must be opaque greenish (#0ee868 -> G > R)
         let idx_right_bot = ((44 * 64 + 44) * 4) as usize;
-        assert_eq!(icon.data[idx_right_bot], 255);
-        assert!(icon.data[idx_right_bot + 2] > icon.data[idx_right_bot + 1]);
+        assert_eq!(data[idx_right_bot], 255);
+        assert!(data[idx_right_bot + 2] > data[idx_right_bot + 1]);
     }
 }

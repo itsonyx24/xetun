@@ -1,22 +1,25 @@
-name: Release Xetun Binaries
+name: Release Xetun (Linux + Windows)
 
 on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
   build-linux:
-    name: Build Linux x86_64 Release
-    runs-on: ubuntu-24.04
+    name: Build Linux x86_64 (.deb + Portable)
+    # Build on Ubuntu 22.04 (glibc 2.35) so the binary runs on Ubuntu 22.04/24.04,
+    # Linux Mint 21/22, Debian 12, Pop!_OS, Fedora, and Arch/Manjaro.
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install system dependencies
+      - name: Install system build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -26,21 +29,248 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             libsoup-3.0-dev \
-            libjavascriptcoregtk-4.1-dev
+            libjavascriptcoregtk-4.1-dev \
+            dpkg
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build optimized release binary
+      - name: Build optimized Linux release binary
         run: |
           cargo build --release --locked
-          cp target/release/xetun xetun-linux-x86_64
-          gzip -9 -c target/release/xetun > xetun-linux-x86_64.gz
+          mkdir -p dist-linux
+          cp target/release/xetun dist-linux/xetun-linux-x86_64
+          gzip -9 -c target/release/xetun > dist-linux/xetun-linux-x86_64.gz
+
+      - name: Package .deb for Ubuntu / Linux Mint / Debian
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          PKG_DIR="pkg_deb/xetun_${VERSION}_amd64"
+          mkdir -p "${PKG_DIR}/DEBIAN" \
+                   "${PKG_DIR}/usr/bin" \
+                   "${PKG_DIR}/usr/share/applications" \
+                   "${PKG_DIR}/usr/share/icons/hicolor/scalable/apps"
+
+          install -m 0755 target/release/xetun "${PKG_DIR}/usr/bin/xetun"
+
+          cat > "${PKG_DIR}/usr/share/icons/hicolor/scalable/apps/xetun.svg" <<'EOF'
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+            <defs>
+              <linearGradient id="lt" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#10b956"/><stop offset="100%" stop-color="#068a40"/>
+              </linearGradient>
+              <linearGradient id="lf" x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#057a37"/><stop offset="100%" stop-color="#035c28"/>
+              </linearGradient>
+              <linearGradient id="rt" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#38ff8c"/><stop offset="100%" stop-color="#0ee868"/>
+              </linearGradient>
+              <linearGradient id="rf" x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#0cd45e"/><stop offset="100%" stop-color="#07a448"/>
+              </linearGradient>
+            </defs>
+            <path d="M 59 14 L 18 37 Q 14 39.5 14 44 L 59 65 Z" fill="url(#lt)"/>
+            <path d="M 14 44 L 59 65 L 59 114 L 18 91 Q 14 88.5 14 84 Z" fill="url(#lf)"/>
+            <path d="M 69 14 L 110 37 Q 114 39.5 114 44 L 69 65 Z" fill="url(#rt)"/>
+            <path d="M 114 44 L 114 84 Q 114 88.5 110 91 L 69 114 L 69 65 Z" fill="url(#rf)"/>
+          </svg>
+          EOF
+
+          cat > "${PKG_DIR}/usr/share/applications/xetun.desktop" <<'EOF'
+          [Desktop Entry]
+          Version=1.0
+          Type=Application
+          Name=Xetun
+          GenericName=Proxy & Smart Traffic Router
+          Comment=Multi-protocol proxy manager, load balancer, and per-app traffic router
+          Exec=/usr/bin/xetun
+          Icon=xetun
+          Terminal=false
+          Categories=Network;Utility;
+          StartupWMClass=xetun
+          EOF
+
+          cat > "${PKG_DIR}/DEBIAN/control" <<EOF
+          Package: xetun
+          Version: ${VERSION}
+          Section: net
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Xetun Contributors <https://github.com/hash-249/xetun>
+          Depends: libgtk-3-0, libwebkit2gtk-4.1-0, libsoup-3.0-0, libayatana-appindicator3-1 | libappindicator3-1, policykit-1 | pkexec
+          Homepage: https://github.com/hash-249/xetun
+          Description: Multi-protocol proxy manager & smart traffic router
+           Lightweight Rust desktop proxy manager powered by sing-box and WhiteDNS,
+           with per-app Auto-Switch routing, Load Balancers, and Dedicated Local Ports.
+          EOF
+
+          dpkg-deb --build --root-owner-group "${PKG_DIR}" "dist-linux/xetun_${VERSION}_amd64.deb"
+          ls -lh dist-linux/
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist-linux/*
+
+  build-windows:
+    name: Build Windows 10/11 x64 (Installer + Portable)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Fetch & compress Windows runtime engines (sing-box, wintun, masterdns)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $headers = @{ "User-Agent" = "Xetun-CI"; "Accept" = "application/vnd.github+json" }
+          if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)" }
+
+          function Compress-Gzip($srcPath, $dstPath) {
+            $inStream = [System.IO.File]::OpenRead($srcPath)
+            $outStream = [System.IO.File]::Create($dstPath)
+            $gzStream = New-Object System.IO.Compression.GZipStream($outStream, [System.IO.Compression.CompressionLevel]::Optimal)
+            $inStream.CopyTo($gzStream)
+            $gzStream.Dispose()
+            $outStream.Dispose()
+            $inStream.Dispose()
+          }
+
+          New-Item -ItemType Directory -Force -Path "tmp_win_engines" | Out-Null
+
+          $bundledDir = (Resolve-Path "bundled").Path
+
+          # 1. sing-box Windows amd64
+          $sbRel = Invoke-RestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases/latest" -Headers $headers
+          $sbAsset = $sbRel.assets | Where-Object { $_.name -match '^sing-box-.*-windows-amd64\.zip$' } | Select-Object -First 1
+          if (-not $sbAsset) { throw "Could not locate sing-box windows-amd64.zip asset" }
+          Write-Host "Downloading $($sbAsset.name)..."
+          Invoke-WebRequest -Uri $sbAsset.browser_download_url -OutFile "tmp_win_engines\sing-box.zip"
+          Expand-Archive -Path "tmp_win_engines\sing-box.zip" -DestinationPath "tmp_win_engines\sb" -Force
+          $sbExe = Get-ChildItem -Path "tmp_win_engines\sb" -Recurse -Filter "sing-box.exe" | Select-Object -First 1
+          if (-not $sbExe) { throw "sing-box.exe not found inside archive" }
+          Compress-Gzip $sbExe.FullName (Join-Path $bundledDir "sing-box-windows.exe.gz")
+
+          # 2. Wintun DLL (for native Windows 10/11 TUN mode)
+          Write-Host "Downloading wintun-0.14.1.zip..."
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile "tmp_win_engines\wintun.zip"
+          Expand-Archive -Path "tmp_win_engines\wintun.zip" -DestinationPath "tmp_win_engines\wintun" -Force
+          $wtDll = "tmp_win_engines\wintun\wintun\bin\amd64\wintun.dll"
+          if (-not (Test-Path $wtDll)) { throw "wintun.dll not found" }
+          Compress-Gzip (Resolve-Path $wtDll).Path (Join-Path $bundledDir "wintun.dll.gz")
+
+          # 3. MasterDnsVPN Windows AMD64 client
+          $mdRel = Invoke-RestMethod -Uri "https://api.github.com/repos/masterking32/MasterDnsVPN/releases/latest" -Headers $headers
+          $mdAsset = $mdRel.assets | Where-Object { $_.name -match 'Client.*Windows.*AMD64.*\.zip$' } | Select-Object -First 1
+          if (-not $mdAsset) { throw "Could not locate MasterDnsVPN Windows AMD64 client asset" }
+          Write-Host "Downloading $($mdAsset.name)..."
+          Invoke-WebRequest -Uri $mdAsset.browser_download_url -OutFile "tmp_win_engines\masterdns.zip"
+          Expand-Archive -Path "tmp_win_engines\masterdns.zip" -DestinationPath "tmp_win_engines\md" -Force
+          $mdExe = Get-ChildItem -Path "tmp_win_engines\md" -Recurse -Filter "*.exe" | Select-Object -First 1
+          if (-not $mdExe) { throw "MasterDNS client .exe not found inside archive" }
+          Compress-Gzip $mdExe.FullName (Join-Path $bundledDir "masterdns-client-windows.exe.gz")
+
+          Get-ChildItem bundled\*.gz | Format-Table Name, Length
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build optimized Windows release binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release --locked
+          New-Item -ItemType Directory -Force -Path "dist-windows" | Out-Null
+          Copy-Item "target\release\xetun.exe" "dist-windows\xetun-windows-x64.exe"
+
+          $distDir = (Resolve-Path "dist-windows").Path
+          $inStream = [System.IO.File]::OpenRead((Resolve-Path "target\release\xetun.exe").Path)
+          $outStream = [System.IO.File]::Create((Join-Path $distDir "xetun-windows-x64.exe.gz"))
+          $gzStream = New-Object System.IO.Compression.GZipStream($outStream, [System.IO.Compression.CompressionLevel]::Optimal)
+          $inStream.CopyTo($gzStream)
+          $gzStream.Dispose()
+          $outStream.Dispose()
+          $inStream.Dispose()
+
+      - name: Build Windows 10/11 Setup Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $lines = @(
+            "[Setup]",
+            "AppId={{7E8B6E4A-2490-4A31-B5C9-6F9D8C71E021}",
+            "AppName=Xetun",
+            "AppVersion=$ver",
+            "AppPublisher=Xetun Contributors",
+            "AppPublisherURL=https://github.com/hash-249/xetun",
+            "DefaultDirName={localappdata}\Xetun",
+            "DefaultGroupName=Xetun",
+            "PrivilegesRequired=lowest",
+            "OutputDir=dist-windows",
+            "OutputBaseFilename=xetun-windows-x64-setup",
+            "Compression=lzma2",
+            "SolidCompression=yes",
+            "WizardStyle=modern",
+            "",
+            "[Tasks]",
+            'Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Additional shortcuts:"',
+            "",
+            "[Files]",
+            'Source: "target\release\xetun.exe"; DestDir: "{app}"; Flags: ignoreversion',
+            "",
+            "[Icons]",
+            'Name: "{group}\Xetun"; Filename: "{app}\xetun.exe"',
+            'Name: "{autodesktop}\Xetun"; Filename: "{app}\xetun.exe"; Tasks: desktopicon',
+            "",
+            "[Run]",
+            'Filename: "{app}\xetun.exe"; Description: "Launch Xetun"; Flags: nowait postinstall skipifsilent'
+          )
+          Set-Content -Path "xetun.iss" -Value ($lines -join "`r`n") -Encoding UTF8
+
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc xetun.iss
+          Get-ChildItem dist-windows\ | Format-Table Name, Length
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist-windows/*
+
+  publish-release:
+    name: Publish Unified GitHub Release
+    needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-linux
+          path: release-assets
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-windows
+          path: release-assets
+
+      - name: List final release assets
+        run: ls -lh release-assets/
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: |
-            xetun-linux-x86_64
-            xetun-linux-x86_64.gz
+          files: release-assets/*

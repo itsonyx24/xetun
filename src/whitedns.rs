@@ -13,7 +13,10 @@ use crate::config::{
     ensure_runtime_engine_dir, next_available_color, Protocol, ProxyProfile,
 };
 
+#[cfg(not(target_os = "windows"))]
 const EMBEDDED_MASTERDNS_GZ: &[u8] = include_bytes!("../bundled/masterdns-client.gz");
+#[cfg(target_os = "windows")]
+const EMBEDDED_MASTERDNS_GZ: &[u8] = include_bytes!("../bundled/masterdns-client-windows.exe.gz");
 const MASTERDNS_BUNDLED_VERSION: &str = "1.0.0-whitedns";
 
 pub const DEFAULT_WHITEDNS_RESOLVERS: &[&str] = &[
@@ -62,6 +65,9 @@ fn embedded_masterdns_expected_len() -> Result<usize, String> {
 
 pub fn ensure_masterdns_binary() -> Result<PathBuf, String> {
     let bin_dir = ensure_runtime_engine_dir()?;
+    #[cfg(target_os = "windows")]
+    let bin_path = bin_dir.join("masterdns-client.exe");
+    #[cfg(not(target_os = "windows"))]
     let bin_path = bin_dir.join("masterdns-client");
     let ver_path = bin_dir.join("masterdns-client.version");
 
@@ -89,6 +95,10 @@ pub fn ensure_masterdns_binary() -> Result<PathBuf, String> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o500))
             .map_err(|e| format!("Failed locking WhiteDNS engine: {e}"))?;
+    }
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_file(&bin_path);
     }
     fs::rename(&tmp_path, &bin_path)
         .map_err(|e| format!("Failed finalizing WhiteDNS engine binary: {e}"))?;
@@ -271,14 +281,21 @@ impl WhiteDnsManager {
             fs::write(&res_file, build_resolvers_text(&p.wdns_resolvers))
                 .map_err(|e| format!("Failed writing WhiteDNS resolvers: {e}"))?;
 
-            let mut child = Command::new(&bin)
+            let mut wdns_cmd = Command::new(&bin);
+            wdns_cmd
                 .current_dir(&prof_dir)
                 .args(["-config"])
                 .arg(&cfg_file)
                 .args(["-resolvers"])
                 .arg(&res_file)
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                wdns_cmd.creation_flags(0x0800_0000);
+            }
+            let mut child = wdns_cmd
                 .spawn()
                 .map_err(|e| format!("Failed spawning WhiteDNS client for \"{}\": {e}", p.name))?;
 

@@ -123,29 +123,43 @@ impl AppState {
 }
 
 pub async fn ensure_tun_authorized() -> Result<(), String> {
-    if check_tun_capability() {
-        return Ok(());
+    #[cfg(target_os = "windows")]
+    {
+        if check_tun_capability() {
+            return Ok(());
+        }
+        return Err(
+            "TUN mode on Windows requires Administrator privileges. Right-click Xetun → Run as administrator, or uncheck 'Auto-Switch TUN' to use System Proxy mode without admin rights."
+                .to_string(),
+        );
     }
-    let sb_bin = ensure_singbox_binary()?;
-    let out = tokio::task::spawn_blocking(move || {
-        Command::new("pkexec")
-            .args(["setcap", "cap_net_admin,cap_net_bind_service=+ep"])
-            .arg(&sb_bin)
-            .output()
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| format!("Failed running pkexec: {e}"))?;
 
-    if out.status.success() {
-        Ok(())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() {
-            "TUN authorization canceled".to_string()
-        } else {
-            err
+    #[cfg(not(target_os = "windows"))]
+    {
+        if check_tun_capability() {
+            return Ok(());
+        }
+        let sb_bin = ensure_singbox_binary()?;
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new("pkexec")
+                .args(["setcap", "cap_net_admin,cap_net_bind_service=+ep"])
+                .arg(&sb_bin)
+                .output()
         })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Failed running pkexec: {e}"))?;
+
+        if out.status.success() {
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(if err.is_empty() {
+                "TUN authorization canceled".to_string()
+            } else {
+                err
+            })
+        }
     }
 }
 
@@ -162,7 +176,17 @@ pub fn check_tun_capability() -> bool {
         }
         false
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new("net")
+            .arg("session")
+            .creation_flags(0x0800_0000)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         true
     }
@@ -1727,6 +1751,14 @@ async fn api_apply_staged_update(State(state): State<AppState>) -> impl IntoResp
                             nix::sys::signal::Signal::SIGTERM,
                         );
                     }
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        let _ = Command::new("taskkill")
+                            .args(["/PID", &ui_pid.to_string(), "/F"])
+                            .creation_flags(0x0800_0000)
+                            .output();
+                    }
                 }
                 let _ = std::fs::remove_file(daemon_info_path());
                 let _ = Command::new(&bin_to_spawn).spawn();
@@ -1795,8 +1827,10 @@ fn read_system_clipboard_text() -> Option<String> {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         Command::new("powershell")
             .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+            .creation_flags(0x0800_0000)
             .output()
             .ok()
             .filter(|o| o.status.success())
@@ -1870,11 +1904,11 @@ async fn api_export_save(State(state): State<AppState>) -> impl IntoResponse {
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
     let _ = std::fs::create_dir_all(&default_dir);
     let default_path = default_dir.join(format!("xetun-backup-{ts}.json"));
-    let default_str = default_path.to_string_lossy().to_string();
 
     let chosen_res = tokio::task::spawn_blocking(move || -> Result<Option<std::path::PathBuf>, String> {
         #[cfg(target_os = "linux")]
         {
+            let default_str = default_path.to_string_lossy().to_string();
             // Try native KDE / GTK save dialog first if available on desktop
             if let Ok(out) = Command::new("kdialog")
                 .args([
@@ -1908,6 +1942,40 @@ async fn api_export_save(State(state): State<AppState>) -> impl IntoResponse {
                     return Ok(if p.is_empty() { None } else { Some(std::path::PathBuf::from(p)) });
                 } else if out.status.code() == Some(1) {
                     return Ok(None); // User clicked Cancel
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let file_name = default_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("xetun-backup.json")
+                .replace('\'', "''");
+            let init_dir = default_path
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\'', "''"))
+                .unwrap_or_default();
+            let ps = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; \
+                 $d = New-Object System.Windows.Forms.SaveFileDialog; \
+                 $d.Title = 'Save Xetun Backup'; \
+                 $d.Filter = 'JSON Backup (*.json)|*.json|All Files (*.*)|*.*'; \
+                 $d.InitialDirectory = '{init_dir}'; \
+                 $d.FileName = '{file_name}'; \
+                 if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }} else {{ exit 1 }}"
+            );
+            if let Ok(out) = Command::new("powershell")
+                .args(["-STA", "-NoProfile", "-Command", &ps])
+                .creation_flags(0x0800_0000)
+                .output()
+            {
+                if out.status.success() {
+                    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    return Ok(if p.is_empty() { None } else { Some(std::path::PathBuf::from(p)) });
+                } else if out.status.code() == Some(1) {
+                    return Ok(None);
                 }
             }
         }

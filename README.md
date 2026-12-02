@@ -36,15 +36,25 @@
 
 ## 🚀 Installation & Build
 
-### Download Prebuilt Release
-Download the latest binary from the [**Releases**](https://github.com/hash-249/xetun/releases) page:
+### Download Prebuilt Releases
+Download the installer or portable binary for your OS from the [**Releases**](https://github.com/hash-249/xetun/releases) page:
 
-```bash
-chmod +x xetun-linux-x86_64
-./xetun-linux-x86_64
-```
+- **Ubuntu (22.04 / 24.04), Linux Mint (21 / 22), Debian 12, Pop!_OS**:
+  Download `xetun_<version>_amd64.deb` and install via double-click or:
+  ```bash
+  sudo apt install ./xetun_*_amd64.deb
+  ```
+- **Arch, Manjaro, Fedora & Other Linux Distros (Portable)**:
+  Download `xetun-linux-x86_64`:
+  ```bash
+  chmod +x xetun-linux-x86_64
+  ./xetun-linux-x86_64
+  ```
+- **Windows 10 & Windows 11 (x64)**:
+  - **Installer**: Download and run `xetun-windows-x64-setup.exe`
+  - **Portable**: Download and run `xetun-windows-x64.exe` directly *(run as Administrator only when using TUN mode; System Proxy & Proxy Ports work without admin rights)*
 
-*(In-app updates can be checked and installed directly from **Settings ▾ → Check for Updates**.)*
+*(In-app updates can be checked and installed directly from **Settings ▾ → Check for Updates** on both Linux and Windows.)*
 
 ### Build from Source (Linux)
 

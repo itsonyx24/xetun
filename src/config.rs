@@ -649,6 +649,33 @@ pub fn singbox_runtime_config_path() -> PathBuf {
 }
 
 pub fn detect_os_prefers_dark() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                "/v",
+                "AppsUseLightTheme",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let s = String::from_utf8_lossy(&out.stdout);
+            if s.contains("0x0") {
+                return true;
+            }
+            if s.contains("0x1") {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
     if let Some(cfg_root) = dirs::config_dir() {
         let kdeglobals = cfg_root.join("kdeglobals");
         if let Ok(raw) = fs::read_to_string(&kdeglobals) {
@@ -714,6 +741,7 @@ pub fn detect_os_prefers_dark() -> bool {
     }
 
     true
+    }
 }
 
 pub fn load_config() -> XetunConfig {

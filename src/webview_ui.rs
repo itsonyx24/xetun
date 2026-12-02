@@ -1,18 +1,22 @@
 use std::process::Command;
+#[cfg(target_os = "linux")]
+use tao::platform::unix::WindowExtUnix;
 use tao::{
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoop},
-    platform::unix::WindowExtUnix,
-    window::WindowBuilder,
+    window::{Icon as WindowIcon, WindowBuilder},
 };
-use wry::{WebViewBuilder, WebViewBuilderExtUnix};
+#[cfg(target_os = "linux")]
+use wry::WebViewBuilderExtUnix;
+use wry::WebViewBuilder;
 
-use crate::config::{try_acquire_instance_lock, ui_lock_path};
+use crate::config::{try_acquire_instance_lock, ui_lock_path, CUBE_GREEN_LEFT, CUBE_GREEN_RIGHT};
+use crate::tray_icon::render_split_cube_rgba;
 
 pub const XETUN_WINDOW_TITLE: &str = "Xetun — Proxy & Traffic Router";
 pub const XETUN_WEBVIEW_UA: &str = "XetunDesktopWebView/2.1";
 
-/// Best-effort raise/focus of an already-open Xetun window on Linux X11/Wayland/KDE.
+/// Best-effort raise/focus of an already-open Xetun window on Linux or Windows.
 pub fn focus_existing_xetun_window() {
     #[cfg(target_os = "linux")]
     {
@@ -28,10 +32,23 @@ pub fn focus_existing_xetun_window() {
             .args(["search", "--name", "Xetun — Proxy", "windowactivate"])
             .output();
     }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "$ws = New-Object -ComObject WScript.Shell; $ws.AppActivate('Xetun') | Out-Null",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
 }
 
-/// Launch a single-instance lightweight native WebKitGTK window pointing to Xetun's private loopback IPC.
-/// Strictly protected by an OS kernel `flock` (`xetun-ui.lock`) so duplicate UI windows can NEVER open,
+/// Launch a single-instance lightweight native WebView window (WebKitGTK on Linux, WebView2 on Windows 10/11).
+/// Strictly protected by an OS kernel lock (`xetun-ui.lock`) so duplicate UI windows can NEVER open,
 /// and authenticated with our private desktop User-Agent + per-session token so browsers cannot access it.
 pub fn run_webview_window(port: u16, token: &str) -> Result<(), String> {
     let Some(ui_lock_file) = try_acquire_instance_lock(&ui_lock_path()) else {
@@ -40,23 +57,39 @@ pub fn run_webview_window(port: u16, token: &str) -> Result<(), String> {
     };
 
     let event_loop = EventLoop::new();
-    let window = WindowBuilder::new()
+    let mut builder = WindowBuilder::new()
         .with_title(XETUN_WINDOW_TITLE)
         .with_inner_size(tao::dpi::LogicalSize::new(1120.0, 740.0))
-        .with_min_inner_size(tao::dpi::LogicalSize::new(820.0, 560.0))
+        .with_min_inner_size(tao::dpi::LogicalSize::new(820.0, 560.0));
+
+    let (iw, ih, rgba) = render_split_cube_rgba(CUBE_GREEN_LEFT, &[CUBE_GREEN_RIGHT.to_string()]);
+    if let Ok(win_icon) = WindowIcon::from_rgba(rgba, iw, ih) {
+        builder = builder.with_window_icon(Some(win_icon));
+    }
+
+    let window = builder
         .build(&event_loop)
         .map_err(|e| format!("Failed creating window: {e}"))?;
 
     let url = format!("http://127.0.0.1:{port}/?token={token}");
 
-    let vbox = window
-        .default_vbox()
-        .ok_or_else(|| "Missing default GTK container on window".to_string())?;
+    #[cfg(target_os = "linux")]
+    let _webview = {
+        let vbox = window
+            .default_vbox()
+            .ok_or_else(|| "Missing default GTK container on window".to_string())?;
+        WebViewBuilder::new()
+            .with_user_agent(XETUN_WEBVIEW_UA)
+            .with_url(&url)
+            .build_gtk(vbox)
+            .map_err(|e| format!("Failed building WebView: {e}"))?
+    };
 
+    #[cfg(not(target_os = "linux"))]
     let _webview = WebViewBuilder::new()
         .with_user_agent(XETUN_WEBVIEW_UA)
         .with_url(&url)
-        .build_gtk(vbox)
+        .build(&window)
         .map_err(|e| format!("Failed building WebView: {e}"))?;
 
     event_loop.run(move |event, _, control_flow| {

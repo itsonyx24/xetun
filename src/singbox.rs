@@ -16,7 +16,12 @@ use crate::config::{
 use crate::load_balancer::SmartLoadBalancerManager;
 use crate::whitedns::WhiteDnsManager;
 
+#[cfg(not(target_os = "windows"))]
 const EMBEDDED_SINGBOX_GZ: &[u8] = include_bytes!("../bundled/sing-box.gz");
+#[cfg(target_os = "windows")]
+const EMBEDDED_SINGBOX_GZ: &[u8] = include_bytes!("../bundled/sing-box-windows.exe.gz");
+#[cfg(target_os = "windows")]
+const EMBEDDED_WINTUN_GZ: &[u8] = include_bytes!("../bundled/wintun.dll.gz");
 const SINGBOX_BUNDLED_VERSION: &str = "1.14.4";
 
 #[derive(Debug, Default, Clone)]
@@ -29,7 +34,14 @@ pub struct SingBoxRuntimePorts {
 }
 
 pub fn singbox_binary_path() -> PathBuf {
-    runtime_engine_dir().join("sing-box")
+    #[cfg(target_os = "windows")]
+    {
+        runtime_engine_dir().join("sing-box.exe")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        runtime_engine_dir().join("sing-box")
+    }
 }
 
 fn embedded_singbox_expected_len() -> Result<usize, String> {
@@ -56,8 +68,23 @@ fn embedded_singbox_expected_len() -> Result<usize, String> {
 
 pub fn ensure_singbox_binary() -> Result<PathBuf, String> {
     let bin_dir = ensure_runtime_engine_dir()?;
-    let bin_path = bin_dir.join("sing-box");
+    let bin_path = singbox_binary_path();
     let ver_path = bin_dir.join("sing-box.version");
+
+    #[cfg(target_os = "windows")]
+    {
+        let wintun_path = bin_dir.join("wintun.dll");
+        if !wintun_path.is_file() {
+            let mut dec = GzDecoder::new(EMBEDDED_WINTUN_GZ);
+            let mut dll_bytes = Vec::with_capacity(512 * 1024);
+            if dec.read_to_end(&mut dll_bytes).is_ok() && !dll_bytes.is_empty() {
+                let tmp_dll = bin_dir.join(format!("wintun.dll.tmp.{}", uuid::Uuid::new_v4()));
+                if fs::write(&tmp_dll, &dll_bytes).is_ok() {
+                    let _ = fs::rename(&tmp_dll, &wintun_path);
+                }
+            }
+        }
+    }
 
     // Verify exact byte size + bundled sing-box version WITHOUT calling chmod on an already-valid
     // binary (calling chmod on Linux strips `cap_net_admin` extended attributes!).
@@ -86,6 +113,10 @@ pub fn ensure_singbox_binary() -> Result<PathBuf, String> {
         // Lock binary as 0o500 (r-x------: read-only & owner-only) BEFORE rename & setcap
         fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o500))
             .map_err(|e| format!("Failed setting locked permission on sing-box: {e}"))?;
+    }
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_file(&bin_path);
     }
     fs::rename(&tmp_path, &bin_path)
         .map_err(|e| format!("Failed finalizing sing-box binary: {e}"))?;
@@ -977,11 +1008,24 @@ pub fn generate_singbox_config_with_runtime(
     // Core Anti-Loop Bypass: ONLY Xetun's own core binaries (+ dynamically detected listener
     // if the user configured a loopback 127.0.0.1 proxy profile like proxy555).
     // Zero hardcoded third-party VPN client names!
-    let mut anti_loop_procs: Vec<String> = vec![
-        "sing-box".to_string(),
-        "xetun".to_string(),
-        "masterdns-client".to_string(),
-    ];
+    let mut anti_loop_procs: Vec<String> = {
+        #[cfg(target_os = "windows")]
+        {
+            vec![
+                "sing-box.exe".to_string(),
+                "xetun.exe".to_string(),
+                "masterdns-client.exe".to_string(),
+            ]
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            vec![
+                "sing-box".to_string(),
+                "xetun".to_string(),
+                "masterdns-client".to_string(),
+            ]
+        }
+    };
     for proc_name in detect_loopback_upstream_processes(cfg) {
         if !anti_loop_procs.iter().any(|p| p == &proc_name) {
             anti_loop_procs.push(proc_name);
@@ -1434,9 +1478,14 @@ impl SingBoxProcess {
 
         let sb_bin = ensure_singbox_binary()?;
 
-        let check = Command::new(&sb_bin)
-            .args(["check", "-c"])
-            .arg(&path)
+        let mut check_cmd = Command::new(&sb_bin);
+        check_cmd.args(["check", "-c"]).arg(&path);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            check_cmd.creation_flags(0x0800_0000);
+        }
+        let check = check_cmd
             .output()
             .map_err(|e| format!("Failed to invoke sing-box: {e}"))?;
 
@@ -1447,11 +1496,18 @@ impl SingBoxProcess {
             return Err(format!("sing-box config validation failed: {err_msg}"));
         }
 
-        let mut child = Command::new(&sb_bin)
+        let mut run_cmd = Command::new(&sb_bin);
+        run_cmd
             .args(["run", "-c"])
             .arg(&path)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            run_cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = run_cmd
             .spawn()
             .map_err(|e| {
                 self.stop();

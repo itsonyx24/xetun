@@ -67,28 +67,36 @@ fn pick_platform_asset(assets: &[Value]) -> Option<(String, String)> {
             || lower.ends_with(".json")
             || lower.ends_with(".deb")
             || lower.ends_with(".rpm")
+            || lower.ends_with(".appimage")
+            || lower.contains("setup")
+            || lower.contains("installer")
         {
             continue;
         }
 
         #[cfg(target_os = "linux")]
         {
+            if lower.contains("linux") && lower.ends_with(".gz") {
+                return Some((name.to_string(), url.to_string()));
+            }
             if lower.contains("linux")
                 || lower == "xetun"
                 || lower == "xetun.gz"
                 || lower == "xetun-x86_64"
             {
-                return Some((name.to_string(), url.to_string()));
-            }
-            if !lower.ends_with(".exe") && fallback.is_none() {
+                fallback = Some((name.to_string(), url.to_string()));
+            } else if !lower.ends_with(".exe") && fallback.is_none() {
                 fallback = Some((name.to_string(), url.to_string()));
             }
         }
 
         #[cfg(target_os = "windows")]
         {
-            if lower.ends_with(".exe") || lower.ends_with(".exe.gz") {
+            if lower.ends_with(".exe.gz") {
                 return Some((name.to_string(), url.to_string()));
+            }
+            if lower.ends_with(".exe") && fallback.is_none() {
+                fallback = Some((name.to_string(), url.to_string()));
             }
         }
     }
@@ -293,13 +301,21 @@ where
             }
             (candidate_staged, cur_exe.clone())
         } else {
-            let local_bin = dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("/tmp"))
-                .join(".local")
-                .join("bin");
+            let local_bin = if cfg!(windows) {
+                dirs::data_local_dir()
+                    .or_else(dirs::home_dir)
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("Xetun")
+            } else {
+                dirs::home_dir()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join(".local")
+                    .join("bin")
+            };
             fs::create_dir_all(&local_bin)
-                .map_err(|e| format!("Cannot write to executable dir or ~/.local/bin: {e}"))?;
-            let dest = local_bin.join("xetun");
+                .map_err(|e| format!("Cannot write to executable dir or local user dir: {e}"))?;
+            let bin_name = if cfg!(windows) { "xetun.exe" } else { "xetun" };
+            let dest = local_bin.join(bin_name);
             let staged = local_bin.join(".xetun.update.staged");
             fs::write(&staged, &bin_bytes)
                 .map_err(|e| format!("Failed staging updated binary: {e}"))?;

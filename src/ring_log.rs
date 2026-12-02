@@ -563,6 +563,13 @@ fn canonicalize_app_id(raw_bin: &str) -> Option<(String, Option<&'static str>)> 
 }
 
 pub fn discover_linux_apps() -> Vec<AppEntry> {
+    #[cfg(target_os = "windows")]
+    {
+        return discover_windows_apps();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
     let mut map: BTreeMap<String, AppEntry> = BTreeMap::new();
 
     if let Ok(entries) = fs::read_dir("/proc") {
@@ -642,6 +649,99 @@ pub fn discover_linux_apps() -> Vec<AppEntry> {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    let mut list: Vec<AppEntry> = map.into_values().collect();
+    list.sort_by(|a, b| {
+        b.running
+            .cmp(&a.running)
+            .then(a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+    });
+    list
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn discover_windows_apps() -> Vec<AppEntry> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut map: BTreeMap<String, AppEntry> = BTreeMap::new();
+
+    // Pre-populate well-known Windows desktop apps so users can pick them even when closed
+    for (exe, disp) in [
+        ("chrome.exe", "Google Chrome"),
+        ("msedge.exe", "Microsoft Edge"),
+        ("firefox.exe", "Mozilla Firefox"),
+        ("brave.exe", "Brave Browser"),
+        ("opera.exe", "Opera Browser"),
+        ("vivaldi.exe", "Vivaldi Browser"),
+        ("Telegram.exe", "Telegram Desktop"),
+        ("Discord.exe", "Discord"),
+        ("Code.exe", "Visual Studio Code"),
+        ("Antigravity.exe", "Antigravity"),
+        ("Spotify.exe", "Spotify"),
+        ("steam.exe", "Steam"),
+        ("curl.exe", "cURL"),
+        ("git.exe", "Git"),
+    ] {
+        map.insert(
+            exe.to_ascii_lowercase(),
+            AppEntry {
+                process_name: exe.to_string(),
+                display_name: disp.to_string(),
+                running: false,
+            },
+        );
+    }
+
+    // Scan live running processes on Windows via `tasklist /FO CSV /NH`
+    if let Ok(out) = std::process::Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let first_col = line.split(',').next().unwrap_or("").trim().trim_matches('"');
+                if first_col.is_empty() || !first_col.to_ascii_lowercase().ends_with(".exe") {
+                    continue;
+                }
+                let lower = first_col.to_ascii_lowercase();
+                // Skip core Windows system daemons
+                if matches!(
+                    lower.as_str(),
+                    "svchost.exe"
+                        | "system"
+                        | "smss.exe"
+                        | "csrss.exe"
+                        | "wininit.exe"
+                        | "services.exe"
+                        | "lsass.exe"
+                        | "dwm.exe"
+                        | "conhost.exe"
+                        | "tasklist.exe"
+                        | "explorer.exe"
+                        | "xetun.exe"
+                        | "sing-box.exe"
+                        | "masterdns-client.exe"
+                ) {
+                    continue;
+                }
+                let clean_disp = first_col
+                    .strip_suffix(".exe")
+                    .or_else(|| first_col.strip_suffix(".EXE"))
+                    .unwrap_or(first_col)
+                    .to_string();
+                map.entry(lower)
+                    .and_modify(|e| e.running = true)
+                    .or_insert(AppEntry {
+                        process_name: first_col.to_string(),
+                        display_name: clean_disp,
+                        running: true,
+                    });
             }
         }
     }

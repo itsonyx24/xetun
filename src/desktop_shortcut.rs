@@ -76,8 +76,10 @@ pub fn create_desktop_shortcut() -> Result<String, String> {
              $s.Save()"
         );
 
+        use std::os::windows::process::CommandExt;
         let out = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+            .creation_flags(0x0800_0000)
             .output()
             .map_err(|e| format!("Failed invoking PowerShell to create shortcut: {e}"))?;
 
