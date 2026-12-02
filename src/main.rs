@@ -22,8 +22,8 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 
 use config::{
-    daemon_info_path, daemon_lock_path, load_config, normalize_config, save_config,
-    try_acquire_instance_lock, ui_lock_path, OperatingMode,
+    cleanup_legacy_visible_runtime_files, daemon_info_path, daemon_lock_path, load_config,
+    normalize_config, save_config, try_acquire_instance_lock, ui_lock_path, OperatingMode,
 };
 use ring_log::{spawn_clash_collector, LiveTrafficTelemetry, RingLogStore};
 use server::{build_router, ensure_tun_authorized, refresh_subscription_by_id, AppState};
@@ -138,9 +138,11 @@ fn main() {
         .expect("Failed creating Tokio runtime");
 
     rt.block_on(async move {
+        cleanup_legacy_visible_runtime_files();
         let _ = ensure_singbox_binary();
         let _ = ensure_masterdns_binary();
         let cfg = load_config();
+        let _ = save_config(&cfg);
         let token = uuid::Uuid::new_v4().to_string();
         let clash_port = Arc::new(RwLock::new(None));
         let logs = Arc::new(RingLogStore::new());

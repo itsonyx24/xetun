@@ -6,11 +6,11 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use tokio::sync::broadcast;
 
 use crate::config::{
-    config_dir, next_available_color, Protocol, ProxyProfile,
+    ensure_runtime_engine_dir, next_available_color, Protocol, ProxyProfile,
 };
 
 const EMBEDDED_MASTERDNS_GZ: &[u8] = include_bytes!("../bundled/masterdns-client.gz");
@@ -39,25 +39,50 @@ pub const DEFAULT_WHITEDNS_RESOLVERS: &[&str] = &[
     "94.140.14.14",
 ];
 
-pub fn masterdns_binary_path() -> PathBuf {
-    config_dir().join("bin").join("masterdns-client")
+fn embedded_masterdns_expected_len() -> Result<usize, String> {
+    static EXPECTED_LEN: OnceLock<usize> = OnceLock::new();
+    if let Some(&len) = EXPECTED_LEN.get() {
+        return Ok(len);
+    }
+    let mut decoder = GzDecoder::new(EMBEDDED_MASTERDNS_GZ);
+    let mut count = 0usize;
+    let mut buf = [0u8; 32768];
+    loop {
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|e| format!("Failed verifying embedded WhiteDNS engine: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        count += n;
+    }
+    let _ = EXPECTED_LEN.set(count);
+    Ok(count)
 }
 
 pub fn ensure_masterdns_binary() -> Result<PathBuf, String> {
-    let bin_path = masterdns_binary_path();
-    let bin_dir = bin_path.parent().unwrap();
+    let bin_dir = ensure_runtime_engine_dir()?;
+    let bin_path = bin_dir.join("masterdns-client");
     let ver_path = bin_dir.join("masterdns-client.version");
+    let expected_stamp = format!("{}:{}", MASTERDNS_BUNDLED_VERSION, env!("CARGO_PKG_VERSION"));
 
-    if bin_path.is_file() {
-        if let Ok(ver) = fs::read_to_string(&ver_path) {
-            if ver.trim() == MASTERDNS_BUNDLED_VERSION {
+    if let (Ok(meta), Ok(ver)) = (fs::metadata(&bin_path), fs::read_to_string(&ver_path)) {
+        if meta.is_file() && ver.trim() == expected_stamp {
+            let expected_len = embedded_masterdns_expected_len()?;
+            if meta.len() as usize == expected_len {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if (meta.permissions().mode() & 0o777) != 0o500 {
+                        let _ = fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o500));
+                    }
+                }
                 return Ok(bin_path);
             }
         }
     }
 
-    fs::create_dir_all(bin_dir).map_err(|e| format!("Failed creating bin dir: {e}"))?;
-    let tmp_path = bin_dir.join("masterdns-client.tmp");
+    let tmp_path = bin_dir.join(format!("masterdns-client.tmp.{}", uuid::Uuid::new_v4()));
 
     let mut decoder = GzDecoder::new(EMBEDDED_MASTERDNS_GZ);
     let mut out_bytes = Vec::with_capacity(8 * 1024 * 1024);
@@ -70,12 +95,12 @@ pub fn ensure_masterdns_binary() -> Result<PathBuf, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("Failed chmod on WhiteDNS engine: {e}"))?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o500))
+            .map_err(|e| format!("Failed locking WhiteDNS engine: {e}"))?;
     }
     fs::rename(&tmp_path, &bin_path)
         .map_err(|e| format!("Failed finalizing WhiteDNS engine binary: {e}"))?;
-    let _ = fs::write(&ver_path, MASTERDNS_BUNDLED_VERSION);
+    let _ = fs::write(&ver_path, &expected_stamp);
 
     Ok(bin_path)
 }
@@ -200,7 +225,7 @@ impl WhiteDnsManager {
         }
 
         let bin = ensure_masterdns_binary()?;
-        let base_dir = config_dir().join("whitedns-runtime");
+        let base_dir = ensure_runtime_engine_dir()?.join("whitedns-runtime");
         fs::create_dir_all(&base_dir)
             .map_err(|e| format!("Failed creating whitedns runtime dir: {e}"))?;
 

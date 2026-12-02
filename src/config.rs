@@ -545,16 +545,43 @@ pub fn config_file_path() -> PathBuf {
     config_dir().join("config.json")
 }
 
+/// Hidden, owner-locked (`0o700`) internal engine directory inside `config_dir()`.
+/// Keeps `~/.config/xetun/` completely clean (only `config.json` visible) and locks runtime binaries.
+pub fn runtime_engine_dir() -> PathBuf {
+    config_dir().join(".engine")
+}
+
+pub fn ensure_runtime_engine_dir() -> Result<PathBuf, String> {
+    let dir = runtime_engine_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed creating runtime engine dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
+}
+
+pub fn cleanup_legacy_visible_runtime_files() {
+    let base = config_dir();
+    let _ = fs::remove_dir_all(base.join("bin"));
+    let _ = fs::remove_dir_all(base.join("whitedns-runtime"));
+    let _ = fs::remove_file(base.join("singbox-runtime.json"));
+    let _ = fs::remove_file(base.join("daemon.json"));
+    let _ = fs::remove_file(base.join("xetun-daemon.lock"));
+    let _ = fs::remove_file(base.join("xetun-ui.lock"));
+}
+
 pub fn daemon_info_path() -> PathBuf {
-    config_dir().join("daemon.json")
+    runtime_engine_dir().join("daemon.json")
 }
 
 pub fn daemon_lock_path() -> PathBuf {
-    config_dir().join("xetun-daemon.lock")
+    runtime_engine_dir().join("xetun-daemon.lock")
 }
 
 pub fn ui_lock_path() -> PathBuf {
-    config_dir().join("xetun-ui.lock")
+    runtime_engine_dir().join("xetun-ui.lock")
 }
 
 /// Try to acquire an OS kernel exclusive non-blocking file lock (`flock` on Unix).
@@ -563,6 +590,11 @@ pub fn ui_lock_path() -> PathBuf {
 pub fn try_acquire_instance_lock(path: &std::path::Path) -> Option<fs::File> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     #[cfg(unix)]
     {
@@ -601,7 +633,7 @@ pub fn try_acquire_instance_lock(path: &std::path::Path) -> Option<fs::File> {
 }
 
 pub fn singbox_runtime_config_path() -> PathBuf {
-    config_dir().join("singbox-runtime.json")
+    runtime_engine_dir().join("singbox-runtime.json")
 }
 
 pub fn detect_os_prefers_dark() -> bool {
@@ -688,9 +720,22 @@ pub fn load_config() -> XetunConfig {
 pub fn save_config(cfg: &XetunConfig) -> Result<(), String> {
     let dir = config_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create config dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
     let json =
         serde_json::to_string_pretty(cfg).map_err(|e| format!("Failed to serialize config: {e}"))?;
-    fs::write(config_file_path(), json).map_err(|e| format!("Failed to write config: {e}"))?;
+    let dest = config_file_path();
+    let tmp = dir.join(".config.json.tmp");
+    fs::write(&tmp, json).map_err(|e| format!("Failed to write config: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &dest).map_err(|e| format!("Failed to finalize config: {e}"))?;
     Ok(())
 }
 

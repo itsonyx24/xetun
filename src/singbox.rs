@@ -6,12 +6,12 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use tokio::sync::broadcast;
 
 use crate::config::{
-    config_dir, singbox_runtime_config_path, OperatingMode, Protocol, ProxyProfile,
-    RuleMatchType, XetunConfig,
+    ensure_runtime_engine_dir, runtime_engine_dir, singbox_runtime_config_path, OperatingMode,
+    Protocol, ProxyProfile, RuleMatchType, XetunConfig,
 };
 use crate::load_balancer::SmartLoadBalancerManager;
 use crate::whitedns::WhiteDnsManager;
@@ -29,24 +29,54 @@ pub struct SingBoxRuntimePorts {
 }
 
 pub fn singbox_binary_path() -> PathBuf {
-    config_dir().join("bin").join("sing-box")
+    runtime_engine_dir().join("sing-box")
+}
+
+fn embedded_singbox_expected_len() -> Result<usize, String> {
+    static EXPECTED_LEN: OnceLock<usize> = OnceLock::new();
+    if let Some(&len) = EXPECTED_LEN.get() {
+        return Ok(len);
+    }
+    // Read trailing 4 bytes of gzip ISIZE or decompress once on mismatch
+    let mut decoder = GzDecoder::new(EMBEDDED_SINGBOX_GZ);
+    let mut count = 0usize;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|e| format!("Failed verifying embedded sing-box: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        count += n;
+    }
+    let _ = EXPECTED_LEN.set(count);
+    Ok(count)
 }
 
 pub fn ensure_singbox_binary() -> Result<PathBuf, String> {
-    let bin_path = singbox_binary_path();
-    let bin_dir = bin_path.parent().unwrap();
+    let bin_dir = ensure_runtime_engine_dir()?;
+    let bin_path = bin_dir.join("sing-box");
     let ver_path = bin_dir.join("sing-box.version");
+    let expected_stamp = format!("{}:{}", SINGBOX_BUNDLED_VERSION, env!("CARGO_PKG_VERSION"));
 
-    if bin_path.is_file() {
-        if let Ok(ver) = fs::read_to_string(&ver_path) {
-            if ver.trim() == SINGBOX_BUNDLED_VERSION {
+    if let (Ok(meta), Ok(ver)) = (fs::metadata(&bin_path), fs::read_to_string(&ver_path)) {
+        if meta.is_file() && ver.trim() == expected_stamp {
+            let expected_len = embedded_singbox_expected_len()?;
+            if meta.len() as usize == expected_len {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if (meta.permissions().mode() & 0o777) != 0o500 {
+                        let _ = fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o500));
+                    }
+                }
                 return Ok(bin_path);
             }
         }
     }
 
-    fs::create_dir_all(bin_dir).map_err(|e| format!("Failed creating bin dir: {e}"))?;
-    let tmp_path = bin_dir.join("sing-box.tmp");
+    let tmp_path = bin_dir.join(format!("sing-box.tmp.{}", uuid::Uuid::new_v4()));
 
     let mut decoder = GzDecoder::new(EMBEDDED_SINGBOX_GZ);
     let mut out_bytes = Vec::with_capacity(80 * 1024 * 1024);
@@ -59,12 +89,13 @@ pub fn ensure_singbox_binary() -> Result<PathBuf, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("Failed setting executable permission on sing-box: {e}"))?;
+        // Lock binary as 0o500 (r-x------: read-only & owner-only) so it cannot be accidentally altered
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o500))
+            .map_err(|e| format!("Failed setting locked permission on sing-box: {e}"))?;
     }
     fs::rename(&tmp_path, &bin_path)
         .map_err(|e| format!("Failed finalizing sing-box binary: {e}"))?;
-    let _ = fs::write(&ver_path, SINGBOX_BUNDLED_VERSION);
+    let _ = fs::write(&ver_path, &expected_stamp);
 
     Ok(bin_path)
 }
@@ -1401,6 +1432,11 @@ impl SingBoxProcess {
         let raw = serde_json::to_string_pretty(&sb_json)
             .map_err(|e| format!("Failed serializing sing-box config: {e}"))?;
         fs::write(&path, raw).map_err(|e| format!("Failed writing sing-box config: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
 
         let sb_bin = ensure_singbox_binary()?;
 

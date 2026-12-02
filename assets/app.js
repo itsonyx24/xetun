@@ -655,7 +655,7 @@ function renderAll() {
   $('cnt-proxies').textContent = String(config.profiles.length);
   $('cnt-rules').textContent = String(config.rules.length);
   $('cnt-logs').textContent = String(logs.length);
-  const verStr = `v${appState.app_version || '2.1.0'}`;
+  const verStr = `v${appState.app_version || '2.1.1'}`;
   if ($('lbl-app-version')) $('lbl-app-version').textContent = verStr;
   if ($('about-version')) $('about-version').textContent = verStr;
 
