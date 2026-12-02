@@ -14,11 +14,17 @@ mod whitedns;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 
-use config::{daemon_info_path, load_config, normalize_config, save_config, OperatingMode};
+use config::{
+    daemon_info_path, daemon_lock_path, load_config, normalize_config, save_config,
+    try_acquire_instance_lock, ui_lock_path, OperatingMode,
+};
 use ring_log::{spawn_clash_collector, LiveTrafficTelemetry, RingLogStore};
 use server::{build_router, ensure_tun_authorized, refresh_subscription_by_id, AppState};
 use singbox::{ensure_singbox_binary, SingBoxProcess};
@@ -33,31 +39,53 @@ struct DaemonInfo {
     token: String,
 }
 
-fn read_running_daemon() -> Option<DaemonInfo> {
+fn read_daemon_info() -> Option<DaemonInfo> {
     let raw = fs::read_to_string(daemon_info_path()).ok()?;
-    let info: DaemonInfo = serde_json::from_str(&raw).ok()?;
-    #[cfg(unix)]
-    {
-        if std::path::Path::new(&format!("/proc/{}", info.pid)).exists() {
-            return Some(info);
-        }
-        None
-    }
-    #[cfg(not(unix))]
-    {
-        Some(info)
+    serde_json::from_str(&raw).ok()
+}
+
+/// Ask an already-running single-instance daemon to open or focus its UI window.
+fn notify_existing_daemon_show_ui(info: &DaemonInfo) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
+    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+        let req = format!(
+            "POST /api/ui/show HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Xetun-Token: {}\r\nContent-Length: 2\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{}}",
+            info.port, info.token
+        );
+        let _ = stream.write_all(req.as_bytes());
+        let mut buf = [0u8; 256];
+        let _ = stream.read(&mut buf);
     }
 }
 
-fn spawn_ui_process(port: u16, token: &str, ui_pid_slot: &Arc<Mutex<Option<u32>>>) {
+/// Strictly ensures at most ONE native UI window exists:
+/// if the UI window lock (`xetun-ui.lock`) is already held, raises that window instead of spawning a second one.
+pub fn open_or_focus_ui_process(
+    port: u16,
+    token: &str,
+    ui_pid_slot: &Arc<Mutex<Option<u32>>>,
+) {
+    // Probe whether `xetun-ui.lock` is currently held by an open `--ui` window:
+    match try_acquire_instance_lock(&ui_lock_path()) {
+        None => {
+            // UI window is already open — raise/focus it and NEVER spawn a duplicate!
+            webview_ui::focus_existing_xetun_window();
+            return;
+        }
+        Some(probe_lock) => {
+            // Release immediately so the newly spawned `--ui` process can acquire it.
+            drop(probe_lock);
+        }
+    }
+
     let mut guard = ui_pid_slot.blocking_lock();
     if let Some(existing_pid) = *guard {
         #[cfg(unix)]
         if std::path::Path::new(&format!("/proc/{existing_pid}")).exists() {
-            let _ = nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(existing_pid as i32),
-                nix::sys::signal::Signal::SIGTERM,
-            );
+            webview_ui::focus_existing_xetun_window();
+            return;
         }
     }
 
@@ -89,16 +117,18 @@ fn main() {
 
     let start_minimized = args.iter().any(|a| a == "--minimized" || a == "--background");
 
-    if let Some(existing) = read_running_daemon() {
+    // Kernel-enforced single-instance daemon lock (`flock` on `xetun-daemon.lock`).
+    // Prevents any second Xetun daemon or duplicate window from ever launching!
+    let Some(_daemon_lock) = try_acquire_instance_lock(&daemon_lock_path()) else {
         if !start_minimized {
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = Command::new(exe)
-                    .args(["--ui", &existing.port.to_string(), &existing.token])
-                    .spawn();
+            if let Some(existing) = read_daemon_info() {
+                notify_existing_daemon_show_ui(&existing);
+            } else {
+                webview_ui::focus_existing_xetun_window();
             }
         }
         return;
-    }
+    };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -118,12 +148,21 @@ fn main() {
 
         spawn_clash_collector(Arc::clone(&logs), Arc::clone(&clash_port));
 
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:17895").await {
+            Ok(l) => l,
+            Err(_) => tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("Failed binding local control server"),
+        };
+        let bound_port = listener.local_addr().unwrap().port();
+
         let initial_snap =
             TraySnapshot::from_runtime(&cfg, None, LiveTrafficTelemetry::default(), &HashMap::new());
         let tray_ctrl = TrayController::spawn(initial_snap, tray_tx).ok();
 
         let state = AppState {
             token: token.clone(),
+            web_port: bound_port,
             config: Arc::new(RwLock::new(cfg)),
             singbox: Arc::new(Mutex::new(SingBoxProcess::new(Some(state_tx.clone())))),
             clash_port,
@@ -133,14 +172,6 @@ fn main() {
             state_tx,
             ui_pid: Arc::new(Mutex::new(None)),
         };
-
-        let listener = match tokio::net::TcpListener::bind("127.0.0.1:17895").await {
-            Ok(l) => l,
-            Err(_) => tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("Failed binding local control server"),
-        };
-        let bound_port = listener.local_addr().unwrap().port();
 
         if let Some(parent) = daemon_info_path().parent() {
             let _ = fs::create_dir_all(parent);
@@ -177,7 +208,7 @@ fn main() {
             }
         });
 
-        // Background auto-updater for subscriptions
+        // Background auto-updater for subscriptions (only runs for subscriptions where auto_update_hours > 0)
         let sub_state = state.clone();
         tokio::spawn(async move {
             loop {
@@ -202,7 +233,7 @@ fn main() {
             let ui_pid_slot = Arc::clone(&state.ui_pid);
             let tok = token.clone();
             tokio::task::spawn_blocking(move || {
-                spawn_ui_process(bound_port, &tok, &ui_pid_slot);
+                open_or_focus_ui_process(bound_port, &tok, &ui_pid_slot);
             });
         }
 
@@ -234,24 +265,39 @@ fn main() {
                             }
                             let _ = state.apply_runtime().await;
                         }
-                        TrayAction::SetModeFixed(pid) => {
+                        TrayAction::SetModeTunnel => {
                             if ensure_tun_authorized().await.is_err() {
                                 continue;
                             }
-                            {
+                            let switched = {
                                 let mut c = state.config.write().await;
-                                c.mode = OperatingMode::Fixed;
-                                c.active_proxy_id = pid;
-                                normalize_config(&mut c);
-                                let _ = save_config(&c);
+                                let has_valid_active = c.profiles.iter().any(|p| p.id == c.active_proxy_id)
+                                    || c.active_load_balancers().iter().any(|lb| lb.id == c.active_proxy_id);
+                                if !has_valid_active {
+                                    if let Some(first_lb) = c.active_load_balancers().first() {
+                                        c.active_proxy_id = first_lb.id.clone();
+                                    } else if let Some(first_p) = c.profiles.first() {
+                                        c.active_proxy_id = first_p.id.clone();
+                                    }
+                                }
+                                if c.active_proxy_id.is_empty() {
+                                    false
+                                } else {
+                                    c.mode = OperatingMode::Fixed;
+                                    normalize_config(&mut c);
+                                    let _ = save_config(&c);
+                                    true
+                                }
+                            };
+                            if switched {
+                                let _ = state.apply_runtime().await;
                             }
-                            let _ = state.apply_runtime().await;
                         }
                         TrayAction::OpenUi => {
                             let ui_pid_slot = Arc::clone(&state.ui_pid);
                             let tok = token.clone();
                             tokio::task::spawn_blocking(move || {
-                                spawn_ui_process(bound_port, &tok, &ui_pid_slot);
+                                open_or_focus_ui_process(bound_port, &tok, &ui_pid_slot);
                             });
                         }
                         TrayAction::Quit => break,
@@ -262,9 +308,19 @@ fn main() {
             }
         }
 
+        // Full clean shutdown: stop sing-box, clear system proxy, close UI window, clean daemon.json
         {
             let mut sb = state.singbox.lock().await;
             sb.stop();
+        }
+        if let Some(ui_pid) = *state.ui_pid.lock().await {
+            #[cfg(unix)]
+            {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(ui_pid as i32),
+                    nix::sys::signal::Signal::SIGTERM,
+                );
+            }
         }
         apply_system_proxy(false, 10808);
         let _ = fs::remove_file(daemon_info_path());

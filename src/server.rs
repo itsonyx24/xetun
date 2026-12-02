@@ -21,8 +21,8 @@ use tokio::sync::{broadcast, Mutex, RwLock};
 use crate::config::{
     daemon_info_path, detect_os_prefers_dark, generate_smart_lb_name, infer_lb_group_id,
     next_available_color_with_lbs, normalize_config, save_config, validate_dedicated_port,
-    validate_unique_entity_color, CustomGroup, LoadBalanceGroup, OperatingMode, ProxyProfile,
-    RoutingRule, Subscription, TestTarget, XetunConfig,
+    validate_unique_entity_color, CustomGroup, CustomTheme, LoadBalanceGroup, OperatingMode,
+    ProxyProfile, RoutingRule, Subscription, TestTarget, XetunConfig,
 };
 use crate::desktop_shortcut::{create_desktop_shortcut, desktop_shortcut_exists};
 use crate::ring_log::{discover_linux_apps, RingLogStore};
@@ -46,6 +46,7 @@ struct Assets;
 #[derive(Clone)]
 pub struct AppState {
     pub token: String,
+    pub web_port: u16,
     pub config: Arc<RwLock<XetunConfig>>,
     pub singbox: Arc<Mutex<SingBoxProcess>>,
     pub clash_port: Arc<RwLock<Option<u16>>>,
@@ -222,6 +223,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/tun/authorize", post(api_authorize_tun))
         .route("/api/theme", post(api_set_appearance))
         .route("/api/appearance", post(api_set_appearance))
+        .route("/api/themes", post(api_save_custom_theme))
+        .route("/api/themes/:id", delete(api_delete_custom_theme))
+        .route("/api/ui/show", post(api_show_ui))
+        .route("/api/open-web-ui", post(api_open_web_ui_browser))
         .route("/api/desktop-shortcut", post(api_create_desktop_shortcut))
         .route("/api/update/check", get(api_check_update))
         .route("/api/update/install", post(api_install_update))
@@ -272,6 +277,7 @@ async fn api_get_state(State(state): State<AppState>) -> impl IntoResponse {
     let latencies = state.latencies.read().await.clone();
     Json(json!({
         "app_version": APP_VERSION,
+        "web_ui_port": state.web_port,
         "config": cfg,
         "running": running,
         "last_error": last_error,
@@ -1381,12 +1387,165 @@ async fn api_set_appearance(
 
     normalize_config(&mut cfg);
     let _ = save_config(&cfg);
+    let cfg_snap = cfg.clone();
+    drop(cfg);
     Json(json!({
         "ok": true,
-        "theme": cfg.theme,
-        "theme_mode": cfg.theme_mode,
-        "ui_skin": cfg.ui_skin,
+        "theme": cfg_snap.theme,
+        "theme_mode": cfg_snap.theme_mode,
+        "ui_skin": cfg_snap.ui_skin,
+        "custom_themes": cfg_snap.custom_themes,
         "system_prefers_dark": sys_dark
+    }))
+}
+
+#[derive(Deserialize)]
+struct SaveCustomThemeReq {
+    id: Option<String>,
+    name: String,
+    bg_app: String,
+    bg_surface: String,
+    bg_elevated: String,
+    text_main: String,
+    border_subtle: String,
+    accent: String,
+}
+
+async fn api_save_custom_theme(
+    State(state): State<AppState>,
+    Json(body): Json<SaveCustomThemeReq>,
+) -> impl IntoResponse {
+    let clean_name = body.name.trim().to_string();
+    if clean_name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Enter a name for your custom theme." })),
+        )
+            .into_response();
+    }
+
+    let sys_dark = detect_os_prefers_dark();
+    let mut cfg = state.config.write().await;
+    let existing_id = body
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("ctm_"));
+
+    let saved_id = if let Some(eid) = existing_id {
+        if let Some(slot) = cfg.custom_themes.iter_mut().find(|t| t.id == eid) {
+            slot.name = clean_name;
+            slot.bg_app = body.bg_app;
+            slot.bg_surface = body.bg_surface;
+            slot.bg_elevated = body.bg_elevated;
+            slot.text_main = body.text_main;
+            slot.border_subtle = body.border_subtle;
+            slot.accent = body.accent;
+            eid.to_string()
+        } else {
+            let new_t = CustomTheme {
+                id: eid.to_string(),
+                name: clean_name,
+                bg_app: body.bg_app,
+                bg_surface: body.bg_surface,
+                bg_elevated: body.bg_elevated,
+                text_main: body.text_main,
+                border_subtle: body.border_subtle,
+                accent: body.accent,
+            };
+            let id_c = new_t.id.clone();
+            cfg.custom_themes.push(new_t);
+            id_c
+        }
+    } else {
+        let new_t = CustomTheme {
+            id: format!("ctm_{}", &uuid::Uuid::new_v4().to_string()[..8]),
+            name: clean_name,
+            bg_app: body.bg_app,
+            bg_surface: body.bg_surface,
+            bg_elevated: body.bg_elevated,
+            text_main: body.text_main,
+            border_subtle: body.border_subtle,
+            accent: body.accent,
+        };
+        let id_c = new_t.id.clone();
+        cfg.custom_themes.push(new_t);
+        id_c
+    };
+
+    cfg.ui_skin = saved_id.clone();
+    normalize_config(&mut cfg);
+    let _ = save_config(&cfg);
+    Json(json!({
+        "ok": true,
+        "theme_id": saved_id,
+        "ui_skin": cfg.ui_skin,
+        "custom_themes": cfg.custom_themes,
+        "system_prefers_dark": sys_dark,
+        "config": *cfg
+    }))
+    .into_response()
+}
+
+async fn api_delete_custom_theme(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let sys_dark = detect_os_prefers_dark();
+    let mut cfg = state.config.write().await;
+    cfg.custom_themes.retain(|t| t.id != id);
+    if cfg.ui_skin == id {
+        cfg.ui_skin = "emerald".to_string();
+    }
+    normalize_config(&mut cfg);
+    let _ = save_config(&cfg);
+    Json(json!({
+        "ok": true,
+        "ui_skin": cfg.ui_skin,
+        "custom_themes": cfg.custom_themes,
+        "system_prefers_dark": sys_dark,
+        "config": *cfg
+    }))
+}
+
+async fn api_show_ui(State(state): State<AppState>) -> impl IntoResponse {
+    let port = state.web_port;
+    let tok = state.token.clone();
+    let slot = Arc::clone(&state.ui_pid);
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::open_or_focus_ui_process(port, &tok, &slot);
+    })
+    .await;
+    Json(json!({ "ok": true }))
+}
+
+async fn api_open_web_ui_browser(State(state): State<AppState>) -> impl IntoResponse {
+    let url = format!("http://127.0.0.1:{}/?token={}", state.web_port, state.token);
+    let url_spawn = url.clone();
+    let opened = tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        {
+            Command::new("xdg-open").arg(&url_spawn).spawn().is_ok()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Command::new("cmd")
+                .args(["/C", "start", "", &url_spawn])
+                .spawn()
+                .is_ok()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Command::new("open").arg(&url_spawn).spawn().is_ok()
+        }
+    })
+    .await
+    .unwrap_or(false);
+
+    Json(json!({
+        "ok": opened,
+        "port": state.web_port,
+        "url": url
     }))
 }
 

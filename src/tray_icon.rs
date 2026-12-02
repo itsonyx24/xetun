@@ -14,7 +14,7 @@ use crate::ring_log::LiveTrafficTelemetry;
 pub enum TrayAction {
     SetModeDirect,
     SetModeAutoSwitch,
-    SetModeFixed(String),
+    SetModeTunnel,
     OpenUi,
     Quit,
 }
@@ -30,13 +30,15 @@ pub struct TraySnapshot {
     pub active_flow_names: Vec<String>,
     pub enabled_rules_count: usize,
     pub dedicated_ports_count: usize,
+    pub total_configs_count: usize,
+    pub total_lbs_count: usize,
+    pub tunnel_target_label: String,
+    pub can_enable_tunnel: bool,
     pub mixed_port: u16,
     pub telemetry: LiveTrafficTelemetry,
     pub outer_colors: Vec<String>,
     pub inner_color: String,
     pub last_error: Option<String>,
-    pub lb_groups: Vec<(String, String, usize, String)>, // (id, name, count, strategy)
-    pub proxies: Vec<(String, String, String, Option<u64>)>, // (id, name, protocol, ping)
 }
 
 fn format_bytes(b: u64) -> String {
@@ -170,30 +172,18 @@ impl TraySnapshot {
                 }
             };
 
-        let lb_groups = active_lbs
-            .iter()
-            .map(|lb| {
-                (
-                    lb.id.clone(),
-                    lb.name.clone(),
-                    lb.proxy_ids.len(),
-                    lb.strategy.clone(),
-                )
-            })
-            .collect();
-
-        let proxies = cfg
-            .profiles
-            .iter()
-            .map(|p| {
-                (
-                    p.id.clone(),
-                    p.name.clone(),
-                    p.protocol.label().to_string(),
-                    latencies.get(&p.id).copied(),
-                )
-            })
-            .collect();
+        let tunnel_target_label = if let Some(lb) = active_lb_group {
+            format!("⚡ {}", lb.name)
+        } else if let Some(p) = active_proxy {
+            p.name.clone()
+        } else if let Some(first_lb) = active_lbs.first() {
+            format!("⚡ {}", first_lb.name)
+        } else if let Some(first_p) = cfg.profiles.first() {
+            first_p.name.clone()
+        } else {
+            "No Config".to_string()
+        };
+        let can_enable_tunnel = !active_lbs.is_empty() || !cfg.profiles.is_empty();
 
         let enabled_rules_count = cfg.rules.iter().filter(|r| r.enabled).count();
         let dedicated_ports_count = cfg
@@ -212,13 +202,15 @@ impl TraySnapshot {
             active_flow_names,
             enabled_rules_count,
             dedicated_ports_count,
+            total_configs_count: cfg.profiles.len(),
+            total_lbs_count: active_lbs.len(),
+            tunnel_target_label,
+            can_enable_tunnel,
             mixed_port: cfg.mixed_port,
             telemetry,
             outer_colors,
             inner_color,
             last_error,
-            lb_groups,
-            proxies,
         }
     }
 }
@@ -284,27 +276,49 @@ pub fn render_dual_color_icon(outer_colors: &[String], inner_hex: &str) -> Icon 
             let dy = (y as f32 - center) / radius;
             let dist = (dx * dx + dy * dy).sqrt();
 
-            let (a, r, g, b) = if dist > 0.94 {
+            // Sleek, cohesive concentric badge:
+            // - Lush outer status/flow ring: 0.56 .. 0.94
+            // - Ultra-thin frosted separator hairline (NO thick black gap!): 0.515 .. 0.56
+            // - Large luminous inner core: 0.0 .. 0.515
+            let (a, r, g, b) = if dist > 0.95 {
                 (0, 0, 0, 0)
-            } else if dist > 0.88 {
+            } else if dist > 0.89 {
                 let (or, og, ob) = sample_outer_ring_rgb(&rgb_list, dx, dy);
-                let alpha = ((0.94 - dist) / 0.06 * 255.0).clamp(0.0, 255.0) as u8;
+                let alpha = ((0.95 - dist) / 0.06 * 255.0).clamp(0.0, 255.0) as u8;
                 (alpha, or, og, ob)
             } else if dist >= 0.56 {
                 let (or, og, ob) = sample_outer_ring_rgb(&rgb_list, dx, dy);
                 (255, or, og, ob)
-            } else if dist > 0.50 {
-                (255, 11, 11, 15)
-            } else if dist > 0.37 {
-                (255, 16, 16, 22)
-            } else if dist > 0.32 {
-                let t = ((0.37 - dist) / 0.05).clamp(0.0, 1.0);
-                let mr = (16.0 + (ir as f32 - 16.0) * t) as u8;
-                let mg = (16.0 + (ig as f32 - 16.0) * t) as u8;
-                let mb = (22.0 + (ib as f32 - 22.0) * t) as u8;
-                (255, mr, mg, mb)
+            } else if dist >= 0.515 {
+                let (or, og, ob) = sample_outer_ring_rgb(&rgb_list, dx, dy);
+                // Crisp subtle translucent frosted divider blending outer & inner smoothly
+                let mid = 0.5375;
+                let edge_w = ((dist - mid).abs() / 0.0225).clamp(0.0, 1.0);
+                let (tr, tg, tb) = if dist >= mid {
+                    (or, og, ob)
+                } else {
+                    (ir, ig, ib)
+                };
+                // Soft silver-slate hairline (not pitch black)
+                let (sr, sg, sb) = (210.0f32, 220.0f32, 230.0f32);
+                let mix = 0.35 + 0.65 * edge_w;
+                (
+                    255,
+                    (sr * (1.0 - mix) + tr as f32 * mix) as u8,
+                    (sg * (1.0 - mix) + tg as f32 * mix) as u8,
+                    (sb * (1.0 - mix) + tb as f32 * mix) as u8,
+                )
             } else {
-                (255, ir, ig, ib)
+                // Subtle top-left specular sheen on inner jewel core
+                let spec_dx = dx + 0.16;
+                let spec_dy = dy + 0.16;
+                let spec = (1.0 - (spec_dx * spec_dx + spec_dy * spec_dy).sqrt() / 0.55)
+                    .clamp(0.0, 1.0)
+                    * 0.18;
+                let cr = (ir as f32 + (255.0 - ir as f32) * spec).clamp(0.0, 255.0) as u8;
+                let cg = (ig as f32 + (255.0 - ig as f32) * spec).clamp(0.0, 255.0) as u8;
+                let cb = (ib as f32 + (255.0 - ib as f32) * spec).clamp(0.0, 255.0) as u8;
+                (255, cr, cg, cb)
             };
 
             let idx = ((y * size + x) * 4) as usize;
@@ -369,8 +383,8 @@ impl Tray for XetunTray {
                 }
             }
             OperatingMode::AutoSwitch => {
-                let lb_info = if !snap.lb_groups.is_empty() {
-                    format!(" · {} LB Group(s)", snap.lb_groups.len())
+                let lb_info = if snap.total_lbs_count > 0 {
+                    format!(" · {} LB Group(s)", snap.total_lbs_count)
                 } else {
                     String::new()
                 };
@@ -436,16 +450,17 @@ impl Tray for XetunTray {
         let snap = self.snapshot.lock().unwrap().clone();
         let mut items: Vec<MenuItem<Self>> = Vec::new();
 
+        // 1. Clean Summary Report (Read-Only)
         let status_label = match snap.mode {
-            OperatingMode::Direct => "Status: Direct (Off)".to_string(),
+            OperatingMode::Direct => "● Status: Direct (Off)".to_string(),
             OperatingMode::AutoSwitch => {
                 if snap.auto_switch_tun {
-                    format!("Status: Auto-Switch (TUN · {} rules)", snap.enabled_rules_count)
+                    format!("● Status: Auto-Switch (TUN · {} rules)", snap.enabled_rules_count)
                 } else {
-                    format!("Status: Auto-Switch (SysProxy · {} rules)", snap.enabled_rules_count)
+                    format!("● Status: Auto-Switch (Proxy · {} rules)", snap.enabled_rules_count)
                 }
             }
-            OperatingMode::Fixed => format!("Status: Tunnel → {}", snap.active_proxy_name),
+            OperatingMode::Fixed => format!("● Status: Tunnel → {}", snap.active_proxy_name),
         };
 
         items.push(
@@ -457,21 +472,33 @@ impl Tray for XetunTray {
             .into(),
         );
 
-        if snap.mode != OperatingMode::Direct || snap.dedicated_ports_count > 0 {
-            items.push(
-                StandardItem {
-                    label: format!(
-                        "↓ {}/s  ↑ {}/s  ({} conns)",
-                        format_bytes(snap.telemetry.down_bytes_per_sec),
-                        format_bytes(snap.telemetry.up_bytes_per_sec),
-                        snap.telemetry.active_connections
-                    ),
-                    enabled: false,
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
+        items.push(
+            StandardItem {
+                label: format!(
+                    "↓ {}/s  ·  ↑ {}/s  ({} active)",
+                    format_bytes(snap.telemetry.down_bytes_per_sec),
+                    format_bytes(snap.telemetry.up_bytes_per_sec),
+                    snap.telemetry.active_connections
+                ),
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        items.push(
+            StandardItem {
+                label: format!(
+                    "Session: ↓ {}  ↑ {}  |  {} configs",
+                    format_bytes(snap.telemetry.total_download),
+                    format_bytes(snap.telemetry.total_upload),
+                    snap.total_configs_count
+                ),
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
+        );
 
         if let Some(err) = snap.last_error {
             items.push(
@@ -486,9 +513,10 @@ impl Tray for XetunTray {
 
         items.push(MenuItem::Separator);
 
+        // 2. Clean Mode Switcher (No cluttered config list!)
         items.push(
             CheckmarkItem {
-                label: "Direct (No Proxy)".to_string(),
+                label: "Direct (Off)".to_string(),
                 checked: snap.mode == OperatingMode::Direct,
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.tx.send(TrayAction::SetModeDirect);
@@ -500,7 +528,11 @@ impl Tray for XetunTray {
 
         items.push(
             CheckmarkItem {
-                label: "Auto-Switch (Rules)".to_string(),
+                label: if snap.auto_switch_tun {
+                    "Auto-Switch (TUN)".to_string()
+                } else {
+                    "Auto-Switch".to_string()
+                },
                 checked: snap.mode == OperatingMode::AutoSwitch,
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.tx.send(TrayAction::SetModeAutoSwitch);
@@ -510,57 +542,25 @@ impl Tray for XetunTray {
             .into(),
         );
 
-        if !snap.lb_groups.is_empty() {
-            items.push(MenuItem::Separator);
-            for (lbid, lbname, cnt, strat) in snap.lb_groups {
-                let checked = snap.mode == OperatingMode::Fixed && snap.active_proxy_id == lbid;
-                let id_clone = lbid.clone();
-                items.push(
-                    CheckmarkItem {
-                        label: format!(
-                            "⚡ Tunnel LB: {} ({} nodes · {})",
-                            lbname,
-                            cnt,
-                            strat.replace('_', "-")
-                        ),
-                        checked,
-                        activate: Box::new(move |this: &mut Self| {
-                            let _ = this.tx.send(TrayAction::SetModeFixed(id_clone.clone()));
-                        }),
-                        ..Default::default()
-                    }
-                    .into(),
-                );
+        items.push(
+            CheckmarkItem {
+                label: format!("Tunnel ({})", snap.tunnel_target_label),
+                checked: snap.mode == OperatingMode::Fixed,
+                enabled: snap.can_enable_tunnel,
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.tx.send(TrayAction::SetModeTunnel);
+                }),
+                ..Default::default()
             }
-        }
-
-        if !snap.proxies.is_empty() {
-            items.push(MenuItem::Separator);
-            for (pid, pname, proto, ping_opt) in snap.proxies {
-                let checked = snap.mode == OperatingMode::Fixed && snap.active_proxy_id == pid;
-                let id_clone = pid.clone();
-                let ping_tag = ping_opt
-                    .map(|ms| format!(" ({ms}ms)"))
-                    .unwrap_or_default();
-                items.push(
-                    CheckmarkItem {
-                        label: format!("Tunnel: [{proto}] {pname}{ping_tag}"),
-                        checked,
-                        activate: Box::new(move |this: &mut Self| {
-                            let _ = this.tx.send(TrayAction::SetModeFixed(id_clone.clone()));
-                        }),
-                        ..Default::default()
-                    }
-                    .into(),
-                );
-            }
-        }
+            .into(),
+        );
 
         items.push(MenuItem::Separator);
 
+        // 3. Open App UI & Full Quit
         items.push(
             StandardItem {
-                label: "Open Xetun Dashboard".to_string(),
+                label: "Open Xetun".to_string(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.tx.send(TrayAction::OpenUi);
                 }),
@@ -612,7 +612,7 @@ impl TrayController {
             mode: initial.mode.clone(),
             active_proxy_id: initial.active_proxy_id.clone(),
             last_error: initial.last_error.clone(),
-            menu_sig: (initial.lb_groups.len(), initial.proxies.len()),
+            menu_sig: (initial.total_lbs_count, initial.total_configs_count),
             last_push: Instant::now(),
             prev_had_speed: false,
         });
@@ -634,7 +634,7 @@ impl TrayController {
     pub fn update(&self, next: TraySnapshot) {
         let should_push = {
             let mut g = self.guard.lock().unwrap();
-            let menu_sig = (next.lb_groups.len(), next.proxies.len());
+            let menu_sig = (next.total_lbs_count, next.total_configs_count);
             let visual_or_state_changed = g.outer_colors != next.outer_colors
                 || g.inner_color != next.inner_color
                 || g.mode != next.mode

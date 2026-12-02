@@ -292,6 +292,64 @@ window.addEventListener('blur', closeContextMenu);
 // ==========================================================================
 // APPEARANCE & LIVE MULTI-COLOR RING
 // ==========================================================================
+const BUILTIN_THEMES = {
+  emerald: 'Emerald',
+  ocean: 'Ocean',
+  cobalt: 'Cobalt',
+  amethyst: 'Amethyst',
+  crimson: 'Crimson'
+};
+
+const CUSTOM_CSS_PROPS = [
+  '--bg-app', '--bg-surface', '--bg-elevated', '--bg-hover',
+  '--border-subtle', '--text-main', '--text-muted',
+  '--accent', '--accent-hover', '--accent-fg', '--accent-soft',
+  '--opt-bg', '--opt-fg'
+];
+
+function hexToRgbTuple(hex) {
+  const clean = (hex || '').replace('#', '').trim();
+  if (clean.length !== 6) return [24, 184, 143];
+  return [
+    parseInt(clean.slice(0, 2), 16) || 0,
+    parseInt(clean.slice(2, 4), 16) || 0,
+    parseInt(clean.slice(4, 6), 16) || 0
+  ];
+}
+
+function clearCustomThemeVars() {
+  const root = document.documentElement.style;
+  for (const p of CUSTOM_CSS_PROPS) root.removeProperty(p);
+}
+
+function applyCustomThemeVars(ct) {
+  const root = document.documentElement.style;
+  const [ar, ag, ab] = hexToRgbTuple(ct.accent);
+  const [tr, tg, tb] = hexToRgbTuple(ct.text_main);
+  const [er, eg, eb] = hexToRgbTuple(ct.bg_elevated);
+  const accentLum = (ar * 299 + ag * 587 + ab * 114) / 1000;
+
+  root.setProperty('--bg-app', ct.bg_app);
+  root.setProperty('--bg-surface', ct.bg_surface);
+  root.setProperty('--bg-elevated', ct.bg_elevated);
+  root.setProperty(
+    '--bg-hover',
+    `rgb(${Math.min(255, er + 14)}, ${Math.min(255, eg + 14)}, ${Math.min(255, eb + 14)})`
+  );
+  root.setProperty('--border-subtle', ct.border_subtle);
+  root.setProperty('--text-main', ct.text_main);
+  root.setProperty('--text-muted', `rgba(${tr}, ${tg}, ${tb}, 0.66)`);
+  root.setProperty('--accent', ct.accent);
+  root.setProperty(
+    '--accent-hover',
+    `rgb(${Math.max(0, ar - 15)}, ${Math.max(0, ag - 15)}, ${Math.max(0, ab - 15)})`
+  );
+  root.setProperty('--accent-fg', accentLum > 155 ? '#081c18' : '#ffffff');
+  root.setProperty('--accent-soft', `rgba(${ar}, ${ag}, ${ab}, 0.16)`);
+  root.setProperty('--opt-bg', ct.bg_surface);
+  root.setProperty('--opt-fg', ct.text_main);
+}
+
 function resolveEffectiveTheme(themeMode, backendPrefersDark) {
   if (themeMode === 'light') return 'light';
   if (themeMode === 'dark') return 'dark';
@@ -304,20 +362,81 @@ function resolveEffectiveTheme(themeMode, backendPrefersDark) {
   return 'dark';
 }
 
+function renderSavedCustomThemes(cfg) {
+  const wrap = $('saved-custom-themes-wrap');
+  const list = $('custom-themes-list');
+  if (!wrap || !list) return;
+  const customs = cfg.custom_themes || [];
+  wrap.classList.toggle('hidden', customs.length === 0);
+  list.innerHTML = '';
+
+  for (const ct of customs) {
+    const card = document.createElement('div');
+    card.className = `custom-theme-card${cfg.ui_skin === ct.id ? ' active' : ''}`;
+    const left = document.createElement('div');
+    left.style.cssText = 'display:flex;align-items:center;gap:8px;overflow:hidden;flex:1;';
+    const sw = document.createElement('span');
+    sw.className = 'skin-swatch';
+    sw.style.background = `linear-gradient(135deg, ${ct.accent}, ${ct.bg_elevated})`;
+    const title = document.createElement('strong');
+    title.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;';
+    title.textContent = ct.name;
+    left.append(sw, title);
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'btn btn-danger btn-table';
+    del.textContent = '✕';
+    del.title = 'Delete Custom Theme';
+    del.onclick = async (ev) => {
+      ev.stopPropagation();
+      const res = await api(`/api/themes/${encodeURIComponent(ct.id)}`, { method: 'DELETE' });
+      appState.config = res.config;
+      applyAppearance(appState.config, res.system_prefers_dark);
+      showToast(`Deleted theme "${ct.name}"`);
+    };
+
+    card.onclick = async () => {
+      const res = await api('/api/appearance', { method: 'POST', body: { ui_skin: ct.id } });
+      appState.config.ui_skin = res.ui_skin;
+      applyAppearance(appState.config, res.system_prefers_dark);
+      syncCustomColorInputsFromComputed(ct);
+      showToast(`Applied "${ct.name}"`);
+    };
+
+    card.append(left, del);
+    list.appendChild(card);
+  }
+}
+
 function applyAppearance(cfg, sysDark) {
-  const skin = ['manjaro', 'win11', 'macos'].includes(cfg.ui_skin) ? cfg.ui_skin : 'manjaro';
   const tmode = ['system', 'dark', 'light'].includes(cfg.theme_mode) ? cfg.theme_mode : 'system';
   const resolved = resolveEffectiveTheme(tmode, sysDark);
+  const customMatch = (cfg.custom_themes || []).find((t) => t.id === cfg.ui_skin);
 
-  document.documentElement.setAttribute('data-skin', skin);
   document.documentElement.setAttribute('data-theme', resolved);
 
+  let activeLabel = 'Emerald';
+  if (customMatch) {
+    document.documentElement.setAttribute('data-skin', 'emerald');
+    applyCustomThemeVars(customMatch);
+    activeLabel = customMatch.name;
+  } else {
+    clearCustomThemeVars();
+    const skin = BUILTIN_THEMES[cfg.ui_skin] ? cfg.ui_skin : 'emerald';
+    document.documentElement.setAttribute('data-skin', skin);
+    activeLabel = BUILTIN_THEMES[skin];
+  }
+
+  if ($('lbl-active-theme')) $('lbl-active-theme').textContent = activeLabel;
+
   document.querySelectorAll('[data-skin-choice]').forEach((el) => {
-    el.classList.toggle('active', el.getAttribute('data-skin-choice') === skin);
+    el.classList.toggle('active', !customMatch && el.getAttribute('data-skin-choice') === (BUILTIN_THEMES[cfg.ui_skin] ? cfg.ui_skin : 'emerald'));
   });
   document.querySelectorAll('[data-tmode]').forEach((el) => {
     el.classList.toggle('active', el.getAttribute('data-tmode') === tmode);
   });
+  renderSavedCustomThemes(cfg);
 }
 
 if (window.matchMedia) {
@@ -490,11 +609,15 @@ function renderAll() {
   renderTunnelMenu(config);
   renderTestTargetSelectors();
 
+  const webPort = appState.web_ui_port || window.location.port || 17895;
+  if ($('lbl-webui-addr')) {
+    $('lbl-webui-addr').textContent = `127.0.0.1:${webPort}`;
+  }
   const dedicatedCount = config.profiles.filter((p) => p.local_port_enabled && p.local_port).length;
   $('footer-ports').textContent =
     dedicatedCount > 0
-      ? `Mixed: 127.0.0.1:${config.mixed_port} · Dedicated: ${dedicatedCount}`
-      : `Mixed: 127.0.0.1:${config.mixed_port}`;
+      ? `Mixed: 127.0.0.1:${config.mixed_port} · Dedicated: ${dedicatedCount} · Web UI: 127.0.0.1:${webPort}`
+      : `Mixed: 127.0.0.1:${config.mixed_port} · Web UI: 127.0.0.1:${webPort}`;
 
   renderFooterTraffic();
   renderGroupTabs();
@@ -2318,6 +2441,7 @@ function openSubModal(prefillUrl = '', suggestedName = '', fromPaste = false) {
   }
   $('sub-url').value = prefillUrl;
   $('sub-name').value = suggestedName;
+  $('sub-interval').value = '0';
   $('sub-modal').classList.remove('hidden');
   setTimeout(() => {
     if (prefillUrl && suggestedName) {
@@ -2387,14 +2511,123 @@ $('btn-add-sub').onclick = async () => {
   await refreshState();
 };
 
-// Appearance & Desktop Shortcut
+// Theme Studio Modal, Web UI Launcher & Desktop Shortcut
+let editingCustomThemeId = null;
+
+function rgbCssToHex(val, fallback) {
+  if (!val) return fallback;
+  const v = val.trim();
+  if (/^#[0-9a-f]{6}$/i.test(v)) return v.toLowerCase();
+  const m = v.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  if (!m) return fallback;
+  return '#' + [m[1], m[2], m[3]].map((n) => Number(n).toString(16).padStart(2, '0')).join('');
+}
+
+function syncCustomColorInputsFromComputed(customTheme = null) {
+  if (customTheme) {
+    editingCustomThemeId = customTheme.id;
+    $('ctm-name').value = customTheme.name;
+    $('ctm-accent').value = rgbCssToHex(customTheme.accent, '#18b88f');
+    $('ctm-bg-app').value = rgbCssToHex(customTheme.bg_app, '#1b2023');
+    $('ctm-bg-surface').value = rgbCssToHex(customTheme.bg_surface, '#232a2e');
+    $('ctm-bg-elevated').value = rgbCssToHex(customTheme.bg_elevated, '#2c353a');
+    $('ctm-text-main').value = rgbCssToHex(customTheme.text_main, '#edf2f4');
+    $('ctm-border').value = rgbCssToHex(customTheme.border_subtle, '#425057');
+    return;
+  }
+  editingCustomThemeId = null;
+  $('ctm-name').value = '';
+  const cs = getComputedStyle(document.documentElement);
+  $('ctm-accent').value = rgbCssToHex(cs.getPropertyValue('--accent'), '#18b88f');
+  $('ctm-bg-app').value = rgbCssToHex(cs.getPropertyValue('--bg-app'), '#1b2023');
+  $('ctm-bg-surface').value = rgbCssToHex(cs.getPropertyValue('--bg-surface'), '#232a2e');
+  $('ctm-bg-elevated').value = rgbCssToHex(cs.getPropertyValue('--bg-elevated'), '#2c353a');
+  $('ctm-text-main').value = rgbCssToHex(cs.getPropertyValue('--text-main'), '#edf2f4');
+  $('ctm-border').value = rgbCssToHex(cs.getPropertyValue('--border-subtle'), '#425057');
+}
+
+function openThemeModal() {
+  closeAllHeaderMenus();
+  closeContextMenu();
+  const activeCustom = (appState?.config?.custom_themes || []).find(
+    (t) => t.id === appState?.config?.ui_skin
+  );
+  syncCustomColorInputsFromComputed(activeCustom || null);
+  $('theme-modal').classList.remove('hidden');
+}
+
+function closeThemeModal() {
+  $('theme-modal').classList.add('hidden');
+  if (appState?.config) {
+    applyAppearance(appState.config, appState.system_prefers_dark);
+  }
+}
+
+[$('btn-open-themes'), $('dd-btn-themes'), $('btn-settings-themes')].forEach((b) => {
+  if (b) b.onclick = openThemeModal;
+});
+[$('thm-close'), $('thm-done')].forEach((b) => {
+  if (b) b.onclick = closeThemeModal;
+});
+
+[
+  'ctm-accent', 'ctm-bg-app', 'ctm-bg-surface',
+  'ctm-bg-elevated', 'ctm-text-main', 'ctm-border'
+].forEach((id) => {
+  $(id).oninput = () => {
+    applyCustomThemeVars({
+      accent: $('ctm-accent').value,
+      bg_app: $('ctm-bg-app').value,
+      bg_surface: $('ctm-bg-surface').value,
+      bg_elevated: $('ctm-bg-elevated').value,
+      text_main: $('ctm-text-main').value,
+      border_subtle: $('ctm-border').value
+    });
+  };
+});
+
+$('btn-save-custom-theme').onclick = async () => {
+  const name = $('ctm-name').value.trim();
+  if (!name) {
+    showToast('Enter a name for your custom theme first');
+    $('ctm-name').focus();
+    return;
+  }
+  const existingSameName = (appState?.config?.custom_themes || []).find(
+    (t) => t.name.toLowerCase() === name.toLowerCase()
+  );
+  try {
+    const res = await api('/api/themes', {
+      method: 'POST',
+      body: {
+        id: existingSameName ? existingSameName.id : null,
+        name,
+        accent: $('ctm-accent').value,
+        bg_app: $('ctm-bg-app').value,
+        bg_surface: $('ctm-bg-surface').value,
+        bg_elevated: $('ctm-bg-elevated').value,
+        text_main: $('ctm-text-main').value,
+        border_subtle: $('ctm-border').value
+      }
+    });
+    appState.config = res.config;
+    appState.system_prefers_dark = res.system_prefers_dark;
+    applyAppearance(appState.config, res.system_prefers_dark);
+    editingCustomThemeId = res.theme_id;
+    showToast(`✓ Saved & applied theme "${name}"`);
+  } catch (e) {
+    showToast(e.message);
+  }
+};
+
 document.querySelectorAll('[data-skin-choice]').forEach((btn) => {
   btn.onclick = async () => {
     const skin = btn.getAttribute('data-skin-choice');
     const res = await api('/api/appearance', { method: 'POST', body: { ui_skin: skin } });
     appState.config.ui_skin = res.ui_skin;
     applyAppearance(appState.config, res.system_prefers_dark);
-    showToast('Theme updated');
+    syncCustomColorInputsFromComputed(null);
+    showToast(`Theme set to ${BUILTIN_THEMES[skin] || skin}`);
   };
 });
 
@@ -2405,8 +2638,24 @@ document.querySelectorAll('[data-tmode]').forEach((btn) => {
     appState.config.theme_mode = res.theme_mode;
     appState.system_prefers_dark = res.system_prefers_dark;
     applyAppearance(appState.config, res.system_prefers_dark);
+    const activeCustom = (appState.config.custom_themes || []).find(
+      (t) => t.id === appState.config.ui_skin
+    );
+    if (!activeCustom) syncCustomColorInputsFromComputed(null);
   };
 });
+
+async function handleOpenWebUiBrowser() {
+  closeAllHeaderMenus();
+  try {
+    const res = await api('/api/open-web-ui', { method: 'POST' });
+    showToast(`🌐 Opened Web UI (127.0.0.1:${res.port}) in browser`);
+  } catch (e) {
+    showToast(e.message);
+  }
+}
+$('dd-btn-open-webui').onclick = handleOpenWebUiBrowser;
+$('btn-settings-open-webui').onclick = handleOpenWebUiBrowser;
 
 async function handleCheckUpdate(openSettingsIfFound = false) {
   closeAllHeaderMenus();
@@ -2832,6 +3081,7 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     closeContextMenu();
     closeAllHeaderMenus();
+    closeThemeModal();
     document.querySelectorAll('.modal-backdrop').forEach((m) => m.classList.add('hidden'));
   } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'f') {
     e.preventDefault();

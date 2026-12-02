@@ -5,19 +5,20 @@ use std::process::Command;
 const XETUN_ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
   <defs>
     <linearGradient id="ring" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#00c896"/>
-      <stop offset="50%" stop-color="#2563eb"/>
-      <stop offset="100%" stop-color="#7c3aed"/>
+      <stop offset="0%" stop-color="#18b88f"/>
+      <stop offset="50%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#8b5cf6"/>
     </linearGradient>
-    <radialGradient id="core" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#34d399"/>
+    <radialGradient id="core" cx="38%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#6ee7b7"/>
+      <stop offset="55%" stop-color="#10b981"/>
       <stop offset="100%" stop-color="#059669"/>
     </radialGradient>
   </defs>
-  <rect x="8" y="8" width="112" height="112" rx="28" fill="#14181f"/>
-  <circle cx="64" cy="64" r="44" fill="none" stroke="url(#ring)" stroke-width="14"/>
-  <circle cx="64" cy="64" r="26" fill="#0b0e14"/>
-  <circle cx="64" cy="64" r="18" fill="url(#core)"/>
+  <rect x="8" y="8" width="112" height="112" rx="30" fill="#1e252a"/>
+  <circle cx="64" cy="64" r="41" fill="none" stroke="url(#ring)" stroke-width="18"/>
+  <circle cx="64" cy="64" r="30.5" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="2"/>
+  <circle cx="64" cy="64" r="29.5" fill="url(#core)"/>
 </svg>
 "##;
 

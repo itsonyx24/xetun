@@ -303,13 +303,41 @@ impl Default for Subscription {
             id: format!("sub_{}", &Uuid::new_v4().to_string()[..8]),
             name: "Subscription".to_string(),
             url: String::new(),
-            auto_update_hours: 12,
+            auto_update_hours: 0,
             last_updated: 0,
             upload_bytes: None,
             download_bytes: None,
             total_bytes: None,
             expire_timestamp: None,
             last_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomTheme {
+    pub id: String,
+    pub name: String,
+    pub bg_app: String,
+    pub bg_surface: String,
+    pub bg_elevated: String,
+    pub text_main: String,
+    pub border_subtle: String,
+    pub accent: String,
+}
+
+impl Default for CustomTheme {
+    fn default() -> Self {
+        Self {
+            id: format!("ctm_{}", &Uuid::new_v4().to_string()[..8]),
+            name: "Custom Theme".to_string(),
+            bg_app: "#1b2023".to_string(),
+            bg_surface: "#232a2e".to_string(),
+            bg_elevated: "#2c353a".to_string(),
+            text_main: "#edf2f4".to_string(),
+            border_subtle: "#425057".to_string(),
+            accent: "#18b88f".to_string(),
         }
     }
 }
@@ -339,11 +367,11 @@ impl Default for TestTarget {
 pub fn default_test_targets() -> Vec<TestTarget> {
     vec![
         TestTarget {
-            id: "tt_sens_gemini".to_string(),
-            name: "Google Gemini".to_string(),
-            url: "https://gemini.google.com/app".to_string(),
+            id: "tt_normal_cf".to_string(),
+            name: "Cloudflare".to_string(),
+            url: "https://cp.cloudflare.com/generate_204".to_string(),
             category: String::new(),
-            timeout_ms: 8000,
+            timeout_ms: 5000,
         },
         TestTarget {
             id: "tt_normal_google".to_string(),
@@ -353,11 +381,11 @@ pub fn default_test_targets() -> Vec<TestTarget> {
             timeout_ms: 5000,
         },
         TestTarget {
-            id: "tt_normal_cf".to_string(),
-            name: "Cloudflare".to_string(),
-            url: "https://cp.cloudflare.com/generate_204".to_string(),
+            id: "tt_sens_gemini".to_string(),
+            name: "Google Gemini".to_string(),
+            url: "https://gemini.google.com/app".to_string(),
             category: String::new(),
-            timeout_ms: 5000,
+            timeout_ms: 8000,
         },
         TestTarget {
             id: "tt_sens_github".to_string(),
@@ -375,7 +403,8 @@ pub struct XetunConfig {
     pub schema_version: u32,
     pub theme: String,
     pub theme_mode: String, // "system" | "dark" | "light"
-    pub ui_skin: String,    // "manjaro" | "win11" | "macos"
+    pub ui_skin: String,    // "emerald" | "ocean" | "cobalt" | "amethyst" | "crimson" | "ctm_..."
+    pub custom_themes: Vec<CustomTheme>,
     pub mode: OperatingMode,
     pub auto_switch_tun: bool,
     pub active_proxy_id: String,
@@ -409,10 +438,11 @@ impl Default for XetunConfig {
         let targets = default_test_targets();
         let active_tt = targets[0].id.clone();
         Self {
-            schema_version: 6,
+            schema_version: 7,
             theme: "dark".to_string(),
             theme_mode: "system".to_string(),
-            ui_skin: "manjaro".to_string(),
+            ui_skin: "emerald".to_string(),
+            custom_themes: Vec::new(),
             mode: OperatingMode::Direct,
             auto_switch_tun: false,
             active_proxy_id: String::new(),
@@ -507,6 +537,57 @@ pub fn config_file_path() -> PathBuf {
 
 pub fn daemon_info_path() -> PathBuf {
     config_dir().join("daemon.json")
+}
+
+pub fn daemon_lock_path() -> PathBuf {
+    config_dir().join("xetun-daemon.lock")
+}
+
+pub fn ui_lock_path() -> PathBuf {
+    config_dir().join("xetun-ui.lock")
+}
+
+/// Try to acquire an OS kernel exclusive non-blocking file lock (`flock` on Unix).
+/// Returns `Some(File)` if this process now holds the lock (released automatically on drop/exit),
+/// or `None` if another Xetun instance is already holding it.
+pub fn try_acquire_instance_lock(path: &std::path::Path) -> Option<fs::File> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+            .ok()?;
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc == 0 {
+            Some(file)
+        } else {
+            None
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(path)
+            .ok()
+    }
 }
 
 pub fn singbox_runtime_config_path() -> PathBuf {
@@ -862,8 +943,33 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
         cfg.schema_version = 4;
     }
 
-    if !matches!(cfg.ui_skin.as_str(), "manjaro" | "win11" | "macos") {
-        cfg.ui_skin = "manjaro".to_string();
+    // Migrate legacy OS-named theme IDs to clean color-palette names
+    match cfg.ui_skin.as_str() {
+        "manjaro" => cfg.ui_skin = "emerald".to_string(),
+        "win11" => cfg.ui_skin = "ocean".to_string(),
+        "macos" => cfg.ui_skin = "cobalt".to_string(),
+        _ => {}
+    }
+
+    for ct in &mut cfg.custom_themes {
+        if ct.id.trim().is_empty() || !ct.id.starts_with("ctm_") {
+            ct.id = format!("ctm_{}", &Uuid::new_v4().to_string()[..8]);
+        }
+        if ct.name.trim().is_empty() {
+            ct.name = "Custom Theme".to_string();
+        } else {
+            ct.name = ct.name.trim().to_string();
+        }
+    }
+
+    let valid_custom_theme_ids: HashSet<String> =
+        cfg.custom_themes.iter().map(|t| t.id.clone()).collect();
+    if !matches!(
+        cfg.ui_skin.as_str(),
+        "emerald" | "ocean" | "cobalt" | "amethyst" | "crimson"
+    ) && !valid_custom_theme_ids.contains(&cfg.ui_skin)
+    {
+        cfg.ui_skin = "emerald".to_string();
     }
     if !matches!(cfg.theme_mode.as_str(), "system" | "dark" | "light") {
         cfg.theme_mode = "system".to_string();
@@ -879,29 +985,29 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
             cfg.test_targets
                 .retain(|t| t.id != "tt_media_youtube" && t.id != "tt_sens_openai");
         }
-        // Guarantee all 4 core default targets exist (Gemini, Google, Cloudflare, GitHub)
+        // Guarantee all 4 core default targets exist (Cloudflare, Google, Google Gemini, GitHub)
         for def in default_test_targets().into_iter().rev() {
             let exists = cfg
                 .test_targets
                 .iter()
                 .any(|t| t.id == def.id || t.url.trim().eq_ignore_ascii_case(def.url.trim()));
             if !exists {
-                if def.id == "tt_sens_gemini" {
+                if def.id == "tt_normal_cf" {
                     cfg.test_targets.insert(0, def);
                 } else {
                     cfg.test_targets.push(def);
                 }
             }
         }
-        if prev_schema < 6 {
+        if prev_schema < 7 {
             if let Some(pos) = cfg
                 .test_targets
                 .iter()
-                .position(|t| t.url.contains("gemini.google.com"))
+                .position(|t| t.id == "tt_normal_cf" || t.url.contains("cp.cloudflare.com"))
             {
                 if pos > 0 {
-                    let gem = cfg.test_targets.remove(pos);
-                    cfg.test_targets.insert(0, gem);
+                    let cf = cfg.test_targets.remove(pos);
+                    cfg.test_targets.insert(0, cf);
                 }
             }
         }
@@ -911,7 +1017,6 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
         if t.id.trim().is_empty() {
             t.id = format!("tt_{}", &Uuid::new_v4().to_string()[..8]);
         }
-        // Strip legacy prefixes like "Sensitive · ", "Normal · ", "Media · "
         for prefix in [
             "Sensitive · ",
             "Normal · ",
@@ -939,8 +1044,15 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
         }
     }
 
-    if prev_schema < 6 {
-        cfg.schema_version = 6;
+    if prev_schema < 7 {
+        if let Some(cf) = cfg
+            .test_targets
+            .iter()
+            .find(|t| t.id == "tt_normal_cf" || t.url.contains("cp.cloudflare.com"))
+        {
+            cfg.active_test_target_id = cf.id.clone();
+        }
+        cfg.schema_version = 7;
     }
 
     if prev_schema < 3 && cfg.active_test_target_id == "tt_normal_google" {
@@ -1235,5 +1347,27 @@ mod tests {
         // Only when Fixed (Tunnel) mode explicitly selects lb_auto_default does it activate!
         cfg.active_proxy_id = "lb_auto_default".into();
         assert_eq!(cfg.referenced_load_balancers().len(), 1);
+    }
+
+    #[test]
+    fn single_instance_flock_blocks_second_handle_and_defaults_cloudflare() {
+        let cfg = XetunConfig::default();
+        assert_eq!(cfg.active_test_target_id, "tt_normal_cf");
+        assert_eq!(cfg.ui_skin, "emerald");
+        assert_eq!(Subscription::default().auto_update_hours, 0);
+
+        let lock_path = std::env::temp_dir().join(format!(
+            "xetun_lock_test_{}.lock",
+            Uuid::new_v4()
+        ));
+        let first = try_acquire_instance_lock(&lock_path);
+        assert!(first.is_some());
+        let second = try_acquire_instance_lock(&lock_path);
+        assert!(second.is_none());
+        drop(first);
+        let third = try_acquire_instance_lock(&lock_path);
+        assert!(third.is_some());
+        drop(third);
+        let _ = fs::remove_file(&lock_path);
     }
 }
