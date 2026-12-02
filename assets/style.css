@@ -417,6 +417,10 @@ html, body {
   gap: 8px;
   font-size: 11.5px;
 }
+.mode-sub-row.mode-sub-hidden {
+  visibility: hidden;
+  pointer-events: none;
+}
 
 .tun-chk-label {
   display: inline-flex;

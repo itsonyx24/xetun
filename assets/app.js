@@ -538,6 +538,7 @@ function updateLiveTelemetryDom() {
   $('mp-autoswitch').className = `mode-pill${config.mode === 'auto_switch' ? ' active-auto' : ''}`;
   $('mp-tunnel').className = `mode-pill${config.mode === 'fixed' ? ' active-tunnel' : ''}`;
   $('chk-autoswitch-tun').checked = Boolean(config.auto_switch_tun);
+  $('autoswitch-tun-row').classList.toggle('mode-sub-hidden', config.mode !== 'auto_switch');
 
   if (config.mode === 'proxy_only') {
     leftColor = CUBE_GREEN_LEFT;
