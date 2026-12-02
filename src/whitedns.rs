@@ -64,19 +64,11 @@ pub fn ensure_masterdns_binary() -> Result<PathBuf, String> {
     let bin_dir = ensure_runtime_engine_dir()?;
     let bin_path = bin_dir.join("masterdns-client");
     let ver_path = bin_dir.join("masterdns-client.version");
-    let expected_stamp = format!("{}:{}", MASTERDNS_BUNDLED_VERSION, env!("CARGO_PKG_VERSION"));
 
     if let (Ok(meta), Ok(ver)) = (fs::metadata(&bin_path), fs::read_to_string(&ver_path)) {
-        if meta.is_file() && ver.trim() == expected_stamp {
+        if meta.is_file() && ver.trim() == MASTERDNS_BUNDLED_VERSION {
             let expected_len = embedded_masterdns_expected_len()?;
             if meta.len() as usize == expected_len {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if (meta.permissions().mode() & 0o777) != 0o500 {
-                        let _ = fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o500));
-                    }
-                }
                 return Ok(bin_path);
             }
         }
@@ -100,7 +92,7 @@ pub fn ensure_masterdns_binary() -> Result<PathBuf, String> {
     }
     fs::rename(&tmp_path, &bin_path)
         .map_err(|e| format!("Failed finalizing WhiteDNS engine binary: {e}"))?;
-    let _ = fs::write(&ver_path, &expected_stamp);
+    let _ = fs::write(&ver_path, MASTERDNS_BUNDLED_VERSION);
 
     Ok(bin_path)
 }

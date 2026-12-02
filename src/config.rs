@@ -564,6 +564,18 @@ pub fn ensure_runtime_engine_dir() -> Result<PathBuf, String> {
 
 pub fn cleanup_legacy_visible_runtime_files() {
     let base = config_dir();
+    if let Ok(eng) = ensure_runtime_engine_dir() {
+        // Migrate existing authorized sing-box inode via rename so cap_net_admin is preserved!
+        let old_sb = base.join("bin").join("sing-box");
+        let new_sb = eng.join("sing-box");
+        if old_sb.is_file() && !new_sb.exists() {
+            let _ = fs::rename(&old_sb, &new_sb);
+            let old_ver = base.join("bin").join("sing-box.version");
+            if old_ver.is_file() {
+                let _ = fs::rename(&old_ver, eng.join("sing-box.version"));
+            }
+        }
+    }
     let _ = fs::remove_dir_all(base.join("bin"));
     let _ = fs::remove_dir_all(base.join("whitedns-runtime"));
     let _ = fs::remove_file(base.join("singbox-runtime.json"));

@@ -194,12 +194,26 @@ fn main() {
             let _ = fs::set_permissions(daemon_info_path(), fs::Permissions::from_mode(0o600));
         }
 
-        let _ = state.apply_runtime().await;
+        let init_res = state.apply_runtime().await;
 
         let router = build_router(state.clone());
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
+
+        if init_res.is_err() {
+            let boot_state = state.clone();
+            tokio::spawn(async move {
+                let uses_tun = {
+                    let c = boot_state.config.read().await;
+                    c.mode == OperatingMode::Fixed
+                        || (c.mode == OperatingMode::AutoSwitch && c.auto_switch_tun)
+                };
+                if uses_tun && ensure_tun_authorized().await.is_ok() {
+                    let _ = boot_state.apply_runtime().await;
+                }
+            });
+        }
 
         // Event-driven live telemetry & active-config ring color updater (zero idle polling)
         let tray_state = state.clone();
