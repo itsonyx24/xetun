@@ -11,6 +11,14 @@ pub const DIRECT_INNER_COLOR: &str = "#52525b";
 pub const ACTIVE_INNER_COLOR: &str = "#10b981";
 pub const ERROR_INNER_COLOR: &str = "#f59e0b";
 
+// 3D Split-Cube Brand Logo Colors (Left Half / Right Half)
+pub const CUBE_GREY_LEFT: &str = "#525860";
+pub const CUBE_GREY_RIGHT: &str = "#8e959e";
+pub const CUBE_RED_LEFT: &str = "#b8121f";
+pub const CUBE_RED_RIGHT: &str = "#ff1e2e";
+pub const CUBE_GREEN_LEFT: &str = "#069946";
+pub const CUBE_GREEN_RIGHT: &str = "#0ee868";
+
 pub const PROXY_COLOR_PALETTE: &[&str] = &[
     "#2563eb", // Cobalt Blue
     "#0891b2", // Cyan
@@ -32,6 +40,7 @@ pub const PROXY_COLOR_PALETTE: &[&str] = &[
 #[serde(rename_all = "snake_case")]
 pub enum OperatingMode {
     Direct,
+    ProxyOnly,
     AutoSwitch,
     Fixed,
 }
@@ -498,7 +507,7 @@ impl XetunConfig {
     pub fn referenced_load_balancers(&self) -> Vec<&LoadBalanceGroup> {
         match self.mode {
             OperatingMode::Direct => Vec::new(),
-            OperatingMode::Fixed => self
+            OperatingMode::Fixed | OperatingMode::ProxyOnly => self
                 .load_balancers
                 .iter()
                 .filter(|lb| lb.enabled && !lb.proxy_ids.is_empty() && lb.id == self.active_proxy_id)

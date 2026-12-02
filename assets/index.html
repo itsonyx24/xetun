@@ -51,9 +51,6 @@
             <button type="button" class="dd-item" id="dd-btn-themes">
               <span>🎨 Theme Studio...</span>
             </button>
-            <button type="button" class="dd-item" id="dd-btn-open-webui">
-              <span>🌐 Open Web UI in Browser</span>
-            </button>
             <button type="button" class="dd-item" id="dd-btn-check-update">
               <span>↻ Check for Updates</span>
             </button>
@@ -63,23 +60,43 @@
             <button type="button" class="dd-item" id="dd-btn-export">
               <span>💾 Export JSON Backup</span>
             </button>
+            <div class="dd-divider"></div>
+            <button type="button" class="dd-item" id="dd-btn-about">
+              <span>ℹ️ About</span>
+            </button>
           </div>
         </div>
       </div>
 
-      <!-- Ring Indicator + Mode Controls (No Theme Tag) -->
+      <!-- 3D Split-Cube Indicator + 4-Mode Controls -->
       <div class="header-right">
-        <button class="ring-tile-btn" id="btn-power-toggle" title="Click to toggle Direct (Off) / Active">
-          <div class="dual-preview" id="tray-preview">
-            <div class="dual-well">
-              <div class="dual-inner" id="tray-preview-inner"></div>
-            </div>
-          </div>
+        <button class="ring-tile-btn" id="btn-power-toggle" title="Click to toggle Off / Active">
+          <svg class="cube-logo-svg" id="header-cube-svg" viewBox="0 0 128 128" width="34" height="34" aria-hidden="true">
+            <defs>
+              <linearGradient id="hc-left-top" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#68707a"/><stop offset="100%" stop-color="#525860"/>
+              </linearGradient>
+              <linearGradient id="hc-left-front" x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#4b5159"/><stop offset="100%" stop-color="#373c42"/>
+              </linearGradient>
+              <linearGradient id="hc-right-top" x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#a8b0ba"/><stop offset="100%" stop-color="#8e959e"/>
+              </linearGradient>
+              <linearGradient id="hc-right-front" x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#878e98"/><stop offset="100%" stop-color="#6b717a"/>
+              </linearGradient>
+            </defs>
+            <path d="M 59 14 L 18 37 Q 14 39.5 14 44 L 59 65 Z" fill="url(#hc-left-top)"/>
+            <path d="M 14 44 L 59 65 L 59 114 L 18 91 Q 14 88.5 14 84 Z" fill="url(#hc-left-front)"/>
+            <path d="M 69 14 L 110 37 Q 114 39.5 114 44 L 69 65 Z" fill="url(#hc-right-top)"/>
+            <path d="M 114 44 L 114 84 Q 114 88.5 110 91 L 69 114 L 69 65 Z" fill="url(#hc-right-front)"/>
+          </svg>
         </button>
 
         <div class="mode-stack">
           <div class="mode-pills">
-            <button type="button" class="mode-pill" id="mp-direct">Direct</button>
+            <button type="button" class="mode-pill" id="mp-direct" title="Completely off (stops proxy ports & TUN)">Off</button>
+            <button type="button" class="mode-pill" id="mp-proxy" title="Proxy Ports Only: serves Mixed Port & Dedicated Local Ports without TUN or OS System Proxy">Proxy</button>
             <button type="button" class="mode-pill" id="mp-autoswitch">Auto-Switch</button>
             <div class="dd-wrap" id="wrap-tunnel">
               <button type="button" class="mode-pill" id="mp-tunnel" title="Tunnel (TUN) routes traffic strictly to ONE chosen config or ONE chosen Load Balancer">
@@ -267,8 +284,8 @@
     <main class="page-panel hidden" id="page-settings">
       <div class="settings-grid">
         <div class="card">
-          <h3>Themes, Web UI &amp; Desktop</h3>
-          <p class="muted">Customize Xetun's color palette, launch the authenticated local Web UI in any browser, or add a desktop shortcut.</p>
+          <h3>Themes &amp; Desktop</h3>
+          <p class="muted">Customize Xetun's color palette or install a launcher shortcut on your Desktop &amp; App Menu.</p>
 
           <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
             <div>
@@ -276,15 +293,6 @@
               <div class="muted" style="margin:2px 0 0; font-size:11.5px;">Switch presets, sync Dark/Light mode, or build &amp; save your own custom theme</div>
             </div>
             <button class="btn btn-primary" id="btn-settings-themes">🎨 Customize Theme...</button>
-          </div>
-
-          <div class="divider"></div>
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
-            <div>
-              <strong>Local Web UI · <span class="mono" id="lbl-webui-addr">127.0.0.1:17895</span></strong>
-              <div class="muted" style="margin:2px 0 0; font-size:11.5px;">Protected by per-session token (local loopback only)</div>
-            </div>
-            <button class="btn" id="btn-settings-open-webui">🌐 Open in Browser</button>
           </div>
 
           <div class="divider"></div>
@@ -363,11 +371,41 @@
       </div>
     </main>
 
+    <!-- PAGE 5: ABOUT -->
+    <main class="page-panel hidden" id="page-about">
+      <div class="about-wrap">
+        <div class="about-card">
+          <svg class="about-logo-svg" viewBox="0 0 128 128" width="76" height="76" aria-hidden="true">
+            <defs>
+              <linearGradient id="ab-lt" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#10b956"/><stop offset="100%" stop-color="#068a40"/>
+              </linearGradient>
+              <linearGradient id="ab-lf" x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#057a37"/><stop offset="100%" stop-color="#035c28"/>
+              </linearGradient>
+              <linearGradient id="ab-rt" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#38ff8c"/><stop offset="100%" stop-color="#0ee868"/>
+              </linearGradient>
+              <linearGradient id="ab-rf" x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#0cd45e"/><stop offset="100%" stop-color="#07a448"/>
+              </linearGradient>
+            </defs>
+            <path d="M 59 14 L 18 37 Q 14 39.5 14 44 L 59 65 Z" fill="url(#ab-lt)"/>
+            <path d="M 14 44 L 59 65 L 59 114 L 18 91 Q 14 88.5 14 84 Z" fill="url(#ab-lf)"/>
+            <path d="M 69 14 L 110 37 Q 114 39.5 114 44 L 69 65 Z" fill="url(#ab-rt)"/>
+            <path d="M 114 44 L 114 84 Q 114 88.5 110 91 L 69 114 L 69 65 Z" fill="url(#ab-rf)"/>
+          </svg>
+          <h2 class="about-title">Xetun</h2>
+          <div class="about-version mono" id="about-version">v2.1.0</div>
+        </div>
+      </div>
+    </main>
+
     <!-- Live Status Bar -->
     <footer class="status-bar">
       <div class="status-left">
         <span class="dot" id="footer-dot" style="background:#52525b"></span>
-        <span id="footer-status">Direct (Off)</span>
+        <span id="footer-status">Off</span>
       </div>
       <div class="status-center mono" id="footer-ports">Mixed: 127.0.0.1:10808</div>
       <div class="status-right mono" id="footer-traffic">↓ 0 B/s ↑ 0 B/s  |  Total: 0 B↓ 0 B↑</div>

@@ -756,7 +756,7 @@ pub fn generate_singbox_config_with_runtime(
     }
 
     let mut dedicated_route_rules: Vec<Value> = Vec::new();
-    if !rt.probe_only {
+    if !rt.probe_only && cfg.mode != OperatingMode::Direct {
         for p in &cfg.profiles {
             if p.local_port_enabled {
                 if let Some(port) = p.local_port {
@@ -1010,6 +1010,33 @@ pub fn generate_singbox_config_with_runtime(
                     final_outbound = cfg.auto_fallback_target.clone();
                 }
             }
+            OperatingMode::ProxyOnly => {
+                // Mixed port routes to chosen active proxy/LB (or first available profile),
+                // while each dedicated local port routes strictly to its own profile via dedicated_route_rules.
+                let mixed_target = if valid_target(&cfg.active_proxy_id) {
+                    Some(cfg.active_proxy_id.clone())
+                } else if let Some(first_lb) = active_lbs.first() {
+                    Some(first_lb.id.clone())
+                } else {
+                    cfg.profiles.first().map(|p| p.id.clone())
+                };
+                if let Some(t) = mixed_target {
+                    if !target_supports_udp_reliable(cfg, &t) {
+                        route_rules.push(json!({
+                            "network": "udp",
+                            "port": [443],
+                            "action": "reject"
+                        }));
+                    }
+                    if is_socks_lb(&t) {
+                        route_rules.push(json!({
+                            "network": "udp",
+                            "outbound": format!("{t}-urltest")
+                        }));
+                    }
+                    final_outbound = t;
+                }
+            }
             OperatingMode::Direct => {}
         }
     }
@@ -1150,7 +1177,8 @@ impl SingBoxProcess {
         self.stop();
         self.last_error = None;
 
-        if cfg.mode == OperatingMode::Direct && !has_enabled_dedicated_ports(cfg) {
+        // Direct ("Off") mode stops sing-box completely (no TUN, no mixed port, no dedicated ports)
+        if cfg.mode == OperatingMode::Direct {
             return Ok(());
         }
 
@@ -1426,9 +1454,9 @@ mod tests {
     }
 
     #[test]
-    fn dedicated_port_generates_valid_direct_mode_singbox_config() {
+    fn dedicated_port_generates_valid_proxy_only_singbox_config() {
         let mut cfg = XetunConfig::default();
-        cfg.mode = OperatingMode::Direct;
+        cfg.mode = OperatingMode::ProxyOnly;
 
         let mut p = ProxyProfile::default();
         p.id = "p_ded".into();
@@ -1439,8 +1467,9 @@ mod tests {
         assert!(has_enabled_dedicated_ports(&cfg));
         let val = generate_singbox_config(&cfg).unwrap();
         let inbounds = val["inbounds"].as_array().unwrap();
-        assert_eq!(inbounds.len(), 1);
-        assert_eq!(inbounds[0]["tag"], "port-in-p_ded");
-        assert_eq!(inbounds[0]["listen_port"], 2080);
+        assert_eq!(inbounds.len(), 2);
+        assert!(inbounds.iter().any(|i| i["tag"] == "mixed-in"));
+        assert!(inbounds.iter().any(|i| i["tag"] == "port-in-p_ded" && i["listen_port"] == 2080));
+        assert!(!inbounds.iter().any(|i| i["tag"] == "tun-in"));
     }
 }

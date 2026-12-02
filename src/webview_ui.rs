@@ -10,6 +10,7 @@ use wry::{WebViewBuilder, WebViewBuilderExtUnix};
 use crate::config::{try_acquire_instance_lock, ui_lock_path};
 
 pub const XETUN_WINDOW_TITLE: &str = "Xetun — Proxy & Traffic Router";
+pub const XETUN_WEBVIEW_UA: &str = "XetunDesktopWebView/2.1";
 
 /// Best-effort raise/focus of an already-open Xetun window on Linux X11/Wayland/KDE.
 pub fn focus_existing_xetun_window() {
@@ -29,8 +30,9 @@ pub fn focus_existing_xetun_window() {
     }
 }
 
-/// Launch a single-instance lightweight native WebKitGTK window pointing to the local Xetun daemon.
-/// Strictly protected by an OS kernel `flock` (`xetun-ui.lock`) so duplicate UI windows can NEVER open.
+/// Launch a single-instance lightweight native WebKitGTK window pointing to Xetun's private loopback IPC.
+/// Strictly protected by an OS kernel `flock` (`xetun-ui.lock`) so duplicate UI windows can NEVER open,
+/// and authenticated with our private desktop User-Agent + per-session token so browsers cannot access it.
 pub fn run_webview_window(port: u16, token: &str) -> Result<(), String> {
     let Some(ui_lock_file) = try_acquire_instance_lock(&ui_lock_path()) else {
         focus_existing_xetun_window();
@@ -52,6 +54,7 @@ pub fn run_webview_window(port: u16, token: &str) -> Result<(), String> {
         .ok_or_else(|| "Missing default GTK container on window".to_string())?;
 
     let _webview = WebViewBuilder::new()
+        .with_user_agent(XETUN_WEBVIEW_UA)
         .with_url(&url)
         .build_gtk(vbox)
         .map_err(|e| format!("Failed building WebView: {e}"))?;

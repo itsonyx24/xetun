@@ -51,8 +51,10 @@ fn notify_existing_daemon_show_ui(info: &DaemonInfo) {
         let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
         let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
         let req = format!(
-            "POST /api/ui/show HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Xetun-Token: {}\r\nContent-Length: 2\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{}}",
-            info.port, info.token
+            "POST /api/ui/show HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUser-Agent: {}\r\nX-Xetun-Token: {}\r\nContent-Length: 2\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{}}",
+            info.port,
+            webview_ui::XETUN_WEBVIEW_UA,
+            info.token
         );
         let _ = stream.write_all(req.as_bytes());
         let mut buf = [0u8; 256];
@@ -148,12 +150,10 @@ fn main() {
 
         spawn_clash_collector(Arc::clone(&logs), Arc::clone(&clash_port));
 
-        let listener = match tokio::net::TcpListener::bind("127.0.0.1:17895").await {
-            Ok(l) => l,
-            Err(_) => tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("Failed binding local control server"),
-        };
+        // Bind strictly to an ephemeral random loopback port (no public/fixed Web UI port!)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Failed binding private local IPC server");
         let bound_port = listener.local_addr().unwrap().port();
 
         let initial_snap =
@@ -185,6 +185,11 @@ fn main() {
             daemon_info_path(),
             serde_json::to_string(&info).unwrap_or_default(),
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(daemon_info_path(), fs::Permissions::from_mode(0o600));
+        }
 
         let _ = state.apply_runtime().await;
 
@@ -249,6 +254,14 @@ fn main() {
                             {
                                 let mut c = state.config.write().await;
                                 c.mode = OperatingMode::Direct;
+                                let _ = save_config(&c);
+                            }
+                            let _ = state.apply_runtime().await;
+                        }
+                        TrayAction::SetModeProxyOnly => {
+                            {
+                                let mut c = state.config.write().await;
+                                c.mode = OperatingMode::ProxyOnly;
                                 let _ = save_config(&c);
                             }
                             let _ = state.apply_runtime().await;

@@ -447,38 +447,103 @@ if (window.matchMedia) {
   });
 }
 
-function buildRingCss(colors) {
-  if (!colors || colors.length === 0) return '#3f3f46';
-  if (colors.length === 1) return colors[0];
-  const step = 360 / colors.length;
-  const stops = colors.map((c, idx) => {
-    const start = (idx * step).toFixed(1);
-    const end = ((idx + 1) * step).toFixed(1);
-    return `${c} ${start}deg ${end}deg`;
-  });
-  return `conic-gradient(from 0deg, ${stops.join(', ')})`;
+const CUBE_GREY_LEFT = '#525860';
+const CUBE_GREY_RIGHT = '#8e959e';
+const CUBE_RED_LEFT = '#b8121f';
+const CUBE_RED_RIGHT = '#ff1e2e';
+const CUBE_GREEN_LEFT = '#069946';
+const CUBE_GREEN_RIGHT = '#0ee868';
+
+function shadeHexColor(hex, mult, lift) {
+  const [r, g, b] = hexToRgbTuple(hex);
+  const sr = Math.max(0, Math.min(255, Math.round(r * mult + (255 - r) * lift)));
+  const sg = Math.max(0, Math.min(255, Math.round(g * mult + (255 - g) * lift)));
+  const sb = Math.max(0, Math.min(255, Math.round(b * mult + (255 - b) * lift)));
+  return `rgb(${sr}, ${sg}, ${sb})`;
+}
+
+function setGradientStops(gradId, stops) {
+  const grad = $(gradId);
+  if (!grad) return;
+  grad.innerHTML = '';
+  for (const [offset, color] of stops) {
+    const s = document.createElementNS('http://www.w3.org/2000/svg', 'stop');
+    s.setAttribute('offset', offset);
+    s.setAttribute('stop-color', color);
+    grad.appendChild(s);
+  }
+}
+
+function renderHeaderSplitCube(leftHex, rightColors) {
+  const rlist = rightColors && rightColors.length > 0 ? rightColors : [CUBE_GREY_RIGHT];
+
+  // Left half 3D facets
+  setGradientStops('hc-left-top', [
+    ['0%', shadeHexColor(leftHex, 1.10, 0.08)],
+    ['100%', shadeHexColor(leftHex, 0.98, 0.0)]
+  ]);
+  setGradientStops('hc-left-front', [
+    ['0%', shadeHexColor(leftHex, 0.90, 0.0)],
+    ['100%', shadeHexColor(leftHex, 0.72, 0.0)]
+  ]);
+
+  // Right half 3D facets (supports single color OR stacked multi-color live proxy flows!)
+  if (rlist.length === 1) {
+    const c = rlist[0];
+    setGradientStops('hc-right-top', [
+      ['0%', shadeHexColor(c, 1.06, 0.22)],
+      ['100%', shadeHexColor(c, 1.02, 0.08)]
+    ]);
+    setGradientStops('hc-right-front', [
+      ['0%', shadeHexColor(c, 1.0, 0.0)],
+      ['100%', shadeHexColor(c, 0.84, 0.0)]
+    ]);
+  } else {
+    const topStops = [];
+    const frontStops = [];
+    const step = 100 / rlist.length;
+    rlist.forEach((c, i) => {
+      const a = (i * step).toFixed(1) + '%';
+      const b = ((i + 1) * step).toFixed(1) + '%';
+      topStops.push([a, shadeHexColor(c, 1.05, 0.16)], [b, shadeHexColor(c, 1.02, 0.10)]);
+      frontStops.push([a, shadeHexColor(c, 1.0, 0.0)], [b, shadeHexColor(c, 0.88, 0.0)]);
+    });
+    setGradientStops('hc-right-top', topStops);
+    setGradientStops('hc-right-front', frontStops);
+  }
 }
 
 function updateLiveTelemetryDom() {
   if (!appState) return;
-  const { config, last_error } = appState;
+  const { config } = appState;
   const lbs = config.load_balancers || [];
   const activeProxy = config.profiles.find((p) => p.id === config.active_proxy_id);
   const activeLb = lbs.find((lb) => lb.enabled && lb.id === config.active_proxy_id);
 
-  let outerColors = ['#3f3f46'];
-  let innerColor = '#52525b';
-  let statusText = 'Direct (Off)';
+  let leftColor = CUBE_GREY_LEFT;
+  let rightColors = [CUBE_GREY_RIGHT];
+  let statusText = 'Off';
   const activeOutbounds = liveTelemetry.active_outbounds || [];
   const activeProfileIds = new Set();
 
   $('mp-direct').className = `mode-pill${config.mode === 'direct' ? ' active-direct' : ''}`;
+  $('mp-proxy').className = `mode-pill${config.mode === 'proxy_only' ? ' active-proxy' : ''}`;
   $('mp-autoswitch').className = `mode-pill${config.mode === 'auto_switch' ? ' active-auto' : ''}`;
   $('mp-tunnel').className = `mode-pill${config.mode === 'fixed' ? ' active-tunnel' : ''}`;
   $('chk-autoswitch-tun').checked = Boolean(config.auto_switch_tun);
 
-  if (config.mode === 'auto_switch') {
-    innerColor = last_error ? '#f59e0b' : '#10b981';
+  if (config.mode === 'proxy_only') {
+    leftColor = CUBE_GREEN_LEFT;
+    rightColors = [CUBE_GREEN_RIGHT];
+    $('mp-tunnel-label').textContent = 'Tunnel ▾';
+    const dedicatedCount = config.profiles.filter((p) => p.local_port_enabled && p.local_port).length;
+    statusText = dedicatedCount > 0
+      ? `Proxy Ports · Mixed + ${dedicatedCount} Dedicated`
+      : `Proxy Ports · Mixed 127.0.0.1:${config.mixed_port}`;
+    for (const tag of activeOutbounds) {
+      if (config.profiles.some((x) => x.id === tag)) activeProfileIds.add(tag);
+    }
+  } else if (config.mode === 'auto_switch') {
     const flowColors = [];
     const flowNames = [];
 
@@ -498,38 +563,40 @@ function updateLiveTelemetryDom() {
       }
     }
 
-    outerColors = flowColors.length > 0 ? flowColors : ['#dc2626'];
+    leftColor = config.auto_switch_tun ? CUBE_RED_LEFT : CUBE_GREEN_LEFT;
+    rightColors = flowColors.length > 0 ? flowColors : [CUBE_GREY_RIGHT];
     $('mp-tunnel-label').textContent = 'Tunnel ▾';
-    const baseMode = config.auto_switch_tun ? 'Auto-Switch (TUN)' : 'Auto-Switch (SysProxy)';
+    const baseMode = config.auto_switch_tun ? 'Auto-Switch (TUN)' : 'Auto-Switch (Proxy)';
     statusText = flowNames.length > 0
       ? `${baseMode} · Live: ${flowNames.slice(0, 3).join(' + ')}`
       : baseMode;
   } else if (config.mode === 'fixed') {
-    innerColor = last_error ? '#f59e0b' : '#10b981';
+    leftColor = CUBE_RED_LEFT;
+    rightColors = [CUBE_RED_RIGHT];
     if (activeLb) {
-      outerColors = [activeLb.color];
       $('mp-tunnel-label').textContent = `Tunnel: ⚡ ${activeLb.name} ▾`;
-      statusText = `[LB] ⚡ ${activeLb.name} (${activeLb.proxy_ids.length} nodes)`;
+      statusText = `[Tunnel LB] ⚡ ${activeLb.name} (${activeLb.proxy_ids.length} nodes)`;
       for (const tag of activeOutbounds) {
         if (config.profiles.some((x) => x.id === tag)) activeProfileIds.add(tag);
       }
     } else if (activeProxy) {
-      outerColors = [activeProxy.color];
       $('mp-tunnel-label').textContent = `Tunnel: ${activeProxy.name} ▾`;
-      statusText = `[${getGroupName(effectiveGroupId(activeProxy))}] ${activeProxy.name}`;
+      statusText = `[Tunnel] ${activeProxy.name}`;
       if (activeOutbounds.includes(activeProxy.id)) activeProfileIds.add(activeProxy.id);
     }
   } else {
     $('mp-tunnel-label').textContent = 'Tunnel ▾';
   }
 
-  const ringCss = buildRingCss(outerColors);
-  if (ringCss !== prevRingCss) {
-    prevRingCss = ringCss;
-    $('tray-preview').style.background = ringCss;
-    $('footer-dot').style.background = outerColors[0] || '#52525b';
+  const cubeKey = `${leftColor}|${rightColors.join(',')}`;
+  if (cubeKey !== prevRingCss) {
+    prevRingCss = cubeKey;
+    renderHeaderSplitCube(leftColor, rightColors);
+    $('footer-dot').style.background =
+      config.mode === 'auto_switch' && rightColors[0] !== CUBE_GREY_RIGHT
+        ? rightColors[0]
+        : leftColor;
   }
-  $('tray-preview-inner').style.background = innerColor;
   $('footer-status').textContent = statusText;
 
   const sig = `${config.mode}|${[...activeProfileIds].join(',')}`;
@@ -580,9 +647,9 @@ function renderAll() {
   $('cnt-proxies').textContent = String(config.profiles.length);
   $('cnt-rules').textContent = String(config.rules.length);
   $('cnt-logs').textContent = String(logs.length);
-  if ($('lbl-app-version')) {
-    $('lbl-app-version').textContent = `v${appState.app_version || '2.1.0'}`;
-  }
+  const verStr = `v${appState.app_version || '2.1.0'}`;
+  if ($('lbl-app-version')) $('lbl-app-version').textContent = verStr;
+  if ($('about-version')) $('about-version').textContent = verStr;
 
   $('desktop-btn-label').textContent = desktop_shortcut_exists
     ? '✓ Desktop Shortcut Installed'
@@ -609,15 +676,11 @@ function renderAll() {
   renderTunnelMenu(config);
   renderTestTargetSelectors();
 
-  const webPort = appState.web_ui_port || window.location.port || 17895;
-  if ($('lbl-webui-addr')) {
-    $('lbl-webui-addr').textContent = `127.0.0.1:${webPort}`;
-  }
   const dedicatedCount = config.profiles.filter((p) => p.local_port_enabled && p.local_port).length;
   $('footer-ports').textContent =
     dedicatedCount > 0
-      ? `Mixed: 127.0.0.1:${config.mixed_port} · Dedicated: ${dedicatedCount} · Web UI: 127.0.0.1:${webPort}`
-      : `Mixed: 127.0.0.1:${config.mixed_port} · Web UI: 127.0.0.1:${webPort}`;
+      ? `Mixed: 127.0.0.1:${config.mixed_port} · Dedicated: ${dedicatedCount}`
+      : `Mixed: 127.0.0.1:${config.mixed_port}`;
 
   renderFooterTraffic();
   renderGroupTabs();
@@ -2155,7 +2218,7 @@ function switchPage(page) {
   document.querySelectorAll('.top-tile[data-page]').forEach((b) =>
     b.classList.toggle('active', b.getAttribute('data-page') === page)
   );
-  ['proxies', 'autoswitch', 'activity', 'settings'].forEach((p) =>
+  ['proxies', 'autoswitch', 'activity', 'settings', 'about'].forEach((p) =>
     $(`page-${p}`).classList.toggle('hidden', p !== page)
   );
 }
@@ -2164,11 +2227,26 @@ document.querySelectorAll('.top-tile[data-page]').forEach((btn) => {
   btn.onclick = () => switchPage(btn.getAttribute('data-page'));
 });
 
+$('dd-btn-about').onclick = () => {
+  closeAllHeaderMenus();
+  switchPage('about');
+};
+
 $('dd-tools-btn').onclick = () => toggleHeaderMenu('dd-tools-menu');
 $('mp-tunnel').onclick = () => toggleHeaderMenu('dd-tunnel-menu');
 
 $('mp-direct').onclick = async () => {
   await api('/api/mode', { method: 'POST', body: { mode: 'direct' } });
+  await refreshState();
+};
+
+$('mp-proxy').onclick = async () => {
+  try {
+    const res = await api('/api/mode', { method: 'POST', body: { mode: 'proxy_only' } });
+    if (res.error) showToast(res.error);
+  } catch (e) {
+    showToast(e.message);
+  }
   await refreshState();
 };
 
@@ -2644,18 +2722,6 @@ document.querySelectorAll('[data-tmode]').forEach((btn) => {
     if (!activeCustom) syncCustomColorInputsFromComputed(null);
   };
 });
-
-async function handleOpenWebUiBrowser() {
-  closeAllHeaderMenus();
-  try {
-    const res = await api('/api/open-web-ui', { method: 'POST' });
-    showToast(`🌐 Opened Web UI (127.0.0.1:${res.port}) in browser`);
-  } catch (e) {
-    showToast(e.message);
-  }
-}
-$('dd-btn-open-webui').onclick = handleOpenWebUiBrowser;
-$('btn-settings-open-webui').onclick = handleOpenWebUiBrowser;
 
 async function handleCheckUpdate(openSettingsIfFound = false) {
   closeAllHeaderMenus();

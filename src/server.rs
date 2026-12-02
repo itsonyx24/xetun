@@ -27,8 +27,7 @@ use crate::config::{
 use crate::desktop_shortcut::{create_desktop_shortcut, desktop_shortcut_exists};
 use crate::ring_log::{discover_linux_apps, RingLogStore};
 use crate::singbox::{
-    ensure_singbox_binary, generate_singbox_config, has_enabled_dedicated_ports,
-    singbox_binary_path, SingBoxProcess,
+    ensure_singbox_binary, generate_singbox_config, singbox_binary_path, SingBoxProcess,
 };
 use crate::sysproxy::apply_system_proxy;
 use crate::tray_icon::{TrayController, TraySnapshot};
@@ -72,7 +71,7 @@ impl AppState {
         let cfg = self.config.read().await.clone();
         let uses_tun = cfg.mode == OperatingMode::Fixed
             || (cfg.mode == OperatingMode::AutoSwitch && cfg.auto_switch_tun);
-        let sb_needed = cfg.mode != OperatingMode::Direct || has_enabled_dedicated_ports(&cfg);
+        let sb_needed = cfg.mode != OperatingMode::Direct;
 
         let apply_res = if uses_tun && !check_tun_capability() {
             Err("TUN permission is not authorized yet. Authorize once to use Tunnel / TUN mode."
@@ -171,11 +170,18 @@ async fn auth_middleware(
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    let path = req.uri().path();
-    if !path.starts_with("/api/") && !path.starts_with("/ws/") {
-        return next.run(req).await;
+    // Strictly block external web browsers: ONLY Xetun's native WebView window may connect!
+    let ua = req
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !ua.contains(crate::webview_ui::XETUN_WEBVIEW_UA) {
+        return (StatusCode::FORBIDDEN, "Xetun UI is only accessible inside the native Xetun desktop application.").into_response();
     }
-    if path == "/api/ping" {
+
+    let path = req.uri().path();
+    if path.starts_with("/assets/") {
         return next.run(req).await;
     }
 
@@ -226,7 +232,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/themes", post(api_save_custom_theme))
         .route("/api/themes/:id", delete(api_delete_custom_theme))
         .route("/api/ui/show", post(api_show_ui))
-        .route("/api/open-web-ui", post(api_open_web_ui_browser))
         .route("/api/desktop-shortcut", post(api_create_desktop_shortcut))
         .route("/api/update/check", get(api_check_update))
         .route("/api/update/install", post(api_install_update))
@@ -277,7 +282,6 @@ async fn api_get_state(State(state): State<AppState>) -> impl IntoResponse {
     let latencies = state.latencies.read().await.clone();
     Json(json!({
         "app_version": APP_VERSION,
-        "web_ui_port": state.web_port,
         "config": cfg,
         "running": running,
         "last_error": last_error,
@@ -1517,36 +1521,6 @@ async fn api_show_ui(State(state): State<AppState>) -> impl IntoResponse {
     })
     .await;
     Json(json!({ "ok": true }))
-}
-
-async fn api_open_web_ui_browser(State(state): State<AppState>) -> impl IntoResponse {
-    let url = format!("http://127.0.0.1:{}/?token={}", state.web_port, state.token);
-    let url_spawn = url.clone();
-    let opened = tokio::task::spawn_blocking(move || {
-        #[cfg(target_os = "linux")]
-        {
-            Command::new("xdg-open").arg(&url_spawn).spawn().is_ok()
-        }
-        #[cfg(target_os = "windows")]
-        {
-            Command::new("cmd")
-                .args(["/C", "start", "", &url_spawn])
-                .spawn()
-                .is_ok()
-        }
-        #[cfg(target_os = "macos")]
-        {
-            Command::new("open").arg(&url_spawn).spawn().is_ok()
-        }
-    })
-    .await
-    .unwrap_or(false);
-
-    Json(json!({
-        "ok": opened,
-        "port": state.web_port,
-        "url": url
-    }))
 }
 
 async fn api_create_desktop_shortcut() -> impl IntoResponse {
