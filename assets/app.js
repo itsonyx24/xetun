@@ -34,7 +34,8 @@ const MULTI_VARIANT_APPS = new Set([
   'firefox', 'firefox-bin', 'firefox-esr', 'firefox-developer-edition', 'firefox-nightly',
   'brave', 'brave-browser', 'brave-browser-stable',
   'msedge', 'microsoft-edge', 'microsoft-edge-stable',
-  'chromium', 'chromium-browser', 'telegram', 'telegram-desktop'
+  'chromium', 'chromium-browser', 'telegram', 'telegram-desktop',
+  'antigravity', 'agy'
 ]);
 
 let appState = null;
@@ -462,55 +463,61 @@ function shadeHexColor(hex, mult, lift) {
   return `rgb(${sr}, ${sg}, ${sb})`;
 }
 
-function setGradientStops(gradId, stops) {
-  const grad = $(gradId);
-  if (!grad) return;
-  grad.innerHTML = '';
-  for (const [offset, color] of stops) {
-    const s = document.createElementNS('http://www.w3.org/2000/svg', 'stop');
-    s.setAttribute('offset', offset);
-    s.setAttribute('stop-color', color);
-    grad.appendChild(s);
-  }
+function stopsToSvg(stops) {
+  return stops.map(([off, col]) => `<stop offset="${off}" stop-color="${col}"/>`).join('');
 }
 
 function renderHeaderSplitCube(leftHex, rightColors) {
+  const svg = $('header-cube-svg');
+  if (!svg) return;
   const rlist = rightColors && rightColors.length > 0 ? rightColors : [CUBE_GREY_RIGHT];
 
-  // Left half 3D facets
-  setGradientStops('hc-left-top', [
+  const ltStops = [
     ['0%', shadeHexColor(leftHex, 1.10, 0.08)],
     ['100%', shadeHexColor(leftHex, 0.98, 0.0)]
-  ]);
-  setGradientStops('hc-left-front', [
+  ];
+  const lfStops = [
     ['0%', shadeHexColor(leftHex, 0.90, 0.0)],
     ['100%', shadeHexColor(leftHex, 0.72, 0.0)]
-  ]);
+  ];
 
-  // Right half 3D facets (supports single color OR stacked multi-color live proxy flows!)
+  let rtStops;
+  let rfStops;
   if (rlist.length === 1) {
     const c = rlist[0];
-    setGradientStops('hc-right-top', [
+    rtStops = [
       ['0%', shadeHexColor(c, 1.06, 0.22)],
       ['100%', shadeHexColor(c, 1.02, 0.08)]
-    ]);
-    setGradientStops('hc-right-front', [
+    ];
+    rfStops = [
       ['0%', shadeHexColor(c, 1.0, 0.0)],
       ['100%', shadeHexColor(c, 0.84, 0.0)]
-    ]);
+    ];
   } else {
-    const topStops = [];
-    const frontStops = [];
+    rtStops = [];
+    rfStops = [];
     const step = 100 / rlist.length;
     rlist.forEach((c, i) => {
       const a = (i * step).toFixed(1) + '%';
       const b = ((i + 1) * step).toFixed(1) + '%';
-      topStops.push([a, shadeHexColor(c, 1.05, 0.16)], [b, shadeHexColor(c, 1.02, 0.10)]);
-      frontStops.push([a, shadeHexColor(c, 1.0, 0.0)], [b, shadeHexColor(c, 0.88, 0.0)]);
+      rtStops.push([a, shadeHexColor(c, 1.05, 0.16)], [b, shadeHexColor(c, 1.02, 0.10)]);
+      rfStops.push([a, shadeHexColor(c, 1.0, 0.0)], [b, shadeHexColor(c, 0.88, 0.0)]);
     });
-    setGradientStops('hc-right-top', topStops);
-    setGradientStops('hc-right-front', frontStops);
   }
+
+  // Rewriting the SVG DOM guarantees instant gradient invalidation in WebKitGTK!
+  svg.innerHTML = `
+    <defs>
+      <linearGradient id="hc-lt" x1="0%" y1="0%" x2="100%" y2="100%">${stopsToSvg(ltStops)}</linearGradient>
+      <linearGradient id="hc-lf" x1="0%" y1="0%" x2="0%" y2="100%">${stopsToSvg(lfStops)}</linearGradient>
+      <linearGradient id="hc-rt" x1="0%" y1="0%" x2="0%" y2="100%">${stopsToSvg(rtStops)}</linearGradient>
+      <linearGradient id="hc-rf" x1="0%" y1="0%" x2="0%" y2="100%">${stopsToSvg(rfStops)}</linearGradient>
+    </defs>
+    <path d="M 59 14 L 18 37 Q 14 39.5 14 44 L 59 65 Z" fill="url(#hc-lt)"/>
+    <path d="M 14 44 L 59 65 L 59 114 L 18 91 Q 14 88.5 14 84 Z" fill="url(#hc-lf)"/>
+    <path d="M 69 14 L 110 37 Q 114 39.5 114 44 L 69 65 Z" fill="url(#hc-rt)"/>
+    <path d="M 114 44 L 114 84 Q 114 88.5 110 91 L 69 114 L 69 65 Z" fill="url(#hc-rf)"/>
+  `;
 }
 
 function updateLiveTelemetryDom() {

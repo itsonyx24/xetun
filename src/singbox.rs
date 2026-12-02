@@ -429,6 +429,7 @@ pub fn profile_to_outbound(p: &ProxyProfile, wdns_ports: &HashMap<String, u16>) 
     }
 }
 
+#[allow(dead_code)]
 pub fn has_enabled_dedicated_ports(cfg: &XetunConfig) -> bool {
     cfg.profiles
         .iter()
@@ -491,8 +492,23 @@ fn dns_transport_for_target(cfg: &XetunConfig, target_id: &str) -> &'static str 
     }
 }
 
+fn escape_regex_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn build_process_match_rule(pat: &str) -> Value {
-    match pat.trim().to_ascii_lowercase().as_str() {
+    let trimmed = pat.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
         "google-chrome-stable"
         | "google-chrome"
         | "google-chrome-beta"
@@ -514,8 +530,9 @@ fn build_process_match_rule(pat: &str) -> Value {
                 },
                 {
                     "process_path_regex": [
-                        "^/opt/google/chrome(-beta|-unstable)?/chrome$",
-                        "^/app/extra/chrome$"
+                        "^/opt/google/chrome(-beta|-unstable)?/chrome(\\s+\\(deleted\\))?$",
+                        "^/app/extra/chrome(\\s+\\(deleted\\))?$",
+                        "(^|/)google-chrome(-stable|-beta|-unstable)?(\\s+\\(deleted\\))?$"
                     ]
                 }
             ]
@@ -541,8 +558,23 @@ fn build_process_match_rule(pat: &str) -> Value {
                 },
                 {
                     "process_path_regex": [
-                        "^/usr/lib/firefox(-esr|-developer-edition|-nightly)?/firefox(-bin)?$",
-                        "^/app/lib/firefox/firefox(-bin)?$"
+                        "^/usr/lib/firefox(-esr|-developer-edition|-nightly)?/firefox(-bin)?(\\s+\\(deleted\\))?$",
+                        "^/app/lib/firefox/firefox(-bin)?(\\s+\\(deleted\\))?$",
+                        "(^|/)firefox(-bin|-esr|-developer-edition|-nightly)?(\\s+\\(deleted\\))?$"
+                    ]
+                }
+            ]
+        }),
+        "antigravity" | "antigravity.exe" | "agy" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": ["antigravity", "antigravity.exe", "Antigravity"]
+                },
+                {
+                    "process_path_regex": [
+                        "(?i)/\\.?antigravity[^/]*/"
                     ]
                 }
             ]
@@ -555,7 +587,10 @@ fn build_process_match_rule(pat: &str) -> Value {
                     "process_name": ["brave", "brave.exe", "brave-browser", "brave-browser-stable"]
                 },
                 {
-                    "process_path_regex": ["^/opt/brave\\.com/brave(-beta|-nightly)?/brave$"]
+                    "process_path_regex": [
+                        "^/opt/brave\\.com/brave(-beta|-nightly)?/brave(\\s+\\(deleted\\))?$",
+                        "(^|/)brave(-browser|-browser-stable)?(\\s+\\(deleted\\))?$"
+                    ]
                 }
             ]
         }),
@@ -579,7 +614,9 @@ fn build_process_match_rule(pat: &str) -> Value {
                     ]
                 },
                 {
-                    "process_path_regex": ["^/opt/microsoft/msedge(-beta|-dev)?/msedge$"]
+                    "process_path_regex": [
+                        "^/opt/microsoft/msedge(-beta|-dev)?/msedge(\\s+\\(deleted\\))?$"
+                    ]
                 }
             ]
         }),
@@ -592,16 +629,37 @@ fn build_process_match_rule(pat: &str) -> Value {
                 },
                 {
                     "process_path_regex": [
-                        "^/usr/lib/chromium(-browser)?/chromium(-browser)?$",
+                        "^/usr/lib/chromium(-browser)?/chromium(-browser)?(\\s+\\(deleted\\))?$",
                         "^/snap/chromium/.*"
                     ]
                 }
             ]
         }),
         "telegram" | "telegram-desktop" | "telegram.exe" => json!({
-            "process_name": ["Telegram", "telegram-desktop", "Telegram.exe"]
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": ["Telegram", "telegram-desktop", "Telegram.exe"]
+                },
+                {
+                    "process_path_regex": [
+                        "(?i)(^|/)telegram(-desktop)?(\\s+\\(deleted\\))?$"
+                    ]
+                }
+            ]
         }),
-        _ => json!({ "process_name": [pat.trim()] }),
+        _ => {
+            let escaped = escape_regex_literal(trimmed);
+            json!({
+                "type": "logical",
+                "mode": "or",
+                "rules": [
+                    { "process_name": [trimmed] },
+                    { "process_path_regex": [format!(r"(^|/){escaped}(\s+\(deleted\))?$")] }
+                ]
+            })
+        }
     }
 }
 
@@ -1000,6 +1058,32 @@ pub fn generate_singbox_config_with_runtime(
                         rule_obj["outbound"] = json!(r.target);
                     }
                     route_rules.push(rule_obj);
+                }
+
+                // Keep Proxy mode (Mixed port) active alongside Auto-Switch TUN:
+                // Any app explicitly pointed at Mixed port (127.0.0.1:mixed_port) routes through
+                // the active proxy/LB even when unmatched system TUN traffic defaults to Direct!
+                if cfg.auto_switch_tun {
+                    let mixed_target = if valid_target(&cfg.active_proxy_id) {
+                        Some(cfg.active_proxy_id.clone())
+                    } else if let Some(first_lb) = active_lbs.first() {
+                        Some(first_lb.id.clone())
+                    } else {
+                        cfg.profiles.first().map(|p| p.id.clone())
+                    };
+                    if let Some(t) = mixed_target {
+                        if is_socks_lb(&t) {
+                            route_rules.push(json!({
+                                "inbound": ["mixed-in"],
+                                "network": "udp",
+                                "outbound": format!("{t}-urltest")
+                            }));
+                        }
+                        route_rules.push(json!({
+                            "inbound": ["mixed-in"],
+                            "outbound": t
+                        }));
+                    }
                 }
 
                 if cfg.auto_fallback_target == "reject" {

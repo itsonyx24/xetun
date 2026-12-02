@@ -519,6 +519,7 @@ impl XetunConfig {
                     lb.enabled
                         && !lb.proxy_ids.is_empty()
                         && (self.auto_fallback_target == lb.id
+                            || (self.auto_switch_tun && self.active_proxy_id == lb.id)
                             || self.rules.iter().any(|r| r.enabled && r.target == lb.id))
                 })
                 .collect(),

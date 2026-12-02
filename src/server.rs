@@ -170,21 +170,7 @@ async fn auth_middleware(
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    // Strictly block external web browsers: ONLY Xetun's native WebView window may connect!
-    let ua = req
-        .headers()
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !ua.contains(crate::webview_ui::XETUN_WEBVIEW_UA) {
-        return (StatusCode::FORBIDDEN, "Xetun UI is only accessible inside the native Xetun desktop application.").into_response();
-    }
-
     let path = req.uri().path();
-    if path.starts_with("/assets/") {
-        return next.run(req).await;
-    }
-
     let header_tok = req
         .headers()
         .get("x-xetun-token")
@@ -193,8 +179,37 @@ async fn auth_middleware(
         .uri()
         .query()
         .and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("token=")));
+    let valid_token =
+        header_tok == Some(state.token.as_str()) || query_tok == Some(state.token.as_str());
 
-    if header_tok == Some(state.token.as_str()) || query_tok == Some(state.token.as_str()) {
+    // WebSocket upgrade in WebKitGTK/libsoup may omit custom WebView User-Agent;
+    // the random per-session 128-bit token alone authenticates `/ws/events`.
+    if path.starts_with("/ws/") {
+        if valid_token {
+            return next.run(req).await;
+        }
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+
+    // Strictly block external web browsers: ONLY Xetun's native WebView window may connect!
+    let ua = req
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !ua.contains(crate::webview_ui::XETUN_WEBVIEW_UA) {
+        return (
+            StatusCode::FORBIDDEN,
+            "Xetun UI is only accessible inside the native Xetun desktop application.",
+        )
+            .into_response();
+    }
+
+    if path.starts_with("/assets/") {
+        return next.run(req).await;
+    }
+
+    if valid_token {
         next.run(req).await
     } else {
         (StatusCode::UNAUTHORIZED, "Unauthorized").into_response()

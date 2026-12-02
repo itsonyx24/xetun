@@ -215,6 +215,7 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
             match connect_async(&ws_url).await {
                 Ok((mut ws_stream, _)) => {
                     let mut prev_conn_bytes: HashMap<String, (u64, u64)> = HashMap::new();
+                    let mut last_active_at: HashMap<String, (Instant, u64)> = HashMap::new();
                     let mut initialized = false;
 
                     while let Some(msg_res) = ws_stream.next().await {
@@ -230,6 +231,7 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
                                 let up_tot = val["uploadTotal"].as_u64().unwrap_or(0);
                                 let dn_tot = val["downloadTotal"].as_u64().unwrap_or(0);
                                 let conns_opt = val["connections"].as_array();
+                                let now = Instant::now();
 
                                 let mut real_conn_cnt = 0usize;
                                 let mut active_outbounds: Vec<String> = Vec::new();
@@ -260,34 +262,50 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
                                             real_conn_cnt += 1;
                                         }
 
-                                        if initialized {
-                                            let (d_up, d_dn) = if let Some(&(pup, pdn)) =
-                                                prev_conn_bytes.get(cid)
-                                            {
+                                        let is_probe = c["rulePayload"]
+                                            .as_str()
+                                            .map(|s| s.contains("probe-in"))
+                                            .unwrap_or(false)
+                                            || c["metadata"]["type"]
+                                                .as_str()
+                                                .map(|s| s.contains("probe-in"))
+                                                .unwrap_or(false);
+                                        if is_probe {
+                                            continue;
+                                        }
+
+                                        let is_new_conn = !prev_conn_bytes.contains_key(cid);
+                                        let (d_up, d_dn) = if initialized {
+                                            if let Some(&(pup, pdn)) = prev_conn_bytes.get(cid) {
                                                 (up.saturating_sub(pup), dn.saturating_sub(pdn))
                                             } else {
                                                 (up, dn)
-                                            };
-                                            let delta = d_up + d_dn;
+                                            }
+                                        } else {
+                                            (0, 0)
+                                        };
+                                        let delta = d_up + d_dn;
 
-                                            if delta > 0 {
-                                                if let Some(out_tag) = c["chains"]
-                                                    .as_array()
-                                                    .and_then(|arr| arr.first())
-                                                    .and_then(|v| v.as_str())
-                                                {
-                                                    if out_tag != "direct"
-                                                        && out_tag != "reject"
-                                                        && out_tag != "dns-out"
-                                                    {
-                                                        *outbound_deltas
-                                                            .entry(out_tag.to_string())
-                                                            .or_insert(0) += delta;
-                                                        let pair = outbound_up_dn
-                                                            .entry(out_tag.to_string())
-                                                            .or_insert((0, 0));
-                                                        pair.0 += d_up;
-                                                        pair.1 += d_dn;
+                                        if delta > 0 || (initialized && is_new_conn) {
+                                            if let Some(chains) = c["chains"].as_array() {
+                                                for out_val in chains {
+                                                    if let Some(out_tag) = out_val.as_str() {
+                                                        if out_tag != "direct"
+                                                            && out_tag != "reject"
+                                                            && out_tag != "dns-out"
+                                                        {
+                                                            *outbound_deltas
+                                                                .entry(out_tag.to_string())
+                                                                .or_insert(0) += delta.max(1);
+                                                            if delta > 0 {
+                                                                let pair = outbound_up_dn
+                                                                    .entry(out_tag.to_string())
+                                                                    .or_insert((0, 0));
+                                                                pair.0 += d_up;
+                                                                pair.1 += d_dn;
+                                                            }
+                                                            break;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -297,13 +315,22 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
                                     prev_conn_bytes = next_conn_bytes;
                                     initialized = true;
 
-                                    if !outbound_deltas.is_empty() {
-                                        let has_leaf_proxy = outbound_deltas
+                                    for (tag, weight) in outbound_deltas {
+                                        last_active_at.insert(tag, (now, weight));
+                                    }
+                                    // Smooth 3.5s hold so right-half Split-Cube color stays visibly lit
+                                    // during active browsing and cleanly returns to Grey once idle!
+                                    let hold = std::time::Duration::from_millis(3500);
+                                    last_active_at.retain(|_, (ts, _)| now.duration_since(*ts) <= hold);
+
+                                    if !last_active_at.is_empty() {
+                                        let has_leaf_proxy = last_active_at
                                             .keys()
                                             .any(|k| !k.starts_with("lb_"));
-                                        let mut pairs: Vec<(String, u64)> = outbound_deltas
-                                            .into_iter()
+                                        let mut pairs: Vec<(String, u64)> = last_active_at
+                                            .iter()
                                             .filter(|(k, _)| !has_leaf_proxy || !k.starts_with("lb_"))
+                                            .map(|(k, (_, w))| (k.clone(), *w))
                                             .collect();
                                         pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                                         active_outbounds =
@@ -311,6 +338,17 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
                                     }
                                 } else {
                                     prev_conn_bytes.clear();
+                                    let hold = std::time::Duration::from_millis(3500);
+                                    last_active_at.retain(|_, (ts, _)| now.duration_since(*ts) <= hold);
+                                    if !last_active_at.is_empty() {
+                                        let mut pairs: Vec<(String, u64)> = last_active_at
+                                            .iter()
+                                            .map(|(k, (_, w))| (k.clone(), *w))
+                                            .collect();
+                                        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                                        active_outbounds =
+                                            pairs.into_iter().map(|(k, _)| k).collect();
+                                    }
                                     initialized = true;
                                 }
 
