@@ -266,6 +266,8 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
                                         HashMap::with_capacity(conns.len());
                                     let mut outbound_deltas: HashMap<String, u64> = HashMap::new();
 
+                                    let mut open_proxy_outbounds: HashSet<String> = HashSet::new();
+
                                     for c in conns {
                                         let Some(cid) = c["id"].as_str() else {
                                             continue;
@@ -310,25 +312,38 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
                                         };
                                         let delta = d_up + d_dn;
 
-                                        if delta > 0 || (initialized && is_new_conn) {
-                                            if let Some(chains) = c["chains"].as_array() {
-                                                for out_val in chains {
-                                                    if let Some(out_tag) = out_val.as_str() {
-                                                        if out_tag != "direct"
-                                                            && out_tag != "reject"
-                                                            && out_tag != "dns-out"
-                                                        {
-                                                            *outbound_deltas
-                                                                .entry(out_tag.to_string())
-                                                                .or_insert(0) += delta.max(1);
-                                                            if delta > 0 {
-                                                                let pair = outbound_up_dn
-                                                                    .entry(out_tag.to_string())
-                                                                    .or_insert((0, 0));
-                                                                pair.0 += d_up;
-                                                                pair.1 += d_dn;
-                                                            }
-                                                            break;
+                                        if let Some(chains) = c["chains"].as_array() {
+                                            let mut seen_tags: HashSet<String> = HashSet::new();
+                                            for out_val in chains {
+                                                if let Some(raw_tag) = out_val.as_str() {
+                                                    if raw_tag == "direct"
+                                                        || raw_tag == "reject"
+                                                        || raw_tag == "dns-out"
+                                                    {
+                                                        continue;
+                                                    }
+                                                    // Normalize urltest helper tag `lb_xxx-urltest` -> `lb_xxx`
+                                                    let norm_tag = raw_tag
+                                                        .strip_suffix("-urltest")
+                                                        .unwrap_or(raw_tag)
+                                                        .to_string();
+                                                    if !seen_tags.insert(norm_tag.clone()) {
+                                                        continue;
+                                                    }
+                                                    // Track ANY open proxied connection so Auto-Switch
+                                                    // icon color stays solidly lit while apps are connected!
+                                                    open_proxy_outbounds.insert(norm_tag.clone());
+
+                                                    if delta > 0 || (initialized && is_new_conn) {
+                                                        *outbound_deltas
+                                                            .entry(norm_tag.clone())
+                                                            .or_insert(0) += delta.max(1);
+                                                        if delta > 0 {
+                                                            let pair = outbound_up_dn
+                                                                .entry(norm_tag)
+                                                                .or_insert((0, 0));
+                                                            pair.0 += d_up;
+                                                            pair.1 += d_dn;
                                                         }
                                                     }
                                                 }
@@ -339,12 +354,16 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
                                     prev_conn_bytes = next_conn_bytes;
                                     initialized = true;
 
+                                    for tag in open_proxy_outbounds {
+                                        let w = outbound_deltas.get(&tag).copied().unwrap_or(1);
+                                        last_active_at.insert(tag, (now, w));
+                                    }
                                     for (tag, weight) in outbound_deltas {
                                         last_active_at.insert(tag, (now, weight));
                                     }
-                                    // Smooth 3.5s hold so right-half Split-Cube color stays visibly lit
-                                    // during active browsing and cleanly returns to Grey once idle!
-                                    let hold = std::time::Duration::from_millis(3500);
+                                    // Smooth 5s hold after transfer/close so Split-Cube right-half stays
+                                    // solidly lit while browsing and cleanly returns to Grey once idle!
+                                    let hold = std::time::Duration::from_millis(5000);
                                     last_active_at.retain(|_, (ts, _)| now.duration_since(*ts) <= hold);
 
                                     if !last_active_at.is_empty() {

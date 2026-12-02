@@ -841,17 +841,18 @@ html, body {
 .proxy-main-table {
   table-layout: fixed;
 }
-.proxy-main-table th.col-chk     { width: 34px; text-align: center; }
-.proxy-main-table th.col-idx     { width: 52px; }
-.proxy-main-table th.col-grp     { width: 112px; }
-.proxy-main-table th.col-type    { width: 118px; }
-.proxy-main-table th.col-addr    { width: 175px; }
+.proxy-main-table th.col-chk     { width: 32px; text-align: center; }
+.proxy-main-table th.col-idx     { width: 48px; }
+.proxy-main-table th.col-grp     { width: 108px; }
+.proxy-main-table th.col-type    { width: 110px; }
+.proxy-main-table th.col-addr    { width: 162px; }
 .proxy-main-table th.col-name    { width: auto; }
-.proxy-main-table th.col-lat      { width: 78px; }
-.proxy-main-table th.col-traf     { width: 176px; }
-.proxy-main-table th.col-port-en  { width: 68px; text-align: center; }
-.proxy-main-table th.col-port-num { width: 82px; }
-.proxy-main-table th.col-actions  { width: 152px; }
+.proxy-main-table th.col-lat      { width: 86px; }
+.proxy-main-table th.col-speed    { width: 134px; }
+.proxy-main-table th.col-traf     { width: 134px; }
+.proxy-main-table th.col-port-en  { width: 74px; text-align: center; }
+.proxy-main-table th.col-port-num { width: 78px; }
+.proxy-main-table th.col-actions  { width: 150px; }
 
 .data-table thead th {
   position: sticky;
@@ -970,7 +971,7 @@ html, body {
 
 @media (max-width: 1260px) {
   .proxy-main-table th.col-actions {
-    width: 64px;
+    width: 82px;
   }
   .extra-inline-btns {
     display: none !important;
@@ -1607,29 +1608,20 @@ html, body {
   border-color: #ef4444 !important;
 }
 
-.traf-cell {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  line-height: 1.18;
-  overflow: hidden;
-}
-.traf-speed-live {
+.speed-live-val {
   color: var(--accent);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 700;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
-.traf-total-sub {
-  font-size: 11px;
+.speed-idle-val {
   color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
+  opacity: 0.45;
+  font-size: 11.5px;
 }
 .traf-total-only {
   font-size: 11.5px;
-  color: var(--text-muted);
+  color: var(--text-main);
+  opacity: 0.86;
 }
 
 .top-tile.has-update {

@@ -124,52 +124,49 @@ function getProfileSpeed(pid) {
 }
 
 function getLbTraffic(lb) {
-  let memUp = 0;
-  let memDn = 0;
-  for (const pid of lb.proxy_ids || []) {
-    const [u, d] = getProfileTraffic(pid);
-    memUp += u;
-    memDn += d;
-  }
-  const direct = (liveTelemetry.outbound_traffic || {})[lb.id] || [0, 0];
-  return [Math.max(memUp, direct[0] || 0), Math.max(memDn, direct[1] || 0)];
+  // Strictly traffic routed through THIS Load Balancer (never inherit direct single-config traffic!)
+  const direct = (liveTelemetry.outbound_traffic || {})[lb.id];
+  return direct ? [direct[0] || 0, direct[1] || 0] : [0, 0];
 }
 
 function getLbSpeed(lb) {
-  let memUp = 0;
-  let memDn = 0;
-  for (const pid of lb.proxy_ids || []) {
-    const [u, d] = getProfileSpeed(pid);
-    memUp += u;
-    memDn += d;
-  }
-  const direct = (liveTelemetry.outbound_speed || {})[lb.id] || [0, 0];
-  const urlt = (liveTelemetry.outbound_speed || {})[`${lb.id}-urltest`] || [0, 0];
-  return [
-    Math.max(memUp, direct[0] || 0, urlt[0] || 0),
-    Math.max(memDn, direct[1] || 0, urlt[1] || 0)
-  ];
+  // Strictly live speed routed through THIS Load Balancer
+  const direct = (liveTelemetry.outbound_speed || {})[lb.id];
+  return direct ? [direct[0] || 0, direct[1] || 0] : [0, 0];
 }
 
-function updateTrafficCell(td, upTot, dnTot, upSpd, dnSpd) {
-  const hasSpd = (upSpd || 0) > 0 || (dnSpd || 0) > 0;
-  const hasTot = (upTot || 0) > 0 || (dnTot || 0) > 0;
-  const spdTxt = hasSpd ? `↑ ${formatBytes(upSpd)}/s  ↓ ${formatBytes(dnSpd)}/s` : '';
-  const totTxt = hasTot ? formatTrafficPair(upTot, dnTot) : '';
-  const sig = `${spdTxt}|${totTxt}`;
-  if (td.dataset.trafSig === sig) return;
-  td.dataset.trafSig = sig;
-  if (!hasSpd && !hasTot) {
-    td.innerHTML = '';
-    td.title = '';
-    return;
-  }
-  if (hasSpd) {
-    td.innerHTML = `<div class="traf-cell"><span class="traf-speed-live">${spdTxt}</span><span class="traf-total-sub">${totTxt || '0 B'}</span></div>`;
-    td.title = `Live Speed: ${spdTxt}\nTotal: ${totTxt || '0 B'}`;
+function formatSpeedPair(upSpd, dnSpd) {
+  if ((!upSpd || upSpd <= 0) && (!dnSpd || dnSpd <= 0)) return '';
+  const parts = [];
+  if (dnSpd > 0) parts.push(`↓ ${formatBytes(dnSpd)}/s`);
+  if (upSpd > 0) parts.push(`↑ ${formatBytes(upSpd)}/s`);
+  return parts.join(' ');
+}
+
+function updateSpeedCell(td, upSpd, dnSpd) {
+  const txt = formatSpeedPair(upSpd, dnSpd);
+  if (td.dataset.spdSig === txt) return;
+  td.dataset.spdSig = txt;
+  if (txt) {
+    td.innerHTML = `<span class="speed-live-val">${txt}</span>`;
+    td.title = `Live Speed: ↓ ${formatBytes(dnSpd || 0)}/s · ↑ ${formatBytes(upSpd || 0)}/s`;
   } else {
+    td.innerHTML = '<span class="speed-idle-val">—</span>';
+    td.title = 'Idle (0 B/s)';
+  }
+}
+
+function updateTrafficCell(td, upTot, dnTot) {
+  const hasTot = (upTot || 0) > 0 || (dnTot || 0) > 0;
+  const totTxt = hasTot ? `↓ ${formatBytes(dnTot || 0)}  ↑ ${formatBytes(upTot || 0)}` : '';
+  if (td.dataset.trafSig === totTxt) return;
+  td.dataset.trafSig = totTxt;
+  if (hasTot) {
     td.innerHTML = `<span class="traf-total-only">${totTxt}</span>`;
-    td.title = `Total: ${totTxt}`;
+    td.title = `Total Transferred: ↓ ${formatBytes(dnTot || 0)} · ↑ ${formatBytes(upTot || 0)}`;
+  } else {
+    td.innerHTML = '<span class="speed-idle-val">—</span>';
+    td.title = 'No traffic yet';
   }
 }
 
@@ -711,19 +708,30 @@ function updateLiveTelemetryDom() {
     });
   }
 
+  document.querySelectorAll('[data-speed-pid]').forEach((td) => {
+    const pid = td.getAttribute('data-speed-pid');
+    const [su, sd] = getProfileSpeed(pid);
+    updateSpeedCell(td, su, sd);
+  });
+  document.querySelectorAll('[data-speed-lbid]').forEach((td) => {
+    const lbid = td.getAttribute('data-speed-lbid');
+    const lb = lbs.find((x) => x.id === lbid);
+    if (lb) {
+      const [su, sd] = getLbSpeed(lb);
+      updateSpeedCell(td, su, sd);
+    }
+  });
   document.querySelectorAll('[data-traffic-pid]').forEach((td) => {
     const pid = td.getAttribute('data-traffic-pid');
     const [u, d] = getProfileTraffic(pid);
-    const [su, sd] = getProfileSpeed(pid);
-    updateTrafficCell(td, u, d, su, sd);
+    updateTrafficCell(td, u, d);
   });
   document.querySelectorAll('[data-traffic-lbid]').forEach((td) => {
     const lbid = td.getAttribute('data-traffic-lbid');
     const lb = lbs.find((x) => x.id === lbid);
     if (lb) {
       const [u, d] = getLbTraffic(lb);
-      const [su, sd] = getLbSpeed(lb);
-      updateTrafficCell(td, u, d, su, sd);
+      updateTrafficCell(td, u, d);
     }
   });
 }
@@ -1148,7 +1156,7 @@ function openLbRowContextMenu(ev, lb) {
     { label: 'Test Latency', onClick: () => testLoadBalancerMembers(lb) },
     {
       label: '↺ Reset Traffic',
-      onClick: () => resetTargetTraffic([lb.id, ...(lb.proxy_ids || [])], lb.name)
+      onClick: () => resetTargetTraffic([lb.id], lb.name)
     },
     { sep: true },
     { section: 'Strategy' },
@@ -1277,12 +1285,17 @@ function appendExpandedLbMemberRows(tbody, lb, showGroupCol) {
     }
     tdLat.onclick = (ev) => { ev.stopPropagation(); testSingleProxy(p.id); };
 
+    const tdSpeed = document.createElement('td');
+    tdSpeed.className = 'mono';
+    tdSpeed.setAttribute('data-speed-pid', p.id);
+    const [su, sd] = getProfileSpeed(p.id);
+    updateSpeedCell(tdSpeed, su, sd);
+
     const tdTraf = document.createElement('td');
     tdTraf.className = 'mono';
     tdTraf.setAttribute('data-traffic-pid', p.id);
     const [u, d] = getProfileTraffic(p.id);
-    const [su, sd] = getProfileSpeed(p.id);
-    updateTrafficCell(tdTraf, u, d, su, sd);
+    updateTrafficCell(tdTraf, u, d);
 
     const tdAct = document.createElement('td');
     if (!lb.auto_generated && lb.proxy_ids.length > 2) {
@@ -1317,9 +1330,9 @@ function appendExpandedLbMemberRows(tbody, lb, showGroupCol) {
       gb.className = 'grp-badge';
       gb.textContent = gname;
       tdGrp.appendChild(gb);
-      subTr.append(tdEmpty, tdIdx, tdGrp, tdType, tdAddr, tdName, tdLat, tdTraf, tdPortEn, tdPortNum, tdAct);
+      subTr.append(tdEmpty, tdIdx, tdGrp, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortEn, tdPortNum, tdAct);
     } else {
-      subTr.append(tdEmpty, tdIdx, tdType, tdAddr, tdName, tdLat, tdTraf, tdPortEn, tdPortNum, tdAct);
+      subTr.append(tdEmpty, tdIdx, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortEn, tdPortNum, tdAct);
     }
 
     tbody.appendChild(subTr);
@@ -1444,7 +1457,7 @@ function renderUnifiedTable(isLbHub) {
   tbody.innerHTML = '';
 
   const q = $('proxy-filter').value.trim().toLowerCase();
-  const colSpan = isLbHub ? 11 : 10;
+  const colSpan = isLbHub ? 12 : 11;
   const selSet = groupSelectedIds;
 
   const lbs = (config.load_balancers || [])
@@ -1539,12 +1552,17 @@ function renderUnifiedTable(isLbHub) {
       testLoadBalancerMembers(lb);
     };
 
+    const tdSpeed = document.createElement('td');
+    tdSpeed.className = 'mono';
+    tdSpeed.setAttribute('data-speed-lbid', lb.id);
+    const [lsu, lsd] = getLbSpeed(lb);
+    updateSpeedCell(tdSpeed, lsu, lsd);
+
     const tdTraf = document.createElement('td');
     tdTraf.className = 'mono';
     tdTraf.setAttribute('data-traffic-lbid', lb.id);
     const [lu, ld] = getLbTraffic(lb);
-    const [lsu, lsd] = getLbSpeed(lb);
-    updateTrafficCell(tdTraf, lu, ld, lsu, lsd);
+    updateTrafficCell(tdTraf, lu, ld);
 
     const tdAct = document.createElement('td');
     const actWrap = document.createElement('div');
@@ -1600,9 +1618,9 @@ function renderUnifiedTable(isLbHub) {
         ? `Auto · ${getGroupName(lb.group_id)}`
         : getGroupName(lb.group_id);
       tdGrp.appendChild(gb);
-      tr.append(tdChk, tdIdx, tdGrp, tdType, tdAddr, tdName, tdLat, tdTraf, tdPortEn, tdPortNum, tdAct);
+      tr.append(tdChk, tdIdx, tdGrp, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortEn, tdPortNum, tdAct);
     } else {
-      tr.append(tdChk, tdIdx, tdType, tdAddr, tdName, tdLat, tdTraf, tdPortEn, tdPortNum, tdAct);
+      tr.append(tdChk, tdIdx, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortEn, tdPortNum, tdAct);
     }
     tbody.appendChild(tr);
 
@@ -1695,12 +1713,17 @@ function renderUnifiedTable(isLbHub) {
       testSingleProxy(p.id);
     };
 
+    const tdSpeed = document.createElement('td');
+    tdSpeed.className = 'mono';
+    tdSpeed.setAttribute('data-speed-pid', p.id);
+    const [psu, psd] = getProfileSpeed(p.id);
+    updateSpeedCell(tdSpeed, psu, psd);
+
     const tdTraf = document.createElement('td');
     tdTraf.className = 'mono';
     tdTraf.setAttribute('data-traffic-pid', p.id);
     const [pu, pd] = getProfileTraffic(p.id);
-    const [psu, psd] = getProfileSpeed(p.id);
-    updateTrafficCell(tdTraf, pu, pd, psu, psd);
+    updateTrafficCell(tdTraf, pu, pd);
 
     const [tdPortEn, tdPortNum] = buildDedicatedPortCells(
       p,
@@ -1762,7 +1785,7 @@ function renderUnifiedTable(isLbHub) {
     actWrap.append(extraBtns, btnMore);
     tdAct.appendChild(actWrap);
 
-    tr.append(tdChk, tdIdx, tdType, tdAddr, tdName, tdLat, tdTraf, tdPortEn, tdPortNum, tdAct);
+    tr.append(tdChk, tdIdx, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortEn, tdPortNum, tdAct);
     tbody.appendChild(tr);
   }
 }
