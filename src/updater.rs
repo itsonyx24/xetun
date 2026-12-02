@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const GITHUB_REPO: &str = "hash-249/xetun";
+pub const GITHUB_REPO: &str = "itsonyx24/xetun";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateCheckInfo {

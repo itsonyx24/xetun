@@ -37,7 +37,7 @@
 ## 🚀 Installation & Build
 
 ### Download Prebuilt Releases
-Download the installer or portable binary for your OS from the [**Releases**](https://github.com/hash-249/xetun/releases) page:
+Download the installer or portable binary for your OS from the [**Releases**](https://github.com/itsonyx24/xetun/releases) page:
 
 - **Ubuntu (22.04 / 24.04), Linux Mint (21 / 22), Debian 12, Pop!_OS**:
   Download `xetun_<version>_amd64.deb` and install via double-click or:

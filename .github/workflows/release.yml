@@ -96,9 +96,9 @@ jobs:
           Section: net
           Priority: optional
           Architecture: amd64
-          Maintainer: Xetun Contributors <https://github.com/hash-249/xetun>
+          Maintainer: Xetun Contributors <https://github.com/itsonyx24/xetun>
           Depends: libgtk-3-0, libwebkit2gtk-4.1-0, libsoup-3.0-0, libayatana-appindicator3-1 | libappindicator3-1, policykit-1 | pkexec
-          Homepage: https://github.com/hash-249/xetun
+          Homepage: https://github.com/itsonyx24/xetun
           Description: Multi-protocol proxy manager & smart traffic router
            Lightweight Rust desktop proxy manager powered by sing-box and WhiteDNS,
            with per-app Auto-Switch routing, Load Balancers, and Dedicated Local Ports.
@@ -206,7 +206,7 @@ jobs:
             "AppName=Xetun",
             "AppVersion=$ver",
             "AppPublisher=Xetun Contributors",
-            "AppPublisherURL=https://github.com/hash-249/xetun",
+            "AppPublisherURL=https://github.com/itsonyx24/xetun",
             "DefaultDirName={localappdata}\Xetun",
             "DefaultGroupName=Xetun",
             "PrivilegesRequired=lowest",
