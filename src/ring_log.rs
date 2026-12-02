@@ -393,12 +393,78 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
 }
 
 fn strip_process_user_suffix(raw: &str) -> &str {
-    if let Some(idx) = raw.rfind(" (") {
-        if raw.ends_with(')') {
-            return &raw[..idx];
+    let mut s = raw.trim();
+    // Strip trailing ` (<user>)` and optional ` (deleted)` from Linux /proc/<pid>/exe paths
+    for _ in 0..2 {
+        if let Some(idx) = s.rfind(" (") {
+            if s.ends_with(')') {
+                s = &s[..idx];
+                continue;
+            }
+        }
+        break;
+    }
+    s
+}
+
+fn extract_bracket_first(s: &str, key: &str) -> Option<String> {
+    let pos = s.find(key)?;
+    let after = &s[pos + key.len()..];
+    let end = after.find(']')?;
+    let inside = after[..end].trim();
+    inside.split_whitespace().next().map(|w| w.to_string())
+}
+
+fn format_readable_rule(rule: &str, payload: &str) -> String {
+    let raw = if payload.is_empty() {
+        rule.to_string()
+    } else {
+        format!("{rule}: {payload}")
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "final" {
+        return "Fallback".to_string();
+    }
+    if trimmed.contains("inbound=mixed-in") || trimmed.contains("inbound=[mixed-in]") {
+        return "Mixed Port".to_string();
+    }
+    if trimmed.contains("inbound=port-in-") || trimmed.contains("inbound=[port-in-") {
+        return "Dedicated Port".to_string();
+    }
+    if trimmed.contains("process_name=[sing-box xetun") {
+        return "Core Bypass".to_string();
+    }
+    if trimmed.contains("ip_is_private") || trimmed.contains("192.168.0.0/16") || trimmed.contains("127.0.0.0/8") {
+        return "LAN / Local Bypass".to_string();
+    }
+    if let Some(app) = extract_bracket_first(trimmed, "process_name=[") {
+        return format!("App: {app}");
+    }
+    if let Some(app) = trimmed.strip_prefix("process_name=").and_then(|s| s.split_whitespace().next()) {
+        return format!("App: {}", app.trim_matches(|c| c == '[' || c == ']'));
+    }
+    if let Some(dom) = extract_bracket_first(trimmed, "domain_suffix=[")
+        .or_else(|| extract_bracket_first(trimmed, "domain=["))
+        .or_else(|| extract_bracket_first(trimmed, "domain_keyword=["))
+        .or_else(|| extract_bracket_first(trimmed, "domain_regex=["))
+    {
+        return format!("Domain: {dom}");
+    }
+    if let Some(ip) = extract_bracket_first(trimmed, "ip_cidr=[") {
+        return format!("IP: {ip}");
+    }
+    if let Some(port) = extract_bracket_first(trimmed, "port=[")
+        .or_else(|| extract_bracket_first(trimmed, "port_range=["))
+    {
+        return format!("Port: {port}");
+    }
+    if let Some(left) = trimmed.split("=>").next() {
+        let clean = left.trim();
+        if !clean.is_empty() && clean.len() <= 48 {
+            return clean.to_string();
         }
     }
-    raw
+    trimmed.chars().take(48).collect()
 }
 
 fn parse_clash_connection(c: &Value) -> Option<RequestLogEntry> {
@@ -428,13 +494,9 @@ fn parse_clash_connection(c: &Value) -> Option<RequestLogEntry> {
     let dst_port = meta["destinationPort"].as_str().unwrap_or("").to_string();
     let network = meta["network"].as_str().unwrap_or("tcp").to_string();
 
-    let rule = c["rule"].as_str().unwrap_or("").to_string();
+    let rule = c["rule"].as_str().unwrap_or("");
     let rule_payload = c["rulePayload"].as_str().unwrap_or("");
-    let full_rule = if rule_payload.is_empty() {
-        rule
-    } else {
-        format!("{rule}: {rule_payload}")
-    };
+    let full_rule = format_readable_rule(rule, rule_payload);
 
     let outbound = c["chains"]
         .as_array()

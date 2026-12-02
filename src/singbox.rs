@@ -436,6 +436,54 @@ pub fn has_enabled_dedicated_ports(cfg: &XetunConfig) -> bool {
         .any(|p| p.local_port_enabled && p.local_port.is_some())
 }
 
+/// If the user has any proxy profile pointing to localhost/127.0.0.1:<port> (e.g. a local frpc/ssh tunnel),
+/// locally inspect the process owning that exact loopback port so TUN mode never causes an infinite loop.
+fn detect_loopback_upstream_processes(cfg: &XetunConfig) -> Vec<String> {
+    let mut local_ports: HashSet<u16> = HashSet::new();
+    for p in &cfg.profiles {
+        let host = p.server.trim().to_ascii_lowercase();
+        if (host == "127.0.0.1" || host == "localhost" || host == "::1") && p.port > 0 {
+            local_ports.insert(p.port);
+        }
+    }
+    if local_ports.is_empty() {
+        return Vec::new();
+    }
+
+    let mut found: Vec<String> = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = Command::new("ss").args(["-tlnp"]).output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let matches_port = local_ports
+                        .iter()
+                        .any(|port| line.contains(&format!(":{port} ")) || line.contains(&format!(":{port}\t")));
+                    if !matches_port {
+                        continue;
+                    }
+                    // Extract process name(s) from `users:(("frpc",pid=2355,fd=13))`
+                    let mut rest = line;
+                    while let Some(pos) = rest.find("((\"") {
+                        rest = &rest[pos + 3..];
+                        if let Some(end) = rest.find('"') {
+                            let name = rest[..end].trim();
+                            if !name.is_empty() && !found.iter().any(|x| x == name) {
+                                found.push(name.to_string());
+                            }
+                            rest = &rest[end + 1..];
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
 fn target_supports_udp_reliable(cfg: &XetunConfig, target_id: &str) -> bool {
     if let Some(lb) = cfg
         .load_balancers
@@ -885,7 +933,11 @@ pub fn generate_singbox_config_with_runtime(
     }
 
     let has_remote_dns = dns_servers.len() > 1;
-    let dns_final = if !rt.probe_only && cfg.mode == OperatingMode::Fixed && has_remote_dns {
+    let dns_final = if !rt.probe_only
+        && has_remote_dns
+        && (cfg.mode == OperatingMode::Fixed
+            || (cfg.mode == OperatingMode::AutoSwitch && valid_target(&cfg.auto_fallback_target)))
+    {
         "dns-remote"
     } else {
         "dns-direct"
@@ -897,13 +949,21 @@ pub fn generate_singbox_config_with_runtime(
     route_rules.extend(lb_internal_rules);
     route_rules.extend(probe_route_rules);
 
-    // Bypass VPN/proxy daemons BEFORE hijack-dns so local DNS tunnel tools (WhiteDNS) never get hijacked
+    // Core Anti-Loop Bypass: ONLY Xetun's own core binaries (+ dynamically detected listener
+    // if the user configured a loopback 127.0.0.1 proxy profile like proxy555).
+    // Zero hardcoded third-party VPN client names!
+    let mut anti_loop_procs: Vec<String> = vec![
+        "sing-box".to_string(),
+        "xetun".to_string(),
+        "masterdns-client".to_string(),
+    ];
+    for proc_name in detect_loopback_upstream_processes(cfg) {
+        if !anti_loop_procs.iter().any(|p| p == &proc_name) {
+            anti_loop_procs.push(proc_name);
+        }
+    }
     route_rules.push(json!({
-        "process_name": [
-            "sing-box", "xetun", "masterdns-client", "xray", "v2ray", "mihomo", "clash",
-            "hysteria", "tuic", "frpc", "frps", "Throne", "ThroneCore",
-            "nekobox", "nekoray", "ssh", "sshd", "openvpn", "tailscaled"
-        ],
+        "process_name": anti_loop_procs,
         "outbound": "direct"
     }));
 
@@ -998,7 +1058,21 @@ pub fn generate_singbox_config_with_runtime(
                         }
                     };
 
-                    if r.target != "direct" && r.target != "reject" && valid_target(&r.target) {
+                    if r.target == "direct" && dns_final != "dns-direct" {
+                        match r.match_type {
+                            RuleMatchType::ProcessName
+                            | RuleMatchType::ProcessPath
+                            | RuleMatchType::DomainSuffix
+                            | RuleMatchType::DomainExact
+                            | RuleMatchType::DomainKeyword
+                            | RuleMatchType::DomainRegex => {
+                                let mut dns_rule = rule_obj.clone();
+                                dns_rule["server"] = json!("dns-direct");
+                                dns_rules.push(dns_rule);
+                            }
+                            _ => {}
+                        }
+                    } else if r.target != "direct" && r.target != "reject" && valid_target(&r.target) {
                         if !dns_server_tags.contains(&r.target) {
                             dns_server_tags.insert(r.target.clone());
                             dns_servers.push(json!({
@@ -1555,5 +1629,108 @@ mod tests {
         assert!(inbounds.iter().any(|i| i["tag"] == "mixed-in"));
         assert!(inbounds.iter().any(|i| i["tag"] == "port-in-p_ded" && i["listen_port"] == 2080));
         assert!(!inbounds.iter().any(|i| i["tag"] == "tun-in"));
+    }
+
+    #[test]
+    fn autoswitch_all_combinations_pass_singbox_check_without_third_party_names() {
+        let sb_bin = ensure_singbox_binary().unwrap();
+        for (tun_on, fallback) in [
+            (true, "direct"),
+            (true, "p_ss"),
+            (true, "lb_auto_default"),
+            (true, "reject"),
+            (false, "direct"),
+        ] {
+            let mut cfg = XetunConfig::default();
+            cfg.mode = OperatingMode::AutoSwitch;
+            cfg.auto_switch_tun = tun_on;
+            cfg.auto_fallback_target = fallback.to_string();
+            cfg.active_proxy_id = "p_ss".into();
+
+            let mut p1 = ProxyProfile::default();
+            p1.id = "p_ss".into();
+            p1.protocol = Protocol::Shadowsocks;
+            p1.server = "198.51.100.10".into();
+            p1.port = 8388;
+            p1.password = "secret".into();
+            p1.ss_method = "aes-256-gcm".into();
+
+            let mut p2 = ProxyProfile::default();
+            p2.id = "p_s5".into();
+            p2.protocol = Protocol::Socks5;
+            p2.server = "198.51.100.11".into();
+            p2.port = 1080;
+
+            let mut p3 = ProxyProfile::default();
+            p3.id = "p_vl".into();
+            p3.protocol = Protocol::Vless;
+            p3.server = "198.51.100.12".into();
+            p3.port = 443;
+            p3.uuid = "11111111-2222-3333-4444-555555555555".into();
+            p3.security = "tls".into();
+            p3.sni = "example.com".into();
+
+            cfg.profiles = vec![p1, p2, p3];
+            crate::config::normalize_config(&mut cfg);
+
+            cfg.rules = vec![
+                RoutingRule {
+                    id: "r_ff".into(),
+                    enabled: true,
+                    match_type: RuleMatchType::ProcessName,
+                    pattern: "firefox".into(),
+                    target: "p_ss".into(),
+                    note: "".into(),
+                },
+                RoutingRule {
+                    id: "r_agy".into(),
+                    enabled: true,
+                    match_type: RuleMatchType::ProcessName,
+                    pattern: "antigravity".into(),
+                    target: "lb_auto_default".into(),
+                    note: "".into(),
+                },
+                RoutingRule {
+                    id: "r_dom".into(),
+                    enabled: true,
+                    match_type: RuleMatchType::DomainSuffix,
+                    pattern: "*.ir".into(),
+                    target: "direct".into(),
+                    note: "".into(),
+                },
+                RoutingRule {
+                    id: "r_blk".into(),
+                    enabled: true,
+                    match_type: RuleMatchType::IpCidr,
+                    pattern: "203.0.113.0/24".into(),
+                    target: "reject".into(),
+                    note: "".into(),
+                },
+            ];
+
+            let val = generate_singbox_config(&cfg).unwrap();
+            let raw = serde_json::to_string_pretty(&val).unwrap();
+            assert!(!raw.contains("Throne"), "Must not contain hardcoded Throne!");
+            assert!(!raw.contains("nekobox"), "Must not contain hardcoded nekobox!");
+
+            let tmp = std::env::temp_dir().join(format!(
+                "xetun_as_check_{}_{}.json",
+                tun_on, fallback
+            ));
+            fs::write(&tmp, &raw).unwrap();
+            let out = Command::new(&sb_bin)
+                .args(["check", "-c"])
+                .arg(&tmp)
+                .output()
+                .expect("sing-box binary must run");
+            let _ = fs::remove_file(&tmp);
+            assert!(
+                out.status.success(),
+                "Auto-Switch check failed (tun={}, fallback={}): {}",
+                tun_on,
+                fallback,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
