@@ -1337,17 +1337,6 @@ function renderUnifiedTable(isLbHub) {
     const actWrap = document.createElement('div');
     actWrap.className = 'row-actions';
 
-    const btnTun = document.createElement('button');
-    btnTun.className = isTunActive ? 'btn btn-primary btn-table' : 'btn btn-table';
-    btnTun.textContent = isTunActive ? 'Tunnel ●' : 'Tunnel';
-    btnTun.onclick = (ev) => {
-      ev.stopPropagation();
-      activateTunnelTarget(lb.id);
-    };
-
-    const extraBtns = document.createElement('span');
-    extraBtns.className = 'extra-inline-btns';
-
     const btnEdit = document.createElement('button');
     btnEdit.className = 'btn btn-table';
     btnEdit.textContent = 'Edit';
@@ -1355,7 +1344,9 @@ function renderUnifiedTable(isLbHub) {
       ev.stopPropagation();
       openLbModal(lb);
     };
-    extraBtns.appendChild(btnEdit);
+
+    const extraBtns = document.createElement('span');
+    extraBtns.className = 'extra-inline-btns';
 
     if (!lb.auto_generated) {
       const btnDel = document.createElement('button');
@@ -1373,13 +1364,13 @@ function renderUnifiedTable(isLbHub) {
     btnMore.type = 'button';
     btnMore.className = 'btn btn-table btn-more-vert';
     btnMore.textContent = '⋮';
-    btnMore.title = 'Actions';
+    btnMore.title = 'Tunnel & More Actions';
     btnMore.onclick = (ev) => {
       const r = btnMore.getBoundingClientRect();
       openLbRowContextMenu({ preventDefault() {}, stopPropagation() { ev.stopPropagation(); }, clientX: r.right - 180, clientY: r.bottom + 4 }, lb);
     };
 
-    actWrap.append(btnTun, extraBtns, btnMore);
+    actWrap.append(btnEdit, extraBtns, btnMore);
     tdAct.appendChild(actWrap);
 
     if (isLbHub) {
@@ -1496,25 +1487,59 @@ function renderUnifiedTable(isLbHub) {
     const actWrap = document.createElement('div');
     actWrap.className = 'row-actions';
 
-    const btnTun = document.createElement('button');
-    btnTun.className = isTunActive ? 'btn btn-primary btn-table' : 'btn btn-table';
-    btnTun.textContent = isTunActive ? 'Tunnel ●' : 'Tunnel';
-    btnTun.onclick = (ev) => {
-      ev.stopPropagation();
-      activateTunnelTarget(p.id);
-    };
-
-    const extraBtns = document.createElement('span');
-    extraBtns.className = 'extra-inline-btns';
-
+    // Always-visible Dedicated Local Port controls: [ Port / :2080 ] + [ Enable / Disable ]
     const btnPort = document.createElement('button');
-    btnPort.className = 'btn btn-table';
-    btnPort.textContent = 'Port';
-    if (p.local_port_enabled) btnPort.style.color = '#22c55e';
+    btnPort.type = 'button';
+    btnPort.className = `btn btn-table${p.local_port_enabled ? ' btn-port-active' : ''}`;
+    btnPort.textContent = p.local_port ? `:${p.local_port}` : 'Port';
+    btnPort.title = p.local_port
+      ? `Dedicated Local Port 127.0.0.1:${p.local_port} (click to change port)`
+      : 'Assign a Dedicated Local Port for this config';
     btnPort.onclick = (ev) => {
       ev.stopPropagation();
       openPortModal(p);
     };
+
+    const btnPortToggle = document.createElement('button');
+    btnPortToggle.type = 'button';
+    btnPortToggle.className = `btn btn-table${p.local_port_enabled ? ' btn-port-disable' : ''}`;
+    btnPortToggle.textContent = p.local_port_enabled ? 'Disable' : 'Enable';
+    btnPortToggle.title = p.local_port_enabled
+      ? `Disable dedicated port 127.0.0.1:${p.local_port}`
+      : p.local_port
+        ? `Enable dedicated port 127.0.0.1:${p.local_port}`
+        : 'Assign and enable a dedicated local port';
+    btnPortToggle.onclick = async (ev) => {
+      ev.stopPropagation();
+      if (p.local_port_enabled) {
+        try {
+          const res = await api(`/api/profiles/${encodeURIComponent(p.id)}/port`, {
+            method: 'POST',
+            body: { enabled: false, port: p.local_port || null }
+          });
+          showToast(res.error || `Disabled dedicated port :${p.local_port}`);
+        } catch (e) {
+          showToast(e.message);
+        }
+        await refreshState();
+      } else if (p.local_port) {
+        try {
+          const res = await api(`/api/profiles/${encodeURIComponent(p.id)}/port`, {
+            method: 'POST',
+            body: { enabled: true, port: p.local_port }
+          });
+          showToast(res.error || `Serving on 127.0.0.1:${p.local_port}`);
+        } catch (e) {
+          showToast(e.message);
+        }
+        await refreshState();
+      } else {
+        openPortModal(p, true);
+      }
+    };
+
+    const extraBtns = document.createElement('span');
+    extraBtns.className = 'extra-inline-btns';
 
     const btnCopy = document.createElement('button');
     btnCopy.className = 'btn btn-table';
@@ -1548,19 +1573,19 @@ function renderUnifiedTable(isLbHub) {
       await refreshState();
     };
 
-    extraBtns.append(btnPort, btnCopy, btnEdit, btnDel);
+    extraBtns.append(btnCopy, btnEdit, btnDel);
 
     const btnMore = document.createElement('button');
     btnMore.type = 'button';
     btnMore.className = 'btn btn-table btn-more-vert';
     btnMore.textContent = '⋮';
-    btnMore.title = 'Actions';
+    btnMore.title = 'Tunnel & More Actions';
     btnMore.onclick = (ev) => {
       const r = btnMore.getBoundingClientRect();
       openProxyRowContextMenu({ preventDefault() {}, stopPropagation() { ev.stopPropagation(); }, clientX: r.right - 180, clientY: r.bottom + 4 }, p);
     };
 
-    actWrap.append(btnTun, extraBtns, btnMore);
+    actWrap.append(btnPort, btnPortToggle, extraBtns, btnMore);
     tdAct.appendChild(actWrap);
 
     tr.append(tdChk, tdIdx, tdType, tdAddr, tdName, tdLat, tdTraf, tdAct);
@@ -1610,12 +1635,26 @@ async function testSingleProxy(id) {
   renderCurrentProxiesView();
 }
 
-function openPortModal(p) {
+function suggestNextFreePort() {
+  const used = new Set([
+    appState?.config?.mixed_port || 10808,
+    appState?.config?.clash_api_port || 19098
+  ]);
+  for (const pr of appState?.config?.profiles || []) {
+    if (pr.local_port) used.add(pr.local_port);
+  }
+  let candidate = 2080;
+  while (used.has(candidate) && candidate < 65000) candidate++;
+  return candidate;
+}
+
+function openPortModal(p, defaultEnable = null) {
   portModalProxyId = p.id;
   $('ptm-title').textContent = `Dedicated Port · ${p.name}`;
-  $('ptm-enabled').checked = Boolean(p.local_port_enabled);
-  $('ptm-port').value = p.local_port || 2080;
+  $('ptm-enabled').checked = defaultEnable !== null ? defaultEnable : Boolean(p.local_port_enabled);
+  $('ptm-port').value = p.local_port || suggestNextFreePort();
   $('port-modal').classList.remove('hidden');
+  setTimeout(() => $('ptm-port').select(), 30);
 }
 
 // ==========================================================================
@@ -1696,17 +1735,54 @@ function getTakenColors(excludeId = null) {
   return taken;
 }
 
+const RESERVED_MODE_COLORS = new Set(['#dc2626', '#3f3f46', '#52525b', '#b8121f', '#ff1e2e']);
+
+function hslToHex(h, s, l) {
+  const sn = s / 100;
+  const ln = l / 100;
+  const c = (1 - Math.abs(2 * ln - 1)) * sn;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = ln - c / 2;
+  let r = 0, g = 0, b = 0;
+  if (h < 60) { r = c; g = x; }
+  else if (h < 120) { r = x; g = c; }
+  else if (h < 180) { g = c; b = x; }
+  else if (h < 240) { g = x; b = c; }
+  else if (h < 300) { r = x; b = c; }
+  else { r = c; b = x; }
+  const toHex = (v) => Math.round((v + m) * 255).toString(16).padStart(2, '0');
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+function pickUniqueAutoColor(excludeId = null) {
+  const taken = getTakenColors(excludeId);
+  for (const hex of PALETTE) {
+    const low = hex.toLowerCase();
+    if (!taken.has(low) && !RESERVED_MODE_COLORS.has(low)) return low;
+  }
+  // Golden-angle vivid color generator guarantees a unique color for any number of configs (15, 50, 500+)
+  for (let i = 1; i < 600; i++) {
+    const hue = (i * 137.508 + 25) % 360;
+    const hex = hslToHex(hue, 72 + (i % 3) * 6, 48 + (i % 2) * 6).toLowerCase();
+    if (!taken.has(hex) && !RESERVED_MODE_COLORS.has(hex)) return hex;
+  }
+  return '#14b8a6';
+}
+
 function renderSwatchesInto(containerId, inputId, selectedHex, excludeId) {
   const taken = getTakenColors(excludeId);
   const box = $(containerId);
   box.innerHTML = '';
-  for (const hex of PALETTE) {
+  const selLow = (selectedHex || '').toLowerCase();
+  const paletteSet = new Set(PALETTE.map((c) => c.toLowerCase()));
+  const list = selLow && !paletteSet.has(selLow) ? [selLow, ...PALETTE] : PALETTE;
+
+  for (const hex of list) {
+    const low = hex.toLowerCase();
     const sw = document.createElement('button');
     sw.type = 'button';
-    const isTaken = taken.has(hex.toLowerCase());
-    sw.className = `swatch${isTaken ? ' taken' : ''}${
-      hex.toLowerCase() === selectedHex.toLowerCase() ? ' selected' : ''
-    }`;
+    const isTaken = taken.has(low);
+    sw.className = `swatch${isTaken ? ' taken' : ''}${low === selLow ? ' selected' : ''}`;
     sw.style.background = hex;
     sw.title = isTaken ? 'Already used' : hex;
     sw.disabled = isTaken;
@@ -1770,8 +1846,7 @@ function openLbModal(lb) {
   $('lbm-name').value = lb?.name || '';
   $('lbm-members-section').classList.toggle('hidden', Boolean(lb?.auto_generated));
 
-  const taken = getTakenColors(editingLbId);
-  const defaultColor = lb?.color || PALETTE.find((c) => !taken.has(c.toLowerCase())) || '#8b5cf6';
+  const defaultColor = lb?.color || pickUniqueAutoColor(editingLbId);
   $('lbm-color').value = defaultColor;
   renderSwatchesInto('lbm-swatches', 'lbm-color', defaultColor, editingLbId);
   renderLbModalMembers();
@@ -2209,8 +2284,7 @@ function openProxyModal(p = null) {
   $('pm-privkey').value = p?.protocol === 'ssh' ? (p?.private_key || '') : '';
   $('pm-insecure').checked = Boolean(p?.allow_insecure);
 
-  const taken = getTakenColors(editingProxyId);
-  const defaultColor = p?.color || PALETTE.find((c) => !taken.has(c.toLowerCase())) || '#2563eb';
+  const defaultColor = p?.color || pickUniqueAutoColor(editingProxyId);
   $('pm-color').value = defaultColor;
   renderSwatchesInto('pm-swatches', 'pm-color', defaultColor, editingProxyId);
   updateModalProtoFields();

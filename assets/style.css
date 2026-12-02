@@ -843,9 +843,9 @@ html, body {
 .proxy-main-table th.col-type    { width: 124px; }
 .proxy-main-table th.col-addr    { width: 195px; }
 .proxy-main-table th.col-name    { width: auto; }
-.proxy-main-table th.col-lat     { width: 92px; }
-.proxy-main-table th.col-traf    { width: 150px; }
-.proxy-main-table th.col-actions { width: 228px; }
+.proxy-main-table th.col-lat     { width: 88px; }
+.proxy-main-table th.col-traf    { width: 144px; }
+.proxy-main-table th.col-actions { width: 256px; }
 
 .data-table thead th {
   position: sticky;
@@ -901,30 +901,43 @@ html, body {
   white-space: nowrap;
 }
 
-/* Responsive Actions Column: Collapses Secondary Buttons into Vertical "⋮" Menu */
+/* Responsive Actions Column: Port + Enable/Disable + Always-Visible "⋮" (with Tunnel inside) */
 .extra-inline-btns {
   display: inline-flex;
   align-items: center;
   gap: 4px;
 }
 .btn-more-vert {
-  display: none;
+  display: inline-flex;
   width: 26px;
   padding: 0;
   font-size: 15px;
   font-weight: 800;
   line-height: 1;
 }
+.btn-port-active {
+  border-color: #22c55e !important;
+  color: #22c55e !important;
+  font-weight: 700;
+}
+.btn-port-disable {
+  background: rgba(34, 197, 94, 0.14);
+  border-color: rgba(34, 197, 94, 0.5);
+  color: #22c55e;
+  font-weight: 700;
+}
+.btn-port-disable:hover {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: var(--danger);
+  color: var(--danger);
+}
 
 @media (max-width: 1260px) {
   .proxy-main-table th.col-actions {
-    width: 108px;
+    width: 162px;
   }
   .extra-inline-btns {
     display: none !important;
-  }
-  .btn-more-vert {
-    display: inline-flex !important;
   }
 }
 
