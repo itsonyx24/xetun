@@ -135,11 +135,24 @@ function getLbSpeed(lb) {
   return direct ? [direct[0] || 0, direct[1] || 0] : [0, 0];
 }
 
+function formatBytesCompact(bytes) {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let v = Number(bytes);
+  let idx = 0;
+  while (v >= 1024 && idx < units.length - 1) {
+    v /= 1024;
+    idx++;
+  }
+  const dec = idx === 0 ? 0 : v >= 100 ? 0 : 1;
+  return `${v.toFixed(dec)} ${units[idx]}`;
+}
+
 function formatSpeedPair(upSpd, dnSpd) {
   if ((!upSpd || upSpd <= 0) && (!dnSpd || dnSpd <= 0)) return '';
   const parts = [];
-  if (dnSpd > 0) parts.push(`↓ ${formatBytes(dnSpd)}/s`);
-  if (upSpd > 0) parts.push(`↑ ${formatBytes(upSpd)}/s`);
+  if (dnSpd > 0) parts.push(`↓${formatBytesCompact(dnSpd)}/s`);
+  if (upSpd > 0) parts.push(`↑${formatBytesCompact(upSpd)}/s`);
   return parts.join(' ');
 }
 
@@ -158,7 +171,7 @@ function updateSpeedCell(td, upSpd, dnSpd) {
 
 function updateTrafficCell(td, upTot, dnTot) {
   const hasTot = (upTot || 0) > 0 || (dnTot || 0) > 0;
-  const totTxt = hasTot ? `↓ ${formatBytes(dnTot || 0)}  ↑ ${formatBytes(upTot || 0)}` : '';
+  const totTxt = hasTot ? `↓${formatBytesCompact(dnTot || 0)} ↑${formatBytesCompact(upTot || 0)}` : '';
   if (td.dataset.trafSig === totTxt) return;
   td.dataset.trafSig = totTxt;
   if (hasTot) {
@@ -2595,9 +2608,12 @@ $('btn-lb-from-selection').onclick = async () => {
 
 $('btn-open-add-lb').onclick = () => openLbModal(null);
 
+let justResizedColAt = 0;
+
 // Sorting
 document.querySelectorAll('.sortable').forEach((th) => {
   th.onclick = () => {
+    if (Date.now() - justResizedColAt < 250) return;
     const f = th.getAttribute('data-sort');
     if (sortField === f) sortAsc = !sortAsc;
     else {
@@ -2607,6 +2623,124 @@ document.querySelectorAll('.sortable').forEach((th) => {
     renderCurrentProxiesView();
   };
 });
+
+// Interactive Draggable Column Resizing (persisted in localStorage + double-click to reset!)
+function initResizableTables() {
+  const STORAGE_KEY = 'xetun_col_widths_v2';
+  let savedWidths = {};
+  try {
+    savedWidths = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}') || {};
+  } catch {}
+
+  const saveWidths = () => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(savedWidths));
+    } catch {}
+  };
+
+  document.querySelectorAll('table.proxy-main-table, #act-connections table.data-table').forEach((table, tIdx) => {
+    const thead = table.querySelector('thead');
+    if (!thead) return;
+    const ths = [...thead.querySelectorAll('th')];
+
+    const colKey = (th, i) => {
+      const cls = [...th.classList].find((c) => c.startsWith('col-'));
+      return `t${tIdx}:${cls || i}`;
+    };
+
+    const recalcTableWidth = () => {
+      const hasCustom = ths.some((th, i) => savedWidths[colKey(th, i)]);
+      if (!hasCustom) {
+        table.style.width = '';
+        return;
+      }
+      let sum = 0;
+      for (const th of ths) {
+        if (th.classList.contains('hidden')) continue;
+        sum += th.getBoundingClientRect().width || parseFloat(th.style.width) || 90;
+      }
+      const parentW = table.parentElement?.clientWidth || 0;
+      table.style.width = sum > parentW ? `${Math.round(sum)}px` : '100%';
+    };
+
+    const resetAllColumns = () => {
+      ths.forEach((th, i) => {
+        delete savedWidths[colKey(th, i)];
+        th.style.width = '';
+      });
+      table.style.width = '';
+      saveWidths();
+      showToast('Column widths reset to default');
+    };
+
+    thead.oncontextmenu = (ev) => {
+      openContextMenu(ev, [
+        { label: '↺ Reset Column Widths', onClick: resetAllColumns }
+      ]);
+    };
+
+    ths.forEach((th, i) => {
+      const key = colKey(th, i);
+      if (savedWidths[key]) {
+        th.style.width = `${savedWidths[key]}px`;
+      }
+
+      const handle = document.createElement('span');
+      handle.className = 'col-resizer';
+      handle.title = 'Drag to resize column · Double-click to reset widths';
+      handle.onclick = (e) => e.stopPropagation();
+      handle.ondblclick = (e) => {
+        e.stopPropagation();
+        resetAllColumns();
+      };
+
+      handle.onmousedown = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        // Lock current rendered widths of all visible columns first so dragging one
+        // column expands/shrinks cleanly without jumping neighbors
+        ths.forEach((other, j) => {
+          if (other.classList.contains('hidden')) return;
+          if (!other.style.width) {
+            other.style.width = `${Math.round(other.getBoundingClientRect().width)}px`;
+          }
+          savedWidths[colKey(other, j)] = Math.round(parseFloat(other.style.width));
+        });
+
+        const startX = e.clientX;
+        const startW = th.getBoundingClientRect().width;
+        const minW = th.classList.contains('col-chk') ? 30 : th.classList.contains('col-idx') ? 44 : 52;
+        handle.classList.add('resizing');
+        document.body.classList.add('col-resizing');
+
+        const onMove = (ev) => {
+          const nextW = Math.max(minW, Math.min(700, Math.round(startW + (ev.clientX - startX))));
+          th.style.width = `${nextW}px`;
+          savedWidths[key] = nextW;
+          recalcTableWidth();
+        };
+
+        const onUp = () => {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+          handle.classList.remove('resizing');
+          document.body.classList.remove('col-resizing');
+          justResizedColAt = Date.now();
+          saveWidths();
+        };
+
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+      };
+
+      th.appendChild(handle);
+    });
+
+    recalcTableWidth();
+  });
+}
+
+initResizableTables();
 
 // Activity Sub-tabs
 document.querySelectorAll('[data-act]').forEach((btn) => {
