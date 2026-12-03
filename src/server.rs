@@ -2577,7 +2577,7 @@ async fn api_windows_elevate(
                     .output();
             }
             apply_system_proxy(false, 10808);
-            let _ = fs::remove_file(crate::config::daemon_info_path());
+            let _ = std::fs::remove_file(daemon_info_path());
             std::process::exit(0);
         });
 
