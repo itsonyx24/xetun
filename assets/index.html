@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Xetun - 2.1.2</title>
+  <title>Xetun - 2.2.0</title>
   <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
@@ -31,27 +31,29 @@
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2" fill="var(--bg-surface)"/><circle cx="15" cy="12" r="2" fill="var(--bg-surface)"/><circle cx="10" cy="18" r="2" fill="var(--bg-surface)"/></svg>
             <span>Settings ▾</span>
           </button>
-          <div class="dd-menu hidden" id="dd-tools-menu" style="width:252px; left:0; right:auto;">
-            <button type="button" class="dd-item" id="dd-btn-add-proxy"><span>+ Add Single Config</span></button>
-            <button type="button" class="dd-item" id="dd-btn-import-uri"><span>📋 Import URI / Configs</span></button>
-            <button type="button" class="dd-item" id="dd-btn-new-group"><span>📁 New Group...</span></button>
-            <button type="button" class="dd-item" id="dd-btn-add-sub"><span>📡 Add Subscription URL...</span></button>
-            <button type="button" class="dd-item" id="dd-btn-targets"><span>🎯 Manage Test URLs</span></button>
-            <div class="dd-divider"></div>
+          <div class="dd-menu hidden" id="dd-tools-menu" style="width:248px; left:0; right:auto;">
+            <button type="button" class="dd-item" id="dd-btn-bypass-country">
+              <span>🌍 Bypass Country</span>
+              <span class="mini-badge hidden" id="dd-bypass-badge">0</span>
+            </button>
+            <button type="button" class="dd-item" id="dd-btn-network">
+              <span>⚙ Network &amp; Ports</span>
+            </button>
+            <button type="button" class="dd-item" id="dd-btn-targets">
+              <span>🎯 Test URLs</span>
+            </button>
             <button type="button" class="dd-item" id="dd-btn-themes">
               <span>🎨 Themes</span>
             </button>
-            <button type="button" class="dd-item" id="dd-btn-open-settings">
-              <span>⚙ Network, Backup &amp; Updates</span>
+            <button type="button" class="dd-item" id="dd-btn-backup">
+              <span>💾 Backup &amp; Migration</span>
             </button>
-            <button type="button" class="dd-item" id="dd-btn-check-update">
-              <span>↻ Check for Updates</span>
-            </button>
+            <div class="dd-divider"></div>
             <button type="button" class="dd-item" id="dd-btn-desktop">
               <span id="desktop-btn-label">+ Add Shortcut to Desktop</span>
             </button>
-            <button type="button" class="dd-item" id="dd-btn-export">
-              <span>💾 Export JSON Backup</span>
+            <button type="button" class="dd-item" id="dd-btn-check-update">
+              <span>↻ Check for Updates</span>
             </button>
             <div class="dd-divider"></div>
             <button type="button" class="dd-item" id="dd-btn-about">
@@ -100,14 +102,12 @@
               <button type="button" class="mode-pill" id="mp-tunnel" title="Tunnel (TUN) routes traffic strictly to ONE chosen config or ONE chosen Load Balancer">
                 <span id="mp-tunnel-label">Tunnel ▾</span>
               </button>
-              <div class="dd-menu hidden" id="dd-tunnel-menu" style="width:295px">
-                <div id="dd-lb-section" class="hidden">
-                  <div class="dd-section-title">⚡ Load Balancer Proxies (TUN)</div>
-                  <div class="dd-scroll-list" id="dd-tunnel-lbs" style="max-height:150px"></div>
-                  <div class="dd-divider"></div>
+              <div class="dd-menu hidden dd-picker-menu" id="dd-tunnel-menu" style="width:340px">
+                <div class="picker-head">
+                  <input id="dd-tunnel-search" class="input input-sm" type="text" placeholder="Filter configs or groups...">
+                  <button type="button" class="btn btn-accent-soft btn-table" id="dd-tunnel-test-btn" title="Test latency of configs">⚡ Test</button>
                 </div>
-                <div class="dd-section-title">Individual Configs (TUN)</div>
-                <div class="dd-scroll-list" id="dd-tunnel-proxies"></div>
+                <div class="dd-scroll-list picker-tree" id="dd-tunnel-tree"></div>
               </div>
             </div>
           </div>
@@ -195,8 +195,7 @@
                 <th class="col-lat sortable" data-sort="latency">Latency ↕</th>
                 <th class="col-speed" title="Live real-time transfer speed (download / upload per second)">Speed</th>
                 <th class="col-traf" title="Total cumulative data transferred this session">Traffic</th>
-                <th class="col-port-en" title="Start or stop a Dedicated Local Port (127.0.0.1) for this config or Load Balancer">Port</th>
-                <th class="col-port-num" title="Local 127.0.0.1 HTTP+SOCKS5 port dedicated to this config or Load Balancer (e.g. 2080)">Local Port</th>
+                <th class="col-port-num" title="Dedicated 127.0.0.1 HTTP+SOCKS5 port (right-click a row → Start Proxy Mode)">Local Port</th>
                 <th class="col-actions">Actions</th>
               </tr>
             </thead>
@@ -210,32 +209,36 @@
     <main class="page-panel hidden" id="page-autoswitch">
       <div class="info-banner">
         <div class="info-banner-left">
-          <span><strong>Auto-Switch Smart Router:</strong> Route specific apps (<code>chrome</code>, <code>firefox</code> — covers all variants) or domains to any single proxy or any <strong>⚡ Load Balancer</strong>.</span>
+          <span><strong>Auto-Switch Smart Router:</strong> Route specific apps, domains, or IPs to any config or <strong>⚡ Load Balancer</strong>. <span id="as-bypass-note" class="hidden"></span></span>
         </div>
         <div class="fallback-inline">
           <span>Unmatched Traffic (Fallback):</span>
-          <select id="fallback-select" class="select select-sm" style="width:220px"></select>
+          <button type="button" class="picker-trigger-btn" id="fallback-picker-btn" style="min-width:220px">
+            <span class="picker-trigger-label" id="fallback-picker-label">Direct (Bypass Proxy)</span>
+            <span class="picker-trigger-caret">▾</span>
+          </button>
         </div>
       </div>
 
-      <div class="rule-builder-card">
-        <select id="nr-type" class="select">
-          <option value="process_name">App (Process Name)</option>
-          <option value="domain_suffix">Domain / Subdomain</option>
-          <option value="domain_exact">Exact Domain</option>
-          <option value="domain_keyword">Domain Keyword</option>
-          <option value="domain_regex">Domain RegExp</option>
-          <option value="ip_cidr">IP / CIDR</option>
-          <option value="port">Port / Range</option>
-          <option value="process_path">Binary Path</option>
-        </select>
-        <div class="pattern-wrap">
-          <input id="nr-pattern" class="input mono" type="text" placeholder="chrome, firefox, youtube.com, or 1.1.1.1">
-          <button class="btn" id="btn-pick-app">Pick App</button>
+      <div class="rule-builder-wrap">
+        <div class="rule-builder-card">
+          <select id="nr-type" class="select">
+            <option value="process_name">App</option>
+            <option value="domain_suffix">Domain</option>
+            <option value="ip_cidr">IP</option>
+          </select>
+          <div class="pattern-wrap">
+            <input id="nr-pattern" class="input mono" type="text" placeholder="chrome, firefox, telegram, code...">
+            <button class="btn" id="btn-pick-app">Pick App</button>
+          </div>
+          <button type="button" class="picker-trigger-btn" id="nr-target-picker-btn" style="min-width:210px">
+            <span class="picker-trigger-label" id="nr-target-picker-label">Select Config...</span>
+            <span class="picker-trigger-caret">▾</span>
+          </button>
+          <input id="nr-note" class="input" type="text" placeholder="Note (optional)">
+          <button class="btn btn-primary" id="btn-add-rule">+ Add Rule</button>
         </div>
-        <select id="nr-target" class="select"></select>
-        <input id="nr-note" class="input" type="text" placeholder="Note (optional)">
-        <button class="btn btn-primary" id="btn-add-rule">+ Add Rule</button>
+        <div class="rule-builder-hint hidden" id="nr-hint"></div>
       </div>
 
       <div class="page-toolbar" style="border-bottom:none; padding-bottom:4px">
@@ -278,124 +281,6 @@
 
       <div class="table-scroll hidden" id="act-logs">
         <div class="core-log-view mono" id="core-log-view"></div>
-      </div>
-    </main>
-
-    <!-- PAGE 4: SETTINGS -->
-    <main class="page-panel hidden" id="page-settings">
-      <div class="settings-grid">
-        <div class="card">
-          <h3>Themes &amp; Desktop</h3>
-          <p class="muted">Customize Xetun's color palette or install a launcher shortcut on your Desktop &amp; App Menu.</p>
-
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
-            <div>
-              <strong>Color Theme · <span id="lbl-active-theme">Emerald</span></strong>
-              <div class="muted" style="margin:2px 0 0; font-size:11.5px;">Switch presets, sync Dark/Light mode, or build &amp; save your own custom theme</div>
-            </div>
-            <button class="btn btn-primary" id="btn-settings-themes">🎨 Themes</button>
-          </div>
-
-          <div class="divider"></div>
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
-            <div>
-              <strong>Desktop Shortcut</strong>
-              <div class="muted" style="margin:2px 0 0; font-size:11.5px;" id="set-shortcut-status">Create launcher icon on Desktop &amp; App Menu</div>
-            </div>
-            <button class="btn btn-primary" id="btn-settings-desktop">+ Add to Desktop</button>
-          </div>
-        </div>
-
-        <div class="card">
-          <h3>Latency &amp; Service Test Targets</h3>
-          <p class="muted">Defaults to <code>Cloudflare</code> (fast global edge check). Also includes real region-aware <code>Google Gemini</code>, <code>Google</code>, and <code>GitHub</code> tests.</p>
-          <div class="field" style="margin-bottom:10px">
-            <label>Active Test Target</label>
-            <select id="set-active-target" class="select"></select>
-          </div>
-          <button class="btn btn-primary" id="btn-settings-targets">Manage Test URLs</button>
-
-          <div class="divider"></div>
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
-            <div>
-              <strong>App Updates · <span class="mono" id="lbl-app-version">v2.1.2</span></strong>
-              <div class="muted" style="margin:2px 0 0; font-size:11.5px;" id="lbl-update-status">Check &amp; install latest release directly from GitHub</div>
-            </div>
-            <div style="display:flex; gap:6px; align-items:center;">
-              <button class="btn" id="btn-check-update">↻ Check Update</button>
-              <button class="btn btn-primary hidden" id="btn-install-update">⬇ Update Now</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="card">
-          <h3>Engine Ports &amp; DNS</h3>
-          <div class="form-grid">
-            <div class="field">
-              <label>Mixed Port (HTTP + SOCKS5)</label>
-              <input id="set-mixed-port" class="input mono" type="number" min="1024" max="65535">
-            </div>
-            <div class="field">
-              <label>Remote DNS Server</label>
-              <input id="set-remote-dns" class="input mono" type="text">
-            </div>
-            <label class="checkbox-row">
-              <input type="checkbox" id="set-bypass-lan">
-              <span>Bypass Private / LAN IPs (192.168.0.0/16, 172.16.0.0/12, localhost)</span>
-            </label>
-            <div>
-              <button class="btn btn-primary" id="btn-save-settings">Save Network Settings</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="card">
-          <h3>Backup &amp; Migration</h3>
-          <p class="muted">Supports Xetun JSON backups, sing-box JSON, CrimsonProxy JSON, and SwitchyOmega <code>.bak</code> files.</p>
-          <button class="btn btn-primary" id="btn-export-json" style="margin-bottom:8px">Export JSON Backup</button>
-          <div class="muted mono hidden" id="export-status-msg" style="margin-bottom:10px; font-size:11.5px; word-break:break-all;"></div>
-          <label class="dropzone" id="import-drop">
-            <input type="file" id="import-file" accept=".json,.bak,application/json" hidden>
-            <span>Click or drop <strong>.json</strong> / <strong>.bak</strong> file here</span>
-          </label>
-          <div class="import-actions hidden" id="import-actions" style="margin-top:10px">
-            <span id="import-file-name" class="mono"></span>
-            <div style="display:flex; gap:8px; margin-top:8px">
-              <button class="btn" id="btn-imp-merge">Merge</button>
-              <button class="btn btn-primary" id="btn-imp-replace">Replace All</button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </main>
-
-    <!-- PAGE 5: ABOUT -->
-    <main class="page-panel hidden" id="page-about">
-      <div class="about-wrap">
-        <div class="about-card">
-          <svg class="about-logo-svg" viewBox="0 0 128 128" width="76" height="76" aria-hidden="true">
-            <defs>
-              <linearGradient id="ab-lt" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stop-color="#10b956"/><stop offset="100%" stop-color="#068a40"/>
-              </linearGradient>
-              <linearGradient id="ab-lf" x1="0%" y1="0%" x2="0%" y2="100%">
-                <stop offset="0%" stop-color="#057a37"/><stop offset="100%" stop-color="#035c28"/>
-              </linearGradient>
-              <linearGradient id="ab-rt" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stop-color="#38ff8c"/><stop offset="100%" stop-color="#0ee868"/>
-              </linearGradient>
-              <linearGradient id="ab-rf" x1="0%" y1="0%" x2="0%" y2="100%">
-                <stop offset="0%" stop-color="#0cd45e"/><stop offset="100%" stop-color="#07a448"/>
-              </linearGradient>
-            </defs>
-            <path d="M 59 14 L 18 37 Q 14 39.5 14 44 L 59 65 Z" fill="url(#ab-lt)"/>
-            <path d="M 14 44 L 59 65 L 59 114 L 18 91 Q 14 88.5 14 84 Z" fill="url(#ab-lf)"/>
-            <path d="M 69 14 L 110 37 Q 114 39.5 114 44 L 69 65 Z" fill="url(#ab-rt)"/>
-            <path d="M 114 44 L 114 84 Q 114 88.5 110 91 L 69 114 L 69 65 Z" fill="url(#ab-rf)"/>
-          </svg>
-          <h2 class="about-title">Xetun</h2>
-          <div class="about-version mono" id="about-version">v2.1.2</div>
-        </div>
       </div>
     </main>
 
@@ -965,6 +850,134 @@
         <button class="btn btn-primary" id="thm-done">Done</button>
       </div>
     </div>
+  </div>
+
+  <!-- Modal: Bypass Country (GeoIP / GeoSite via chocolate4u/Iran-sing-box-rules) -->
+  <div class="modal-backdrop hidden" id="bypass-country-modal">
+    <div class="modal modal-lg" style="max-width:580px">
+      <div class="modal-header">
+        <h2>🌍 Bypass Country (Direct Routing)</h2>
+        <button class="btn btn-ghost btn-table" id="bcm-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted" style="margin-top:0">
+          Bypass domestic IP ranges &amp; domains of selected countries directly via your ISP.
+          Takes <strong>higher priority than Auto-Switch rules</strong> and works in both Tunnel &amp; Auto-Switch modes.
+          Source: <code>chocolate4u/Iran-sing-box-rules</code>.
+        </p>
+        <div class="bc-toolbar">
+          <input id="bc-search" class="input" type="text" placeholder="Search country (e.g. Iran, China, Russia, Turkey)...">
+          <label class="checkbox-row bc-auto-chk" title="Silently update all downloaded country lists in the background every time Xetun opens">
+            <input type="checkbox" id="bc-auto-update">
+            <span>Auto-update on startup</span>
+          </label>
+        </div>
+        <div class="bc-list" id="bc-list"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" id="bcm-done">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Backup & Migration -->
+  <div class="modal-backdrop hidden" id="backup-modal">
+    <div class="modal" style="max-width:500px">
+      <div class="modal-header">
+        <h2>💾 Backup &amp; Migration</h2>
+        <button class="btn btn-ghost btn-table" id="bkm-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted" style="margin-top:0">Supports Xetun JSON backups, sing-box JSON, CrimsonProxy JSON, and SwitchyOmega <code>.bak</code> files.</p>
+        <button class="btn btn-primary" id="btn-export-json" style="margin-bottom:10px">Export JSON Backup</button>
+        <div class="muted mono hidden" id="export-status-msg" style="margin-bottom:10px; font-size:11.5px; word-break:break-all;"></div>
+        <label class="dropzone" id="import-drop">
+          <input type="file" id="import-file" accept=".json,.bak,application/json" hidden>
+          <span>Click or drop <strong>.json</strong> / <strong>.bak</strong> file here</span>
+        </label>
+        <div class="import-actions hidden" id="import-actions" style="margin-top:10px">
+          <span id="import-file-name" class="mono"></span>
+          <div style="display:flex; gap:8px; margin-top:8px">
+            <button class="btn" id="btn-imp-merge">Merge</button>
+            <button class="btn btn-primary" id="btn-imp-replace">Replace All</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="bkm-done">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: About Xetun -->
+  <div class="modal-backdrop hidden" id="about-modal">
+    <div class="modal" style="max-width:380px">
+      <div class="modal-header">
+        <h2>ℹ️ About Xetun</h2>
+        <button class="btn btn-ghost btn-table" id="abm-close">✕</button>
+      </div>
+      <div class="modal-body" style="text-align:center; padding:20px 18px;">
+        <svg class="about-logo-svg" viewBox="0 0 128 128" width="76" height="76" aria-hidden="true">
+          <defs>
+            <linearGradient id="ab-lt" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#10b956"/><stop offset="100%" stop-color="#068a40"/>
+            </linearGradient>
+            <linearGradient id="ab-lf" x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stop-color="#057a37"/><stop offset="100%" stop-color="#035c28"/>
+            </linearGradient>
+            <linearGradient id="ab-rt" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#38ff8c"/><stop offset="100%" stop-color="#0ee868"/>
+            </linearGradient>
+            <linearGradient id="ab-rf" x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stop-color="#0cd45e"/><stop offset="100%" stop-color="#07a448"/>
+            </linearGradient>
+          </defs>
+          <path d="M 59 14 L 18 37 Q 14 39.5 14 44 L 59 65 Z" fill="url(#ab-lt)"/>
+          <path d="M 14 44 L 59 65 L 59 114 L 18 91 Q 14 88.5 14 84 Z" fill="url(#ab-lf)"/>
+          <path d="M 69 14 L 110 37 Q 114 39.5 114 44 L 69 65 Z" fill="url(#ab-rt)"/>
+          <path d="M 114 44 L 114 84 Q 114 88.5 110 91 L 69 114 L 69 65 Z" fill="url(#ab-rf)"/>
+        </svg>
+        <h2 class="about-title" style="margin:10px 0 4px">Xetun</h2>
+        <div class="about-version mono" id="about-version">v2.2.0</div>
+        <p class="muted" style="margin:10px 0 0; font-size:12px;">
+          Open-source multi-protocol proxy, Load Balancer, Auto-Switch &amp; WhiteDNS router powered by Rust &amp; sing-box.
+        </p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" id="abm-done">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Windows Administrator Elevation Confirmation -->
+  <div class="modal-backdrop hidden" id="win-admin-modal">
+    <div class="modal" style="max-width:440px">
+      <div class="modal-header">
+        <h2>🛡 Administrator Privileges Required</h2>
+        <button class="btn btn-ghost btn-table" id="wam-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin:0; line-height:1.6;">
+          <strong>Tunnel (TUN) mode</strong> on Windows requires Administrator privileges to create the virtual network interface.
+        </p>
+        <p class="muted" style="margin:10px 0 0; line-height:1.5;">
+          Would you like Xetun to close now and relaunch automatically as Administrator?
+        </p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="wam-cancel">Cancel</button>
+        <button class="btn btn-primary" id="wam-confirm">Restart as Administrator</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Reusable Grouped Config Picker Popover (for Auto-Switch Fallback & Rule Targets) -->
+  <div class="dd-menu dd-picker-menu hidden" id="target-picker-popover" style="position:fixed; width:340px; z-index:960;">
+    <div class="picker-head">
+      <input id="tp-search" class="input input-sm" type="text" placeholder="Filter configs or groups...">
+      <button type="button" class="btn btn-accent-soft btn-table" id="tp-test-btn" title="Test latency of configs">⚡ Test</button>
+    </div>
+    <div class="dd-scroll-list picker-tree" id="tp-tree"></div>
   </div>
 
   <textarea id="paste-catcher" class="paste-catcher" aria-hidden="true" tabindex="-1"></textarea>

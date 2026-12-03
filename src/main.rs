@@ -2,6 +2,7 @@
 
 mod config;
 mod desktop_shortcut;
+mod geo_rules;
 mod load_balancer;
 mod ring_log;
 mod server;
@@ -111,6 +112,16 @@ pub fn open_or_focus_ui_process(
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
+    if args.get(1).map(|s| s.as_str()) == Some("--write-icon") {
+        if let Some(out_path) = args.get(2) {
+            if let Err(e) = desktop_shortcut::write_icon_file(std::path::Path::new(out_path)) {
+                eprintln!("Xetun icon export error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
+
     if args.get(1).map(|s| s.as_str()) == Some("--ui") {
         let port: u16 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(17895);
         let token = args.get(3).map(|s| s.as_str()).unwrap_or("");
@@ -122,10 +133,21 @@ fn main() {
     }
 
     let start_minimized = args.iter().any(|a| a == "--minimized" || a == "--background");
+    let elevated_relaunch = args.iter().any(|a| a == "--elevated-relaunch");
 
-    // Kernel-enforced single-instance daemon lock (`flock` on `xetun-daemon.lock`).
-    // Prevents any second Xetun daemon or duplicate window from ever launching!
-    let Some(_daemon_lock) = try_acquire_instance_lock(&daemon_lock_path()) else {
+    // Kernel-enforced single-instance daemon lock (`flock` on Unix, exclusive share_mode on Windows).
+    // If relaunching elevated via UAC, wait briefly for the previous non-admin instance to exit.
+    let mut daemon_lock_opt = try_acquire_instance_lock(&daemon_lock_path());
+    if daemon_lock_opt.is_none() && elevated_relaunch {
+        for _ in 0..35 {
+            std::thread::sleep(Duration::from_millis(150));
+            daemon_lock_opt = try_acquire_instance_lock(&daemon_lock_path());
+            if daemon_lock_opt.is_some() {
+                break;
+            }
+        }
+    }
+    let Some(_daemon_lock) = daemon_lock_opt else {
         if !start_minimized {
             if let Some(existing) = read_daemon_info() {
                 notify_existing_daemon_show_ui(&existing);
@@ -143,9 +165,20 @@ fn main() {
 
     rt.block_on(async move {
         cleanup_legacy_visible_runtime_files();
+        desktop_shortcut::ensure_app_icon_assets();
         let _ = ensure_singbox_binary();
         let _ = ensure_masterdns_binary();
         let mut cfg = load_config();
+        // On non-admin Windows startup, avoid throwing an immediate core TUN error banner:
+        // gracefully fall back to ProxyOnly / System Proxy until user clicks Tunnel -> Restart as Admin.
+        #[cfg(target_os = "windows")]
+        if !server::check_tun_capability() {
+            if cfg.mode == OperatingMode::Fixed {
+                cfg.mode = OperatingMode::ProxyOnly;
+            } else if cfg.mode == OperatingMode::AutoSwitch && cfg.auto_switch_tun {
+                cfg.auto_switch_tun = false;
+            }
+        }
         if let Ok(port) = allocate_clash_api_port(&cfg, Some(cfg.clash_api_port), &[]) {
             cfg.clash_api_port = port;
         }
@@ -236,6 +269,44 @@ fn main() {
                         "telemetry": tel
                     }));
                 }
+            }
+        });
+
+        // Silent background auto-updater for downloaded Bypass Country rule-sets on startup
+        let geo_state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            let (auto_up, enabled_set, proxy_port) = {
+                let cfg = geo_state.config.read().await;
+                let sb_running = geo_state.singbox.lock().await.is_running();
+                let pp = if sb_running && cfg.mode != OperatingMode::Direct {
+                    Some(cfg.mixed_port)
+                } else {
+                    None
+                };
+                (
+                    cfg.bypass_countries_auto_update,
+                    cfg.bypass_countries.clone(),
+                    pp,
+                )
+            };
+            if !auto_up {
+                return;
+            }
+            let downloaded = geo_rules::downloaded_country_codes();
+            if downloaded.is_empty() {
+                return;
+            }
+            let mut active_changed = false;
+            for cc in downloaded {
+                if let Ok(changed) = geo_rules::download_country_rules(&cc, proxy_port).await {
+                    if changed && enabled_set.iter().any(|e| e.eq_ignore_ascii_case(&cc)) {
+                        active_changed = true;
+                    }
+                }
+            }
+            if active_changed {
+                let _ = geo_state.apply_runtime().await;
             }
         });
 

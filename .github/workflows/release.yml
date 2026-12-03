@@ -49,9 +49,13 @@ jobs:
           mkdir -p "${PKG_DIR}/DEBIAN" \
                    "${PKG_DIR}/usr/bin" \
                    "${PKG_DIR}/usr/share/applications" \
+                   "${PKG_DIR}/usr/share/pixmaps" \
+                   "${PKG_DIR}/usr/share/icons/hicolor/256x256/apps" \
                    "${PKG_DIR}/usr/share/icons/hicolor/scalable/apps"
 
           install -m 0755 target/release/xetun "${PKG_DIR}/usr/bin/xetun"
+          ./target/release/xetun --write-icon "${PKG_DIR}/usr/share/icons/hicolor/256x256/apps/xetun.png"
+          cp "${PKG_DIR}/usr/share/icons/hicolor/256x256/apps/xetun.png" "${PKG_DIR}/usr/share/pixmaps/xetun.png"
 
           cat > "${PKG_DIR}/usr/share/icons/hicolor/scalable/apps/xetun.svg" <<'EOF'
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
@@ -103,6 +107,18 @@ jobs:
            Lightweight Rust desktop proxy manager powered by sing-box and WhiteDNS,
            with per-app Auto-Switch routing, Load Balancers, and Dedicated Local Ports.
           EOF
+
+          cat > "${PKG_DIR}/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          set -e
+          if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -f -t /usr/share/icons/hicolor || true
+          fi
+          if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database /usr/share/applications || true
+          fi
+          EOF
+          chmod 0755 "${PKG_DIR}/DEBIAN/postinst"
 
           dpkg-deb --build --root-owner-group "${PKG_DIR}" "dist-linux/xetun_${VERSION}_amd64.deb"
           ls -lh dist-linux/
@@ -199,6 +215,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          .\target\release\xetun.exe --write-icon xetun.ico
           $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           $lines = @(
             "[Setup]",
@@ -210,6 +227,8 @@ jobs:
             "DefaultDirName={localappdata}\Xetun",
             "DefaultGroupName=Xetun",
             "PrivilegesRequired=lowest",
+            "SetupIconFile=xetun.ico",
+            "UninstallDisplayIcon={app}\xetun.ico",
             "OutputDir=dist-windows",
             "OutputBaseFilename=xetun-windows-x64-setup",
             "Compression=lzma2",
@@ -221,10 +240,11 @@ jobs:
             "",
             "[Files]",
             'Source: "target\release\xetun.exe"; DestDir: "{app}"; Flags: ignoreversion',
+            'Source: "xetun.ico"; DestDir: "{app}"; Flags: ignoreversion',
             "",
             "[Icons]",
-            'Name: "{group}\Xetun"; Filename: "{app}\xetun.exe"',
-            'Name: "{autodesktop}\Xetun"; Filename: "{app}\xetun.exe"; Tasks: desktopicon',
+            'Name: "{group}\Xetun"; Filename: "{app}\xetun.exe"; IconFilename: "{app}\xetun.ico"',
+            'Name: "{autodesktop}\Xetun"; Filename: "{app}\xetun.exe"; IconFilename: "{app}\xetun.ico"; Tasks: desktopicon',
             "",
             "[Run]",
             'Filename: "{app}\xetun.exe"; Description: "Launch Xetun"; Flags: nowait postinstall skipifsilent'

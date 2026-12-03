@@ -118,6 +118,13 @@ pub fn ensure_singbox_binary() -> Result<PathBuf, String> {
     }
     #[cfg(windows)]
     {
+        // Terminate any stale sing-box.exe left behind from an earlier crash/restart before replacing binary
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/IM", "sing-box.exe", "/F"])
+            .creation_flags(0x0800_0000)
+            .output();
+        std::thread::sleep(std::time::Duration::from_millis(80));
         let _ = fs::remove_file(&bin_path);
     }
     fs::rename(&tmp_path, &bin_path)
@@ -562,40 +569,21 @@ fn profile_supports_udp_reliable(cfg: &XetunConfig, profile_id: &str) -> bool {
         .iter()
         .find(|p| p.id == profile_id)
         .map(|p| {
-            !matches!(
+            // Only native UDP-first transports reliably carry QUIC (UDP 443) without blackholing.
+            // Shadowsocks / VLESS / VMess / Trojan servers frequently disable UDP relay;
+            // rejecting UDP 443 lets Chromium, Electron, Antigravity & gRPC fall back instantly to TCP HTTP/2.
+            matches!(
                 p.protocol,
-                Protocol::Socks4
-                    | Protocol::Socks5
-                    | Protocol::Http
-                    | Protocol::Https
-                    | Protocol::Ssh
-                    | Protocol::WhiteDns
+                Protocol::Wireguard | Protocol::Hysteria2 | Protocol::Hysteria | Protocol::Tuic
             )
         })
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
-fn dns_transport_for_target(cfg: &XetunConfig, target_id: &str) -> &'static str {
-    if let Some(lb) = cfg
-        .load_balancers
-        .iter()
-        .find(|lb| lb.enabled && lb.id == target_id)
-    {
-        if lb.strategy == "urltest"
-            && lb
-                .proxy_ids
-                .iter()
-                .all(|id| profile_supports_udp_reliable(cfg, id))
-        {
-            "udp"
-        } else {
-            "tcp"
-        }
-    } else if profile_supports_udp_reliable(cfg, target_id) {
-        "udp"
-    } else {
-        "tcp"
-    }
+fn dns_transport_for_target(_cfg: &XetunConfig, _target_id: &str) -> &'static str {
+    // Always use TCP DNS over proxy outbounds: 100% of proxy protocols (including Shadowsocks/VLESS
+    // servers with disabled UDP relay and Load Balancers) carry TCP DNS reliably without timeouts.
+    "tcp"
 }
 
 fn escape_regex_literal(s: &str) -> String {
@@ -610,6 +598,113 @@ fn escape_regex_literal(s: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+/// Normalize a user-supplied domain pattern (stripping `http://`, `https://`, paths, and ports)
+/// while preserving leading/trailing `*` wildcards, then compile to a sing-box rule condition.
+/// Works identically for both HTTP and HTTPS traffic.
+pub fn build_domain_match_rule(raw_pat: &str) -> Option<Value> {
+    let mut s = raw_pat.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    // Strip optional scheme (http://, https://, ws://, wss://) even if preceded by `*`
+    let had_leading_star_before_scheme = s.starts_with("*http://") || s.starts_with("*https://");
+    if had_leading_star_before_scheme {
+        s = s.trim_start_matches('*').to_string();
+    }
+    for scheme in ["https://", "http://", "wss://", "ws://"] {
+        if let Some(rest) = s.strip_prefix(scheme) {
+            s = rest.to_string();
+            break;
+        }
+    }
+    if had_leading_star_before_scheme && !s.starts_with('*') {
+        s.insert(0, '*');
+    }
+
+    let mut trailing_star = s.ends_with('*');
+    // Strip any URL path/query/fragment after `/` while remembering if there was a `*` anywhere in the path
+    if let Some(slash_idx) = s.find('/') {
+        if s[slash_idx..].contains('*') {
+            trailing_star = true;
+        }
+        s.truncate(slash_idx);
+    }
+    // Strip optional `:port` (e.g. `example.com:8443` or `example.com:443*`)
+    if let Some(colon_idx) = s.rfind(':') {
+        let port_part = s[colon_idx + 1..].trim_end_matches('*');
+        if !port_part.is_empty() && port_part.chars().all(|c| c.is_ascii_digit()) {
+            if s[colon_idx..].contains('*') {
+                trailing_star = true;
+            }
+            s.truncate(colon_idx);
+        }
+    }
+    s = s.trim().to_string();
+    if s.is_empty() {
+        return None;
+    }
+
+    let leading_star = s.starts_with('*');
+    let leading_dot_star = s.starts_with("*.");
+    let core = s.trim_matches('*').trim_matches('.');
+    if core.is_empty() {
+        return None;
+    }
+
+    // Internal wildcard (e.g. `foo*bar.com`) -> regex
+    if core.contains('*') {
+        let mut rx = String::new();
+        if !leading_star {
+            rx.push_str("(^|\\.)");
+        }
+        for (i, part) in core.split('*').enumerate() {
+            if i > 0 {
+                rx.push_str(".*");
+            }
+            rx.push_str(&escape_regex_literal(part));
+        }
+        if trailing_star {
+            rx.push_str(".*");
+        }
+        rx.push('$');
+        return Some(json!({ "domain_regex": [rx] }));
+    }
+
+    match (leading_star, trailing_star) {
+        // `*keyword*` -> matches anywhere in domain
+        (true, true) => Some(json!({ "domain_keyword": [core] })),
+        // `*.example.com` -> exact + all subdomains; `*example.com` -> suffix/regex
+        (true, false) => {
+            if leading_dot_star {
+                Some(json!({ "domain_suffix": [core] }))
+            } else {
+                Some(json!({ "domain_regex": [format!("^.*{}$", escape_regex_literal(core))] }))
+            }
+        }
+        // `example.com*` (auto-default) -> matches `example.com`, `*.example.com`, AND `example.com.*`
+        // `google.*` or `google*` -> matches `google.*` / keyword
+        (false, true) => {
+            if s.trim_end_matches('*').ends_with('.') || !core.contains('.') {
+                // e.g. `google.*` or `youtube*`
+                Some(json!({
+                    "domain_regex": [format!("(^|\\.){}(\\..*|$)", escape_regex_literal(core))]
+                }))
+            } else {
+                Some(json!({
+                    "type": "logical",
+                    "mode": "or",
+                    "rules": [
+                        { "domain_suffix": [core] },
+                        { "domain_regex": [format!("(^|\\.){}\\..*$", escape_regex_literal(core))] }
+                    ]
+                }))
+            }
+        }
+        // `example.com` (explicit exact domain without `*`) -> exact domain match
+        (false, false) => Some(json!({ "domain": [core] })),
+    }
 }
 
 fn build_process_match_rule(pat: &str) -> Value {
@@ -877,18 +972,24 @@ pub fn generate_singbox_config_with_runtime(
             || (cfg.mode == OperatingMode::AutoSwitch && cfg.auto_switch_tun);
 
         if uses_tun {
-            // Intentionally omit `route_exclude_address` on tun-in so:
-            // 1) DNS queries sent to router LAN IPs (e.g. 192.168.x.1:53) enter xetun0 and hit hijack-dns,
-            // 2) ISP-poisoned IPs inside 10.10.34.0/24 enter xetun0 and get cleanly re-resolved!
-            // Genuine LAN traffic is routed to `direct` inside `route.rules` after DNS hijack & poison recovery.
+            // Use `mixed` (native OS TCP + gVisor UDP) on Linux for rock-solid HTTP/2 & gRPC
+            // streams (e.g. Antigravity, Electron, browsers), and `gvisor` on Windows to avoid
+            // Windows Firewall / WFP silent drops.
+            let tun_stack = if cfg!(target_os = "windows") {
+                "gvisor"
+            } else {
+                "mixed"
+            };
             let tun_in = json!({
                 "type": "tun",
                 "tag": "tun-in",
                 "interface_name": "xetun0",
                 "address": ["172.19.0.1/30"],
+                "mtu": 1500,
                 "auto_route": true,
-                "strict_route": false,
-                "stack": "gvisor"
+                "strict_route": true,
+                "endpoint_independent_nat": true,
+                "stack": tun_stack
             });
             inbounds.insert(0, tun_in);
         }
@@ -1018,7 +1119,12 @@ pub fn generate_singbox_config_with_runtime(
         "dns-direct"
     };
 
-    let mut dns_rules: Vec<Value> = Vec::new();
+    let mut dns_rules: Vec<Value> = vec![json!({
+        "domain": ["localhost"],
+        "domain_suffix": [".local", ".localhost", ".lan", ".internal"],
+        "server": "dns-direct"
+    })];
+    let mut route_rule_sets: Vec<Value> = Vec::new();
     let mut route_rules = vec![json!({ "action": "sniff" })];
     // Internal Load-Balancer and Probe sockets jump straight to their assigned proxy outbound
     route_rules.extend(lb_internal_rules);
@@ -1058,6 +1164,8 @@ pub fn generate_singbox_config_with_runtime(
     // Hijack all port-53 / DNS queries (including router LAN DNS like 192.168.x.1:53)
     route_rules.push(json!({ "port": [53], "action": "hijack-dns" }));
     route_rules.push(json!({ "protocol": "dns", "action": "hijack-dns" }));
+    // Reject non-DNS traffic looping back into our own TUN gateway subnet (prevents Windows TUN loops)
+    route_rules.push(json!({ "ip_cidr": ["172.19.0.0/30"], "action": "reject" }));
     route_rules.push(json!({ "ip_cidr": ["127.0.0.0/8", "::1/128"], "outbound": "direct" }));
 
     if has_remote_dns {
@@ -1077,6 +1185,73 @@ pub fn generate_singbox_config_with_runtime(
     }
 
     route_rules.extend(dedicated_route_rules);
+
+    // Bypass Country rules (STRICTLY HIGHER PRIORITY than Auto-Switch rules & Tunnel outbound!)
+    if !rt.probe_only && cfg.mode != OperatingMode::Direct && !cfg.bypass_countries.is_empty() {
+        let mut bypass_rs_tags: Vec<String> = Vec::new();
+        let mut bypass_geosite_tags: Vec<String> = Vec::new();
+        let mut bypass_cctlds: Vec<String> = Vec::new();
+        let mut seen_cc: HashSet<String> = HashSet::new();
+
+        for raw_cc in &cfg.bypass_countries {
+            let cc = raw_cc.trim().to_ascii_lowercase();
+            if cc.is_empty() || !seen_cc.insert(cc.clone()) {
+                continue;
+            }
+            if let Some((gi_path, gs_opt, cctld)) =
+                crate::geo_rules::installed_rule_files_for_country(&cc)
+            {
+                let gi_tag = format!("bypass-geoip-{cc}");
+                route_rule_sets.push(json!({
+                    "tag": gi_tag,
+                    "type": "local",
+                    "format": "binary",
+                    "path": gi_path.to_string_lossy()
+                }));
+                bypass_rs_tags.push(gi_tag);
+
+                if let Some(gs_path) = gs_opt {
+                    let gs_tag = format!("bypass-geosite-{cc}");
+                    route_rule_sets.push(json!({
+                        "tag": gs_tag,
+                        "type": "local",
+                        "format": "binary",
+                        "path": gs_path.to_string_lossy()
+                    }));
+                    bypass_rs_tags.push(gs_tag.clone());
+                    bypass_geosite_tags.push(gs_tag);
+                }
+
+                let tld_clean = cctld.trim_start_matches('.').to_string();
+                if !tld_clean.is_empty() && !bypass_cctlds.contains(&tld_clean) {
+                    bypass_cctlds.push(tld_clean);
+                }
+            }
+        }
+
+        if !bypass_geosite_tags.is_empty() {
+            dns_rules.push(json!({
+                "rule_set": bypass_geosite_tags,
+                "server": "dns-direct"
+            }));
+        }
+        if !bypass_cctlds.is_empty() {
+            dns_rules.push(json!({
+                "domain_suffix": bypass_cctlds,
+                "server": "dns-direct"
+            }));
+            route_rules.push(json!({
+                "domain_suffix": bypass_cctlds,
+                "outbound": "direct"
+            }));
+        }
+        if !bypass_rs_tags.is_empty() {
+            route_rules.push(json!({
+                "rule_set": bypass_rs_tags,
+                "outbound": "direct"
+            }));
+        }
+    }
 
     let mut final_outbound = "direct".to_string();
 
@@ -1117,11 +1292,24 @@ pub fn generate_singbox_config_with_runtime(
                     let mut rule_obj = match r.match_type {
                         RuleMatchType::ProcessName => build_process_match_rule(pat),
                         RuleMatchType::ProcessPath => json!({ "process_path": [pat] }),
-                        RuleMatchType::DomainSuffix => {
-                            let cleaned = pat.trim_start_matches("*.").trim_start_matches('.');
-                            json!({ "domain_suffix": [cleaned] })
+                        RuleMatchType::DomainSuffix => match build_domain_match_rule(pat) {
+                            Some(v) => v,
+                            None => continue,
+                        },
+                        RuleMatchType::DomainExact => {
+                            let cleaned = pat
+                                .trim()
+                                .trim_start_matches("https://")
+                                .trim_start_matches("http://")
+                                .split('/')
+                                .next()
+                                .unwrap_or("")
+                                .trim();
+                            if cleaned.is_empty() {
+                                continue;
+                            }
+                            json!({ "domain": [cleaned] })
                         }
-                        RuleMatchType::DomainExact => json!({ "domain": [pat] }),
                         RuleMatchType::DomainKeyword => json!({ "domain_keyword": [pat] }),
                         RuleMatchType::DomainRegex => json!({ "domain_regex": [pat] }),
                         RuleMatchType::IpCidr => {
@@ -1306,6 +1494,17 @@ pub fn generate_singbox_config_with_runtime(
         cfg.clash_api_port
     };
 
+    let mut route_obj = json!({
+        "auto_detect_interface": true,
+        "find_process": true,
+        "default_domain_resolver": "dns-direct",
+        "rules": route_rules,
+        "final": final_outbound
+    });
+    if !route_rule_sets.is_empty() {
+        route_obj["rule_set"] = json!(route_rule_sets);
+    }
+
     let mut root = json!({
         "log": {
             "level": "info",
@@ -1314,13 +1513,7 @@ pub fn generate_singbox_config_with_runtime(
         "dns": dns_block,
         "inbounds": inbounds,
         "outbounds": outbounds,
-        "route": {
-            "auto_detect_interface": true,
-            "find_process": true,
-            "default_domain_resolver": "dns-direct",
-            "rules": route_rules,
-            "final": final_outbound
-        },
+        "route": route_obj,
         "experimental": {
             "clash_api": {
                 "external_controller": format!("127.0.0.1:{}", clash_port)
@@ -1484,12 +1677,12 @@ impl SingBoxProcess {
                     nix::unistd::Pid::from_raw(pid),
                     nix::sys::signal::Signal::SIGTERM,
                 );
-            }
-            for _ in 0..20 {
-                if let Ok(Some(_)) = child.try_wait() {
-                    return;
+                for _ in 0..20 {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
             }
             let _ = child.kill();
             let _ = child.wait();
@@ -1590,9 +1783,10 @@ impl SingBoxProcess {
         }
 
         let sb_bin = ensure_singbox_binary()?;
+        let eng_dir = runtime_engine_dir();
 
         let mut check_cmd = Command::new(&sb_bin);
-        check_cmd.args(["check", "-c"]).arg(&path);
+        check_cmd.current_dir(&eng_dir).args(["check", "-c"]).arg(&path);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1611,6 +1805,7 @@ impl SingBoxProcess {
 
         let mut run_cmd = Command::new(&sb_bin);
         run_cmd
+            .current_dir(&eng_dir)
             .args(["run", "-c"])
             .arg(&path)
             .stdout(Stdio::piped())
@@ -1661,6 +1856,35 @@ impl SingBoxProcess {
                     push_core_log(&logs_ref2, &tx_ref2, line);
                 }
             });
+        }
+
+        // Catch immediate sing-box startup crashes (e.g. Wintun/port bind error on Windows)
+        std::thread::sleep(std::time::Duration::from_millis(160));
+        if !self.is_running() {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let detail = self
+                .core_logs
+                .lock()
+                .ok()
+                .and_then(|q| {
+                    q.iter()
+                        .rev()
+                        .find(|l| {
+                            let lc = l.to_ascii_lowercase();
+                            lc.contains("fatal") || lc.contains("error") || lc.contains("failed")
+                        })
+                        .cloned()
+                        .or_else(|| q.back().cloned())
+                })
+                .unwrap_or_else(|| {
+                    self.last_error
+                        .clone()
+                        .unwrap_or_else(|| "sing-box exited immediately".to_string())
+                });
+            let clean_detail = strip_ansi_codes(&detail).trim().to_string();
+            self.stop();
+            self.last_error = Some(clean_detail.clone());
+            return Err(clean_detail);
         }
 
         std::thread::sleep(std::time::Duration::from_millis(240));
@@ -2052,5 +2276,25 @@ mod tests {
         assert!(picked2 >= 1024);
 
         drop(blocker);
+    }
+
+    #[test]
+    fn wildcard_domain_rules_handle_schemes_and_stars() {
+        // http:// and https:// are stripped cleanly
+        let r1 = build_domain_match_rule("https://youtube.com*").unwrap();
+        assert_eq!(r1["type"], "logical");
+        assert_eq!(r1["rules"][0]["domain_suffix"][0], "youtube.com");
+
+        let r2 = build_domain_match_rule("http://example.com/foo/bar").unwrap();
+        assert_eq!(r2["domain"][0], "example.com");
+
+        let r3 = build_domain_match_rule("*.github.com").unwrap();
+        assert_eq!(r3["domain_suffix"][0], "github.com");
+
+        let r4 = build_domain_match_rule("*openai*").unwrap();
+        assert_eq!(r4["domain_keyword"][0], "openai");
+
+        let r5 = build_domain_match_rule("google.*").unwrap();
+        assert!(r5["domain_regex"][0].as_str().unwrap().contains("google"));
     }
 }

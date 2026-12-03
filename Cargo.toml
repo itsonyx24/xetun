@@ -1,8 +1,8 @@
 [package]
 name = "xetun"
-version = "2.1.2"
+version = "2.2.0"
 edition = "2021"
-description = "Lightweight system-wide proxy & multi-protocol router for Linux powered by Rust and sing-box"
+description = "Lightweight system-wide proxy & multi-protocol router for Linux and Windows powered by Rust and sing-box"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }

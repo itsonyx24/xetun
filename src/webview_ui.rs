@@ -11,10 +11,10 @@ use wry::WebViewBuilderExtUnix;
 use wry::WebViewBuilder;
 
 use crate::config::{try_acquire_instance_lock, ui_lock_path, CUBE_GREEN_LEFT, CUBE_GREEN_RIGHT};
-use crate::tray_icon::render_split_cube_rgba;
+use crate::tray_icon::render_split_cube_rgba_sized;
 
 pub const XETUN_WINDOW_TITLE: &str = concat!("Xetun - ", env!("CARGO_PKG_VERSION"));
-pub const XETUN_WEBVIEW_UA: &str = "XetunDesktopWebView/2.1";
+pub const XETUN_WEBVIEW_UA: &str = "XetunDesktopWebView/2.2";
 
 /// Best-effort raise/focus of an already-open Xetun window on Linux or Windows.
 pub fn focus_existing_xetun_window() {
@@ -56,13 +56,30 @@ pub fn run_webview_window(port: u16, token: &str) -> Result<(), String> {
         return Ok(());
     };
 
+    // Ensure Wayland/X11 compositors (GNOME, KDE, Mint/Cinnamon, XFCE) always map this window
+    // to `xetun.desktop` (`StartupWMClass=xetun`) and show the Split-Cube logo in the taskbar!
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn g_set_prgname(prgname: *const std::ffi::c_char);
+            fn g_set_application_name(app_name: *const std::ffi::c_char);
+            fn gdk_set_program_class(program_class: *const std::ffi::c_char);
+        }
+        unsafe {
+            g_set_prgname(b"xetun\0".as_ptr().cast());
+            g_set_application_name(b"Xetun\0".as_ptr().cast());
+            gdk_set_program_class(b"xetun\0".as_ptr().cast());
+        }
+    }
+
     let event_loop = EventLoop::new();
     let mut builder = WindowBuilder::new()
         .with_title(XETUN_WINDOW_TITLE)
         .with_inner_size(tao::dpi::LogicalSize::new(1120.0, 740.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(820.0, 560.0));
 
-    let (iw, ih, rgba) = render_split_cube_rgba(CUBE_GREEN_LEFT, &[CUBE_GREEN_RIGHT.to_string()]);
+    let (iw, ih, rgba) =
+        render_split_cube_rgba_sized(128, CUBE_GREEN_LEFT, &[CUBE_GREEN_RIGHT.to_string()]);
     if let Ok(win_icon) = WindowIcon::from_rgba(rgba, iw, ih) {
         builder = builder.with_window_icon(Some(win_icon));
     }

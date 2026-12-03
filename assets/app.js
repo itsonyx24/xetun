@@ -313,10 +313,16 @@ function closeContextMenu() {
   hideHoverTip();
 }
 
+function closeTargetPicker() {
+  $('target-picker-popover')?.classList.add('hidden');
+  activeTargetPickerCtx = null;
+}
+
 function closeAllHeaderMenus(exceptId = null) {
   ['dd-tunnel-menu', 'dd-tools-menu'].forEach((id) => {
     if (id !== exceptId) $(id)?.classList.add('hidden');
   });
+  if (exceptId !== 'target-picker-popover') closeTargetPicker();
 }
 
 function openContextMenu(ev, items) {
@@ -381,7 +387,9 @@ function toggleHeaderMenu(menuId) {
 
 document.addEventListener('click', (e) => {
   if (!e.target.closest('.ctx-menu')) closeContextMenu();
-  if (!e.target.closest('.dd-wrap')) closeAllHeaderMenus();
+  if (!e.target.closest('.dd-wrap') && !e.target.closest('#target-picker-popover') && !e.target.closest('.picker-trigger-btn')) {
+    closeAllHeaderMenus();
+  }
 });
 window.addEventListener('blur', closeContextMenu);
 
@@ -512,19 +520,14 @@ function applyAppearance(cfg, sysDark) {
 
   document.documentElement.setAttribute('data-theme', resolved);
 
-  let activeLabel = 'Emerald';
   if (customMatch) {
     document.documentElement.setAttribute('data-skin', 'emerald');
     applyCustomThemeVars(customMatch);
-    activeLabel = customMatch.name;
   } else {
     clearCustomThemeVars();
     const skin = BUILTIN_THEMES[cfg.ui_skin] ? cfg.ui_skin : 'emerald';
     document.documentElement.setAttribute('data-skin', skin);
-    activeLabel = BUILTIN_THEMES[skin];
   }
-
-  if ($('lbl-active-theme')) $('lbl-active-theme').textContent = activeLabel;
 
   document.querySelectorAll('[data-skin-choice]').forEach((el) => {
     el.classList.toggle('active', !customMatch && el.getAttribute('data-skin-choice') === (BUILTIN_THEMES[cfg.ui_skin] ? cfg.ui_skin : 'emerald'));
@@ -772,18 +775,30 @@ function renderAll() {
   $('cnt-proxies').textContent = String(config.profiles.length);
   $('cnt-rules').textContent = String(config.rules.length);
   $('cnt-logs').textContent = String(logs.length);
-  const appVer = appState.app_version || '2.1.2';
+  const appVer = appState.app_version || '2.2.0';
   const verStr = `v${appVer}`;
   document.title = `Xetun - ${appVer}`;
-  if ($('lbl-app-version')) $('lbl-app-version').textContent = verStr;
   if ($('about-version')) $('about-version').textContent = verStr;
 
+  const activeBypassCount = Number(appState.bypass_countries_active || 0);
+  const bypassBadge = $('dd-bypass-badge');
+  if (bypassBadge) {
+    bypassBadge.textContent = String(activeBypassCount);
+    bypassBadge.classList.toggle('hidden', activeBypassCount <= 0);
+  }
+  const asBypassNote = $('as-bypass-note');
+  if (asBypassNote) {
+    if (activeBypassCount > 0) {
+      asBypassNote.textContent = `Bypass Country (${activeBypassCount} active) takes higher priority than rules.`;
+      asBypassNote.classList.remove('hidden');
+    } else {
+      asBypassNote.classList.add('hidden');
+    }
+  }
+
   $('desktop-btn-label').textContent = desktop_shortcut_exists
-    ? '✓ Desktop Shortcut Installed'
+    ? '✓ Update Desktop Shortcut'
     : '+ Add Shortcut to Desktop';
-  $('set-shortcut-status').textContent = desktop_shortcut_exists
-    ? '✓ Shortcut is installed on Desktop & Application Menu (click to update)'
-    : 'Create launcher icon on Desktop & Application Menu';
 
   $('wdns-detect-banner').classList.toggle('hidden', !whitedns_desktop_available);
 
@@ -819,51 +834,308 @@ function renderAll() {
   renderConnections();
   renderCoreLogs();
   renderTargetsModalList();
-  renderSettings();
+}
+
+// ==========================================================================
+// REUSABLE COLLAPSIBLE GROUPED CONFIG PICKER (TUNNEL + AUTO-SWITCH)
+// ==========================================================================
+let pickerExpandedGroups = new Set(['__lbs__', 'default']);
+let activeTargetPickerCtx = null;
+let nrSelectedTarget = '';
+let pendingWindowsElevatePayload = null;
+
+function openWinAdminModal(payload) {
+  pendingWindowsElevatePayload = payload;
+  $('wam-confirm').disabled = false;
+  $('wam-confirm').textContent = 'Restart as Administrator';
+  $('win-admin-modal').classList.remove('hidden');
+}
+
+function getTargetDisplayMeta(targetId) {
+  const cfg = appState?.config;
+  if (!cfg || !targetId || targetId === 'direct') {
+    return { label: 'Direct (Bypass Proxy)', color: '#6b7280' };
+  }
+  if (targetId === 'reject') {
+    return { label: 'Block (Reject)', color: '#ef4444' };
+  }
+  const lb = (cfg.load_balancers || []).find((x) => x.id === targetId);
+  if (lb) {
+    return { label: `⚡ ${lb.name}`, color: lb.color || '#8b5cf6' };
+  }
+  const p = (cfg.profiles || []).find((x) => x.id === targetId);
+  if (p) {
+    return { label: `${p.name} (${protoLabel(p.protocol)})`, color: p.color || 'var(--accent)' };
+  }
+  return { label: 'Select Config...', color: '#6b7280' };
+}
+
+function renderPickerTrigger(btnEl, labelEl, targetId) {
+  const meta = getTargetDisplayMeta(targetId);
+  if (btnEl) {
+    btnEl.style.borderLeft = targetId && targetId !== 'direct' ? `3px solid ${meta.color}` : '';
+  }
+  if (labelEl) {
+    labelEl.innerHTML = '';
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    dot.style.background = meta.color;
+    const span = document.createElement('span');
+    span.textContent = meta.label;
+    labelEl.append(dot, span);
+  }
+}
+
+function formatPickerPingHtml(pid) {
+  const lat = latencyMap.get(pid);
+  if (!lat) return '<span class="picker-ping picker-ping-none mono">—</span>';
+  if (lat.pending) return '<span class="picker-ping picker-ping-none mono">...</span>';
+  if (lat.ok) {
+    const cls = lat.delay_ms < 260 ? 'picker-ping-good' : 'picker-ping-warn';
+    return `<span class="picker-ping ${cls} mono">${lat.delay_ms} ms</span>`;
+  }
+  if (lat.blocked) return '<span class="picker-ping picker-ping-bad mono">Blocked</span>';
+  return `<span class="picker-ping picker-ping-bad mono">${lat.error === 'Timeout' ? 'Timeout' : 'Fail'}</span>`;
+}
+
+function formatLbPickerPingHtml(lb) {
+  let best = null;
+  let anyPending = false;
+  for (const pid of lb.proxy_ids || []) {
+    const lat = latencyMap.get(pid);
+    if (lat?.pending) anyPending = true;
+    if (lat?.ok && (best === null || lat.delay_ms < best)) best = lat.delay_ms;
+  }
+  if (anyPending && best === null) return '<span class="picker-ping picker-ping-none mono">...</span>';
+  if (best !== null) {
+    const cls = best < 260 ? 'picker-ping-good' : 'picker-ping-warn';
+    return `<span class="picker-ping ${cls} mono">${best} ms</span>`;
+  }
+  return `<span class="picker-ping picker-ping-none mono">${(lb.proxy_ids || []).length} nodes</span>`;
+}
+
+function renderGroupedConfigTree(containerEl, opts) {
+  const { config } = appState;
+  const {
+    search = '',
+    selectedId = '',
+    includeSystemActions = false,
+    onSelect,
+    onToggleExpand
+  } = opts;
+
+  containerEl.innerHTML = '';
+  const q = search.trim().toLowerCase();
+
+  if (includeSystemActions) {
+    const sysActions = [
+      { id: 'direct', name: 'Direct (Bypass Proxy)', color: '#6b7280' },
+      { id: 'reject', name: 'Block (Reject)', color: '#ef4444' }
+    ].filter((a) => !q || a.name.toLowerCase().includes(q));
+    if (sysActions.length > 0) {
+      const sec = document.createElement('div');
+      sec.className = 'dd-section-title';
+      sec.textContent = 'System Actions';
+      containerEl.appendChild(sec);
+      for (const act of sysActions) {
+        const active = selectedId === act.id;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `dd-item${active ? ' active' : ''}`;
+        btn.innerHTML = `<span style="display:flex;align-items:center;gap:6px;overflow:hidden;text-overflow:ellipsis"><span class="dot" style="background:${act.color}"></span><span class="pname"></span></span><span class="mono" style="font-size:11px;color:var(--accent)">${active ? '✓' : ''}</span>`;
+        btn.querySelector('.pname').textContent = act.name;
+        btn.onclick = (ev) => {
+          ev.stopPropagation();
+          onSelect(act.id);
+        };
+        containerEl.appendChild(btn);
+      }
+      const div = document.createElement('div');
+      div.className = 'dd-divider';
+      containerEl.appendChild(div);
+    }
+  }
+
+  const makeCollapsibleGroup = (groupKey, titleText, count, itemsBuilder, hasActiveChild) => {
+    const isExpanded = q.length > 0 || pickerExpandedGroups.has(groupKey) || hasActiveChild;
+    const grp = document.createElement('div');
+    grp.className = 'picker-group';
+
+    const hdr = document.createElement('button');
+    hdr.type = 'button';
+    hdr.className = 'picker-group-hdr';
+    hdr.innerHTML = `<span class="picker-group-hdr-left"><span class="picker-chevron">${isExpanded ? '▾' : '▸'}</span><span class="pg-title"></span></span><span class="mono" style="font-size:10.5px;opacity:.8">${count}</span>`;
+    hdr.querySelector('.pg-title').textContent = titleText;
+    hdr.onclick = (ev) => {
+      ev.stopPropagation();
+      if (pickerExpandedGroups.has(groupKey)) pickerExpandedGroups.delete(groupKey);
+      else pickerExpandedGroups.add(groupKey);
+      onToggleExpand();
+    };
+
+    const listWrap = document.createElement('div');
+    listWrap.className = `picker-group-items${isExpanded ? '' : ' collapsed'}`;
+    itemsBuilder(listWrap);
+
+    grp.append(hdr, listWrap);
+    containerEl.appendChild(grp);
+  };
+
+  // 1. Load Balancers group
+  const enabledLbs = (config.load_balancers || [])
+    .filter((lb) => lb.enabled && lb.proxy_ids.length > 0)
+    .filter((lb) => !q || `${lb.name} ${getGroupName(lb.group_id)} load balance`.toLowerCase().includes(q));
+
+  if (enabledLbs.length > 0) {
+    const hasActiveLb = enabledLbs.some((lb) => lb.id === selectedId);
+    makeCollapsibleGroup(
+      '__lbs__',
+      '⚡ Load Balancers',
+      enabledLbs.length,
+      (wrap) => {
+        for (const lb of enabledLbs) {
+          const active = selectedId === lb.id;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `dd-item${active ? ' active' : ''}`;
+          btn.innerHTML = `<span style="display:flex;align-items:center;gap:6px;overflow:hidden;text-overflow:ellipsis"><span class="dot" style="background:${lb.color}"></span><span class="pname"></span></span><span style="display:inline-flex;align-items:center;gap:4px">${formatLbPickerPingHtml(lb)}${active ? '<span style="color:var(--accent);font-weight:800">✓</span>' : ''}</span>`;
+          btn.querySelector('.pname').textContent = `⚡ ${lb.name}`;
+          btn.onclick = (ev) => {
+            ev.stopPropagation();
+            onSelect(lb.id);
+          };
+          wrap.appendChild(btn);
+        }
+      },
+      hasActiveLb
+    );
+  }
+
+  // 2. Config Groups (Default + Subscriptions + Custom Groups)
+  const orderedGroups = getOrderedGroups();
+  let totalRendered = enabledLbs.length;
+
+  for (const g of orderedGroups) {
+    const members = (config.profiles || [])
+      .filter((p) => effectiveGroupId(p) === g.id)
+      .filter((p) => !q || `${p.name} ${p.server} ${p.protocol} ${g.name}`.toLowerCase().includes(q));
+    if (members.length === 0) continue;
+    totalRendered += members.length;
+
+    const hasActive = members.some((p) => p.id === selectedId);
+    makeCollapsibleGroup(
+      g.id,
+      g.name,
+      members.length,
+      (wrap) => {
+        for (const p of members) {
+          const active = selectedId === p.id;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `dd-item${active ? ' active' : ''}`;
+          btn.innerHTML = `<span style="display:flex;align-items:center;gap:6px;overflow:hidden;text-overflow:ellipsis"><span class="dot" style="background:${p.color}"></span><span class="pname"></span></span><span style="display:inline-flex;align-items:center;gap:4px">${formatPickerPingHtml(p.id)}${active ? '<span style="color:var(--accent);font-weight:800">✓</span>' : ''}</span>`;
+          btn.querySelector('.pname').textContent = p.name;
+          btn.title = `${p.name} (${protoLabel(p.protocol)}) · ${p.server}:${p.port}`;
+          btn.onclick = (ev) => {
+            ev.stopPropagation();
+            onSelect(p.id);
+          };
+          wrap.appendChild(btn);
+        }
+      },
+      hasActive
+    );
+  }
+
+  if (totalRendered === 0 && !includeSystemActions) {
+    const empty = document.createElement('div');
+    empty.style.cssText = 'padding:18px; text-align:center; color:var(--text-muted); font-size:12px;';
+    empty.textContent = 'No matching configs found.';
+    containerEl.appendChild(empty);
+  }
+}
+
+async function testAllPickerConfigs(btnEl, rerenderFn) {
+  const allProfiles = appState?.config?.profiles || [];
+  if (allProfiles.length === 0) return;
+  const orig = btnEl.textContent;
+  btnEl.disabled = true;
+  btnEl.textContent = '...';
+  const targetId = $('test-target-select').value;
+  for (const p of allProfiles) latencyMap.set(p.id, { pending: true });
+  rerenderFn();
+  const queue = allProfiles.map((p) => p.id);
+  const workers = Array.from({ length: Math.min(8, queue.length) }, async () => {
+    while (queue.length > 0) {
+      const id = queue.shift();
+      try {
+        const res = await api(`/api/profiles/${id}/test`, {
+          method: 'POST',
+          body: { target_id: targetId }
+        });
+        latencyMap.set(id, res);
+      } catch (e) {
+        latencyMap.set(id, { ok: false, error: e.message });
+      }
+      rerenderFn();
+      renderCurrentProxiesView();
+    }
+  });
+  await Promise.all(workers);
+  btnEl.disabled = false;
+  btnEl.textContent = orig;
 }
 
 function renderTunnelMenu(config) {
-  const enabledLbs = (config.load_balancers || []).filter((lb) => lb.enabled && lb.proxy_ids.length > 0);
-  const lbSec = $('dd-lb-section');
-  const lbList = $('dd-tunnel-lbs');
-  lbList.innerHTML = '';
-
-  if (enabledLbs.length > 0) {
-    lbSec.classList.remove('hidden');
-    for (const lb of enabledLbs) {
-      const active = config.mode === 'fixed' && config.active_proxy_id === lb.id;
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `dd-item${active ? ' active' : ''}`;
-      btn.innerHTML = `<span style="display:flex;align-items:center;gap:6px;overflow:hidden;text-overflow:ellipsis"><span class="dot" style="background:${lb.color}"></span><span class="pname"></span></span><span class="mono" style="font-size:11px;color:var(--text-muted)">${active ? '✓' : `${lb.proxy_ids.length} nodes`}</span>`;
-      btn.querySelector('.pname').textContent = `⚡ ${lb.name}`;
-      btn.onclick = async () => {
-        closeAllHeaderMenus();
-        await activateTunnelTarget(lb.id);
-      };
-      lbList.appendChild(btn);
-    }
-  } else {
-    lbSec.classList.add('hidden');
-  }
-
-  const list = $('dd-tunnel-proxies');
-  list.innerHTML = '';
-  for (const p of config.profiles) {
-    const active = config.mode === 'fixed' && config.active_proxy_id === p.id;
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = `dd-item${active ? ' active' : ''}`;
-    const lat = latencyMap.get(p.id);
-    const pingTxt = lat?.ok ? `${lat.delay_ms}ms` : protoLabel(p.protocol);
-    btn.innerHTML = `<span style="display:flex;align-items:center;gap:6px;overflow:hidden;text-overflow:ellipsis"><span class="dot" style="background:${p.color}"></span><span class="pname"></span></span><span class="mono" style="font-size:11px;color:var(--text-muted)">${active ? '✓' : pingTxt}</span>`;
-    btn.querySelector('.pname').textContent = p.name;
-    btn.onclick = async () => {
+  const tree = $('dd-tunnel-tree');
+  if (!tree) return;
+  const activeTunId = config.mode === 'fixed' ? config.active_proxy_id : '';
+  renderGroupedConfigTree(tree, {
+    search: $('dd-tunnel-search')?.value || '',
+    selectedId: activeTunId,
+    includeSystemActions: false,
+    onSelect: async (id) => {
       closeAllHeaderMenus();
-      await activateTunnelTarget(p.id);
-    };
-    list.appendChild(btn);
-  }
+      await activateTunnelTarget(id);
+    },
+    onToggleExpand: () => renderTunnelMenu(appState.config)
+  });
+}
+
+function openTargetPicker(anchorEl, selectedId, includeSystemActions, onSelectCb) {
+  closeContextMenu();
+  ['dd-tunnel-menu', 'dd-tools-menu'].forEach((id) => $(id)?.classList.add('hidden'));
+  activeTargetPickerCtx = { anchorEl, selectedId, includeSystemActions, onSelectCb };
+  const pop = $('target-picker-popover');
+  $('tp-search').value = '';
+  renderActiveTargetPicker();
+  pop.classList.remove('hidden');
+
+  const r = anchorEl.getBoundingClientRect();
+  const popW = pop.offsetWidth || 340;
+  const popH = pop.offsetHeight || 360;
+  let left = r.left;
+  let top = r.bottom + 4;
+  if (left + popW > window.innerWidth - 10) left = Math.max(8, window.innerWidth - popW - 10);
+  if (top + popH > window.innerHeight - 12 && r.top > popH) top = r.top - popH - 4;
+  pop.style.left = `${left}px`;
+  pop.style.top = `${top}px`;
+  setTimeout(() => $('tp-search').focus(), 20);
+}
+
+function renderActiveTargetPicker() {
+  if (!activeTargetPickerCtx) return;
+  renderGroupedConfigTree($('tp-tree'), {
+    search: $('tp-search').value || '',
+    selectedId: activeTargetPickerCtx.selectedId,
+    includeSystemActions: activeTargetPickerCtx.includeSystemActions,
+    onSelect: (id) => {
+      const cb = activeTargetPickerCtx?.onSelectCb;
+      closeTargetPicker();
+      if (cb) cb(id);
+    },
+    onToggleExpand: renderActiveTargetPicker
+  });
 }
 
 async function activateTunnelTarget(targetId) {
@@ -872,10 +1144,12 @@ async function activateTunnelTarget(targetId) {
     if (isAlreadyActive) {
       await api('/api/mode', { method: 'POST', body: { mode: 'direct' } });
     } else {
-      const res = await api('/api/mode', {
-        method: 'POST',
-        body: { mode: 'fixed', active_proxy_id: targetId }
-      });
+      const payload = { mode: 'fixed', active_proxy_id: targetId };
+      const res = await api('/api/mode', { method: 'POST', body: payload });
+      if (res.needs_windows_admin) {
+        openWinAdminModal(payload);
+        return;
+      }
       if (res.error) showToast(res.error);
     }
   } catch (e) {
@@ -887,17 +1161,16 @@ async function activateTunnelTarget(targetId) {
 function renderTestTargetSelectors() {
   const targets = appState.config.test_targets || [];
   const activeId = appState.config.active_test_target_id;
-  for (const selId of ['test-target-select', 'set-active-target']) {
-    const sel = $(selId);
-    sel.innerHTML = '';
-    for (const t of targets) {
-      const opt = document.createElement('option');
-      opt.value = t.id;
-      opt.textContent = t.name;
-      sel.appendChild(opt);
-    }
-    if (activeId) sel.value = activeId;
+  const sel = $('test-target-select');
+  if (!sel) return;
+  sel.innerHTML = '';
+  for (const t of targets) {
+    const opt = document.createElement('option');
+    opt.value = t.id;
+    opt.textContent = t.name;
+    sel.appendChild(opt);
   }
+  if (activeId) sel.value = activeId;
 }
 
 function renderFooterTraffic() {
@@ -1157,13 +1430,41 @@ async function testLoadBalancerMembers(lb) {
   );
 }
 
+async function toggleDedicatedProxyMode(entity, apiUrl, entityLabel) {
+  const nextEnabled = !Boolean(entity.local_port_enabled);
+  let portNum = Number(entity.local_port) || 0;
+  if (nextEnabled && (!portNum || portNum < 1024 || portNum > 65535)) {
+    portNum = suggestNextFreePort();
+  }
+  try {
+    const res = await api(apiUrl, {
+      method: 'POST',
+      body: {
+        enabled: nextEnabled,
+        port: portNum >= 1024 && portNum <= 65535 ? portNum : (entity.local_port || null)
+      }
+    });
+    if (res.error) showToast(res.error);
+    else showToast(nextEnabled ? `✓ Proxy Mode active for "${entityLabel}" on 127.0.0.1:${portNum}` : `Stopped Proxy Mode for "${entityLabel}"`);
+  } catch (e) {
+    showToast(e.message);
+  }
+  await refreshState();
+}
+
 function openLbRowContextMenu(ev, lb) {
   const isTunActive = appState.config.mode === 'fixed' && appState.config.active_proxy_id === lb.id;
+  const isProxyActive = Boolean(lb.local_port_enabled);
   const items = [
     {
-      label: isTunActive ? 'Disconnect Tunnel' : 'Tunnel via this Load Balancer',
+      label: isTunActive ? 'Stop Tunnel Mode' : 'Start Tunnel Mode',
       onClick: () => activateTunnelTarget(lb.id)
     },
+    {
+      label: isProxyActive ? `Stop Proxy Mode (:${lb.local_port})` : 'Start Proxy Mode',
+      onClick: () => toggleDedicatedProxyMode(lb, `/api/load-balancers/${encodeURIComponent(lb.id)}/port`, lb.name)
+    },
+    { sep: true },
     { label: 'Rename...', onClick: () => openRenameLbModal(lb) },
     { label: 'Edit Load Balancer...', onClick: () => openLbModal(lb) },
     { label: 'Test Latency', onClick: () => testLoadBalancerMembers(lb) },
@@ -1213,11 +1514,17 @@ async function updateLbStrategyQuick(lb, strategy) {
 
 function openProxyRowContextMenu(ev, p) {
   const isTunActive = appState.config.mode === 'fixed' && appState.config.active_proxy_id === p.id;
+  const isProxyActive = Boolean(p.local_port_enabled);
   openContextMenu(ev, [
     {
-      label: isTunActive ? 'Disconnect Tunnel' : 'Tunnel via this Config',
+      label: isTunActive ? 'Stop Tunnel Mode' : 'Start Tunnel Mode',
       onClick: () => activateTunnelTarget(p.id)
     },
+    {
+      label: isProxyActive ? `Stop Proxy Mode (:${p.local_port})` : 'Start Proxy Mode',
+      onClick: () => toggleDedicatedProxyMode(p, `/api/profiles/${encodeURIComponent(p.id)}/port`, p.name)
+    },
+    { sep: true },
     { label: 'Rename...', onClick: () => openRenameProxyModal(p) },
     { label: 'Edit Config...', onClick: () => openProxyModal(p) },
     {
@@ -1327,10 +1634,6 @@ function appendExpandedLbMemberRows(tbody, lb, showGroupCol) {
       tdAct.appendChild(btnRem);
     }
 
-    const tdPortEn = document.createElement('td');
-    tdPortEn.style.textAlign = 'center';
-    tdPortEn.innerHTML = '<span class="muted-inline">—</span>';
-
     const tdPortNum = document.createElement('td');
     tdPortNum.className = 'mono';
     tdPortNum.innerHTML = p.local_port_enabled && p.local_port
@@ -1343,9 +1646,9 @@ function appendExpandedLbMemberRows(tbody, lb, showGroupCol) {
       gb.className = 'grp-badge';
       gb.textContent = gname;
       tdGrp.appendChild(gb);
-      subTr.append(tdEmpty, tdIdx, tdGrp, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortEn, tdPortNum, tdAct);
+      subTr.append(tdEmpty, tdIdx, tdGrp, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortNum, tdAct);
     } else {
-      subTr.append(tdEmpty, tdIdx, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortEn, tdPortNum, tdAct);
+      subTr.append(tdEmpty, tdIdx, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortNum, tdAct);
     }
 
     tbody.appendChild(subTr);
@@ -1382,20 +1685,8 @@ function getFilteredProfiles(isLbHub) {
   return list;
 }
 
-function buildDedicatedPortCells(entity, apiUrl, entityLabel) {
+function buildLocalPortCell(entity, apiUrl, entityLabel) {
   const isEnabled = Boolean(entity.local_port_enabled);
-
-  const tdPortEn = document.createElement('td');
-  tdPortEn.className = 'col-port-en';
-  const btnToggle = document.createElement('button');
-  btnToggle.type = 'button';
-  btnToggle.className = `btn btn-table ${isEnabled ? 'btn-port-stop' : 'btn-port-start'}`;
-  btnToggle.textContent = isEnabled ? 'Stop' : 'Start';
-  btnToggle.title = isEnabled
-    ? `Stop dedicated port 127.0.0.1:${entity.local_port} for "${entityLabel}"`
-    : `Start a dedicated 127.0.0.1 HTTP+SOCKS5 port for "${entityLabel}"`;
-  btnToggle.ondblclick = (ev) => ev.stopPropagation();
-  tdPortEn.appendChild(btnToggle);
 
   const tdPortNum = document.createElement('td');
   tdPortNum.className = 'col-port-num';
@@ -1403,13 +1694,13 @@ function buildDedicatedPortCells(entity, apiUrl, entityLabel) {
   inpPort.type = 'number';
   inpPort.min = '1024';
   inpPort.max = '65535';
-  inpPort.placeholder = '2080';
+  inpPort.placeholder = '—';
   inpPort.value = entity.local_port ? String(entity.local_port) : '';
   inpPort.disabled = !isEnabled;
   inpPort.className = `port-inline-input mono${isEnabled ? ' port-active-inp' : ''}`;
   inpPort.title = isEnabled
-    ? `Serving HTTP + SOCKS5 on 127.0.0.1:${entity.local_port} (press Enter or click away to change)`
-    : 'Click "Start" to activate and edit this dedicated port';
+    ? `Proxy Mode active on 127.0.0.1:${entity.local_port} (edit & press Enter to change port, or right-click → Stop Proxy Mode)`
+    : 'Right-click row → Start Proxy Mode to serve a dedicated 127.0.0.1 port';
   inpPort.onclick = (ev) => ev.stopPropagation();
   inpPort.ondblclick = (ev) => ev.stopPropagation();
   inpPort.onkeydown = (ev) => {
@@ -1420,48 +1711,28 @@ function buildDedicatedPortCells(entity, apiUrl, entityLabel) {
   };
   tdPortNum.appendChild(inpPort);
 
-  const savePort = async (enabled, rawVal) => {
-    let portNum = Number(rawVal);
-    if (enabled) {
-      if (!portNum) {
-        portNum = entity.local_port || suggestNextFreePort();
-        inpPort.value = String(portNum);
-      }
-      if (!Number.isInteger(portNum) || portNum < 1024 || portNum > 65535) {
-        showToast('Enter a valid port between 1024 and 65535');
-        await refreshState();
-        return;
-      }
+  inpPort.onchange = async () => {
+    if (!isEnabled) return;
+    const portNum = Number(inpPort.value);
+    if (!Number.isInteger(portNum) || portNum < 1024 || portNum > 65535) {
+      showToast('Enter a valid port between 1024 and 65535');
+      await refreshState();
+      return;
     }
-    btnToggle.disabled = true;
     try {
       const res = await api(apiUrl, {
         method: 'POST',
-        body: {
-          enabled,
-          port: portNum >= 1024 && portNum <= 65535 ? portNum : (entity.local_port || null)
-        }
+        body: { enabled: true, port: portNum }
       });
       if (res.error) showToast(res.error);
-      else showToast(enabled ? `✓ Serving "${entityLabel}" on 127.0.0.1:${portNum}` : `Stopped dedicated port for "${entityLabel}"`);
+      else showToast(`✓ Serving "${entityLabel}" on 127.0.0.1:${portNum}`);
     } catch (e) {
       showToast(e.message);
     }
     await refreshState();
   };
 
-  btnToggle.onclick = async (ev) => {
-    ev.stopPropagation();
-    const nextEnabled = !isEnabled;
-    await savePort(nextEnabled, inpPort.value);
-  };
-
-  inpPort.onchange = async () => {
-    if (!isEnabled) return;
-    await savePort(true, inpPort.value);
-  };
-
-  return [tdPortEn, tdPortNum];
+  return tdPortNum;
 }
 
 function renderUnifiedTable(isLbHub) {
@@ -1470,7 +1741,7 @@ function renderUnifiedTable(isLbHub) {
   tbody.innerHTML = '';
 
   const q = $('proxy-filter').value.trim().toLowerCase();
-  const colSpan = isLbHub ? 12 : 11;
+  const colSpan = isLbHub ? 11 : 10;
   const selSet = groupSelectedIds;
 
   const lbs = (config.load_balancers || [])
@@ -1617,7 +1888,7 @@ function renderUnifiedTable(isLbHub) {
     actWrap.append(btnEdit, extraBtns, btnMore);
     tdAct.appendChild(actWrap);
 
-    const [tdPortEn, tdPortNum] = buildDedicatedPortCells(
+    const tdPortNum = buildLocalPortCell(
       lb,
       `/api/load-balancers/${encodeURIComponent(lb.id)}/port`,
       lb.name
@@ -1631,9 +1902,9 @@ function renderUnifiedTable(isLbHub) {
         ? `Auto · ${getGroupName(lb.group_id)}`
         : getGroupName(lb.group_id);
       tdGrp.appendChild(gb);
-      tr.append(tdChk, tdIdx, tdGrp, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortEn, tdPortNum, tdAct);
+      tr.append(tdChk, tdIdx, tdGrp, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortNum, tdAct);
     } else {
-      tr.append(tdChk, tdIdx, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortEn, tdPortNum, tdAct);
+      tr.append(tdChk, tdIdx, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortNum, tdAct);
     }
     tbody.appendChild(tr);
 
@@ -1738,7 +2009,7 @@ function renderUnifiedTable(isLbHub) {
     const [pu, pd] = getProfileTraffic(p.id);
     updateTrafficCell(tdTraf, pu, pd);
 
-    const [tdPortEn, tdPortNum] = buildDedicatedPortCells(
+    const tdPortNum = buildLocalPortCell(
       p,
       `/api/profiles/${encodeURIComponent(p.id)}/port`,
       p.name
@@ -1798,7 +2069,7 @@ function renderUnifiedTable(isLbHub) {
     actWrap.append(extraBtns, btnMore);
     tdAct.appendChild(actWrap);
 
-    tr.append(tdChk, tdIdx, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortEn, tdPortNum, tdAct);
+    tr.append(tdChk, tdIdx, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortNum, tdAct);
     tbody.appendChild(tr);
   }
 }
@@ -2058,77 +2329,75 @@ function openLbModal(lb) {
 }
 
 // ==========================================================================
-// AUTO-SWITCH RULES
+// AUTO-SWITCH RULES (Simplified App / Domain / IP + Collapsible Target Picker)
 // ==========================================================================
-function fillTargetSelect(selectEl) {
-  selectEl.innerHTML = '';
-  const lbs = appState.config.load_balancers || [];
-  if (lbs.length > 0) {
-    const grpLb = document.createElement('optgroup');
-    grpLb.label = '⚡ Load Balancer Proxies';
-    for (const lb of lbs) {
-      const opt = document.createElement('option');
-      opt.value = lb.id;
-      opt.textContent = `⚡ ${lb.name}`;
-      grpLb.appendChild(opt);
-    }
-    selectEl.appendChild(grpLb);
+function normalizeDomainInput(raw, autoAppendStar) {
+  let s = (raw || '').trim();
+  if (!s) return '';
+  const hadLeadingStar = s.startsWith('*http://') || s.startsWith('*https://');
+  if (hadLeadingStar) s = s.replace(/^\*+/, '');
+  s = s.replace(/^(https?|wss?):\/\//i, '');
+  if (hadLeadingStar && !s.startsWith('*')) s = `*${s}`;
+  // Strip trailing slashes if there's no meaningful path
+  s = s.replace(/\/+$/, '');
+  if (autoAppendStar && s && !s.endsWith('*') && !s.includes('*')) {
+    s = `${s}*`;
   }
+  return s;
+}
 
-  if (appState.config.profiles.length > 0) {
-    const grpPx = document.createElement('optgroup');
-    grpPx.label = 'Individual Configs';
-    for (const p of appState.config.profiles) {
-      const opt = document.createElement('option');
-      opt.value = p.id;
-      opt.textContent = `[${getGroupName(effectiveGroupId(p))}] ${p.name} (${protoLabel(p.protocol)})`;
-      grpPx.appendChild(opt);
-    }
-    selectEl.appendChild(grpPx);
+function updateRuleBuilderHints() {
+  const mtype = $('nr-type').value;
+  const pat = $('nr-pattern');
+  const pickBtn = $('btn-pick-app');
+  const hint = $('nr-hint');
+  if (mtype === 'process_name') {
+    pat.placeholder = 'chrome, firefox, telegram, code...';
+    pickBtn.classList.remove('hidden');
+    hint.classList.add('hidden');
+  } else if (mtype === 'domain_suffix') {
+    pat.placeholder = 'youtube.com*  (or *.google.com, *openai*)';
+    pickBtn.classList.add('hidden');
+    hint.innerHTML = 'Matches both <code>http</code> &amp; <code>https</code> automatically. Add <code>*</code> at the end (auto-added when leaving field) to match subdomains &amp; paths, e.g. <code>youtube.com*</code> or <code>*google*</code>. Remove <code>*</code> for exact domain only.';
+    hint.classList.remove('hidden');
+  } else {
+    pat.placeholder = '1.1.1.1 or 192.168.1.0/24';
+    pickBtn.classList.add('hidden');
+    hint.innerHTML = 'Enter a single IP (e.g. <code>1.1.1.1</code>) or a CIDR subnet range (e.g. <code>185.143.232.0/22</code> or <code>192.168.1.0/24</code>).';
+    hint.classList.remove('hidden');
   }
-
-  const grpSys = document.createElement('optgroup');
-  grpSys.label = 'System Actions';
-  const d = document.createElement('option');
-  d.value = 'direct';
-  d.textContent = 'Direct (Bypass Proxy)';
-  const r = document.createElement('option');
-  r.value = 'reject';
-  r.textContent = 'Block (Reject)';
-  grpSys.append(d, r);
-  selectEl.appendChild(grpSys);
 }
 
 function renderRules() {
   const { config } = appState;
   const lbs = config.load_balancers || [];
+  const validTargets = new Set([
+    'direct',
+    'reject',
+    ...lbs.map((lb) => lb.id),
+    ...config.profiles.map((p) => p.id)
+  ]);
 
-  fillTargetSelect($('fallback-select'));
-  $('fallback-select').value = config.auto_fallback_target || 'direct';
+  renderPickerTrigger($('fallback-picker-btn'), $('fallback-picker-label'), config.auto_fallback_target || 'direct');
 
-  const prevTarget = $('nr-target').value;
-  fillTargetSelect($('nr-target'));
-  const allOptions = [...$('nr-target').querySelectorAll('option')];
-  if (prevTarget && allOptions.some((o) => o.value === prevTarget)) {
-    $('nr-target').value = prevTarget;
-  } else if (config.profiles[0]) {
-    $('nr-target').value = config.profiles[0].id;
-  } else if (lbs[0]) {
-    $('nr-target').value = lbs[0].id;
+  if (!nrSelectedTarget || !validTargets.has(nrSelectedTarget)) {
+    nrSelectedTarget = config.profiles[0]?.id || lbs[0]?.id || 'direct';
   }
+  renderPickerTrigger($('nr-target-picker-btn'), $('nr-target-picker-label'), nrSelectedTarget);
+  updateRuleBuilderHints();
 
   const q = $('rules-filter').value.trim().toLowerCase();
   const listEl = $('rules-list');
   listEl.innerHTML = '';
 
   const typeNames = {
-    process_name: 'App / Process',
-    process_path: 'Binary Path',
-    domain_suffix: 'Domain *',
-    domain_exact: 'Exact Domain',
-    domain_keyword: 'Keyword',
-    domain_regex: 'RegExp',
-    ip_cidr: 'IP / CIDR',
+    process_name: 'App',
+    process_path: 'App Path',
+    domain_suffix: 'Domain',
+    domain_exact: 'Domain',
+    domain_keyword: 'Domain',
+    domain_regex: 'Domain',
+    ip_cidr: 'IP',
     port: 'Port'
   };
 
@@ -2180,7 +2449,7 @@ function renderRules() {
     const tbadge = document.createElement('span');
     tbadge.className = 'proto-pill';
     const isMulti = r.match_type === 'process_name' && MULTI_VARIANT_APPS.has((r.pattern || '').trim().toLowerCase());
-    tbadge.textContent = isMulti ? 'App · All Variants' : (typeNames[r.match_type] || r.match_type);
+    tbadge.textContent = isMulti ? 'App · All' : (typeNames[r.match_type] || r.match_type);
     if (isMulti) tbadge.style.borderColor = 'var(--accent)';
 
     const pat = document.createElement('input');
@@ -2188,23 +2457,30 @@ function renderRules() {
     pat.value = r.pattern;
     pat.onchange = () => {
       const next = [...config.rules];
-      next[i] = { ...r, pattern: pat.value.trim() };
+      let val = pat.value.trim();
+      if (r.match_type === 'domain_suffix') val = normalizeDomainInput(val, false);
+      next[i] = { ...r, pattern: val };
       saveRules(next);
     };
 
-    const tsel = document.createElement('select');
-    tsel.className = 'select select-sm';
-    fillTargetSelect(tsel);
-    tsel.value = r.target;
-    const matchLb = lbs.find((x) => x.id === r.target);
-    const matchProf = config.profiles.find((p) => p.id === r.target);
-    if (matchLb) tsel.style.borderLeft = `3px solid ${matchLb.color}`;
-    else if (matchProf) tsel.style.borderLeft = `3px solid ${matchProf.color}`;
-
-    tsel.onchange = () => {
-      const next = [...config.rules];
-      next[i] = { ...r, target: tsel.value };
-      saveRules(next);
+    const tbtn = document.createElement('button');
+    tbtn.type = 'button';
+    tbtn.className = 'picker-trigger-btn';
+    tbtn.style.height = '28px';
+    const tlbl = document.createElement('span');
+    tlbl.className = 'picker-trigger-label';
+    const tcar = document.createElement('span');
+    tcar.className = 'picker-trigger-caret';
+    tcar.textContent = '▾';
+    tbtn.append(tlbl, tcar);
+    renderPickerTrigger(tbtn, tlbl, r.target);
+    tbtn.onclick = (ev) => {
+      ev.stopPropagation();
+      openTargetPicker(tbtn, r.target, true, (pickedId) => {
+        const next = [...config.rules];
+        next[i] = { ...r, target: pickedId };
+        saveRules(next);
+      });
     };
 
     const note = document.createElement('input');
@@ -2225,7 +2501,7 @@ function renderRules() {
       saveRules(next);
     };
 
-    row.append(order, sw, tbadge, pat, tsel, note, del);
+    row.append(order, sw, tbadge, pat, tbtn, note, del);
     listEl.appendChild(row);
   }
 }
@@ -2410,13 +2686,6 @@ function renderTargetsModalList() {
   }
 }
 
-function renderSettings() {
-  const c = appState.config;
-  $('set-mixed-port').value = c.mixed_port;
-  $('set-remote-dns').value = c.remote_dns;
-  $('set-bypass-lan').checked = c.bypass_lan;
-}
-
 function updateModalProtoFields() {
   const proto = $('pm-proto').value;
   document.querySelectorAll('.proto-field').forEach((el) => {
@@ -2502,8 +2771,7 @@ function switchPage(page) {
   document.querySelectorAll('.top-tile[data-page]').forEach((b) =>
     b.classList.toggle('active', b.getAttribute('data-page') === page)
   );
-  $('dd-tools-btn').classList.toggle('active', page === 'settings' || page === 'about');
-  ['proxies', 'autoswitch', 'activity', 'settings', 'about'].forEach((p) =>
+  ['proxies', 'autoswitch', 'activity'].forEach((p) =>
     $(`page-${p}`).classList.toggle('hidden', p !== page)
   );
 }
@@ -2512,18 +2780,233 @@ document.querySelectorAll('.top-tile[data-page]').forEach((btn) => {
   btn.onclick = () => switchPage(btn.getAttribute('data-page'));
 });
 
-$('dd-btn-open-settings').onclick = () => {
+// Clean Dedicated Settings Modals
+$('dd-btn-bypass-country').onclick = openBypassCountryModal;
+$('dd-btn-network').onclick = openMixedPortModal;
+$('dd-btn-backup').onclick = () => {
   closeAllHeaderMenus();
-  switchPage('settings');
+  $('export-status-msg').classList.add('hidden');
+  $('backup-modal').classList.remove('hidden');
 };
-
 $('dd-btn-about').onclick = () => {
   closeAllHeaderMenus();
-  switchPage('about');
+  $('about-modal').classList.remove('hidden');
+};
+[$('bkm-close'), $('bkm-done')].forEach((b) => (b.onclick = () => $('backup-modal').classList.add('hidden')));
+[$('abm-close'), $('abm-done')].forEach((b) => (b.onclick = () => $('about-modal').classList.add('hidden')));
+[$('bcm-close'), $('bcm-done')].forEach((b) => (b.onclick = () => $('bypass-country-modal').classList.add('hidden')));
+[$('wam-close'), $('wam-cancel')].forEach((b) => (b.onclick = () => {
+  $('win-admin-modal').classList.add('hidden');
+  pendingWindowsElevatePayload = null;
+}));
+
+$('wam-confirm').onclick = async () => {
+  const btn = $('wam-confirm');
+  btn.disabled = true;
+  btn.textContent = 'Requesting Administrator...';
+  try {
+    const res = await api('/api/windows/elevate', {
+      method: 'POST',
+      body: pendingWindowsElevatePayload || {}
+    });
+    if (res.ok) {
+      showToast('Restarting Xetun as Administrator...');
+      $('win-admin-modal').classList.add('hidden');
+    } else {
+      showToast(res.error || 'Elevation canceled');
+      btn.disabled = false;
+      btn.textContent = 'Restart as Administrator';
+    }
+  } catch (e) {
+    showToast(e.message || 'Elevation canceled');
+    btn.disabled = false;
+    btn.textContent = 'Restart as Administrator';
+  }
+};
+
+// Bypass Country Modal Controller
+let bypassCountriesCache = [];
+const downloadingCountries = new Set();
+
+async function openBypassCountryModal() {
+  closeAllHeaderMenus();
+  $('bc-search').value = '';
+  $('bypass-country-modal').classList.remove('hidden');
+  $('bc-list').innerHTML = '<div style="padding:24px;text-align:center;color:var(--text-muted)">Loading countries...</div>';
+  try {
+    const res = await api('/api/bypass/countries');
+    bypassCountriesCache = res.countries || [];
+    $('bc-auto-update').checked = Boolean(res.auto_update);
+    renderBypassCountryList();
+  } catch (e) {
+    $('bc-list').innerHTML = `<div style="padding:24px;text-align:center;color:var(--danger)">${e.message}</div>`;
+  }
+}
+
+function renderBypassCountryList() {
+  const q = ($('bc-search').value || '').trim().toLowerCase();
+  const list = $('bc-list');
+  list.innerHTML = '';
+
+  const filtered = bypassCountriesCache.filter(
+    (c) => !q || `${c.name} ${c.code}`.toLowerCase().includes(q)
+  );
+  // Show enabled first, then downloaded, then remaining catalog order
+  filtered.sort((a, b) => {
+    const eDiff = (b.enabled ? 1 : 0) - (a.enabled ? 1 : 0);
+    if (eDiff !== 0) return eDiff;
+    return (b.downloaded ? 1 : 0) - (a.downloaded ? 1 : 0);
+  });
+
+  if (filtered.length === 0) {
+    list.innerHTML = '<div style="padding:24px;text-align:center;color:var(--text-muted)">No matching countries.</div>';
+    return;
+  }
+
+  for (const c of filtered) {
+    const isBusy = downloadingCountries.has(c.code);
+    const row = document.createElement('div');
+    row.className = `bc-row${c.enabled ? ' bc-enabled' : ''}`;
+
+    const left = document.createElement('div');
+    left.className = 'bc-left';
+    const flag = document.createElement('span');
+    flag.className = 'bc-flag';
+    flag.textContent = c.flag;
+
+    const info = document.createElement('div');
+    info.className = 'bc-info';
+    const title = document.createElement('div');
+    title.className = 'bc-title';
+    title.innerHTML = `<span></span> <span class="mono" style="font-size:11px;color:var(--text-muted)">${c.code.toUpperCase()}</span>`;
+    title.querySelector('span').textContent = c.name;
+
+    const meta = document.createElement('div');
+    meta.className = 'bc-meta mono';
+    if (isBusy) {
+      meta.textContent = 'Downloading rule-set...';
+    } else if (c.downloaded) {
+      const kind = c.has_geosite ? 'GeoIP + GeoSite' : `GeoIP + .${c.code}`;
+      const dt = c.updated_at ? ` · ${new Date(c.updated_at * 1000).toLocaleDateString()}` : '';
+      meta.textContent = `✓ ${kind} · ${formatBytes(c.size_bytes)}${dt}`;
+    } else {
+      meta.textContent = c.has_geosite ? 'Not downloaded (GeoIP + GeoSite)' : `Not downloaded (GeoIP + .${c.code})`;
+    }
+    info.append(title, meta);
+    left.append(flag, info);
+
+    const actions = document.createElement('div');
+    actions.className = 'bc-actions';
+
+    const btnDl = document.createElement('button');
+    btnDl.type = 'button';
+    btnDl.className = c.downloaded ? 'btn btn-table' : 'btn btn-primary btn-table';
+    btnDl.disabled = isBusy;
+    btnDl.textContent = isBusy ? 'Downloading...' : (c.downloaded ? '↻ Update' : '⬇ Download');
+    btnDl.onclick = async () => {
+      downloadingCountries.add(c.code);
+      renderBypassCountryList();
+      try {
+        const res = await api(`/api/bypass/countries/${encodeURIComponent(c.code)}/download`, { method: 'POST' });
+        bypassCountriesCache = res.countries || bypassCountriesCache;
+        showToast(`✓ Downloaded ${c.name} bypass list`);
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        downloadingCountries.delete(c.code);
+        renderBypassCountryList();
+        await refreshState();
+      }
+    };
+    actions.appendChild(btnDl);
+
+    if (c.downloaded) {
+      const btnDel = document.createElement('button');
+      btnDel.type = 'button';
+      btnDel.className = 'btn btn-danger btn-table';
+      btnDel.title = `Remove downloaded ${c.name} list`;
+      btnDel.textContent = '✕';
+      btnDel.disabled = isBusy;
+      btnDel.onclick = async () => {
+        try {
+          const res = await api(`/api/bypass/countries/${encodeURIComponent(c.code)}`, { method: 'DELETE' });
+          bypassCountriesCache = res.countries || bypassCountriesCache;
+          renderBypassCountryList();
+          await refreshState();
+        } catch (e) {
+          showToast(e.message);
+        }
+      };
+      actions.appendChild(btnDel);
+    }
+
+    const sw = document.createElement('label');
+    sw.className = `switch${c.downloaded ? '' : ' bc-switch-disabled'}`;
+    sw.title = c.downloaded
+      ? (c.enabled ? `Disable ${c.name} bypass` : `Enable ${c.name} bypass (Direct)`)
+      : 'Download the list first to enable bypass';
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.checked = Boolean(c.enabled);
+    chk.disabled = !c.downloaded || isBusy;
+    chk.onchange = async () => {
+      try {
+        const res = await api(`/api/bypass/countries/${encodeURIComponent(c.code)}/toggle`, {
+          method: 'POST',
+          body: { enabled: chk.checked }
+        });
+        bypassCountriesCache = res.countries || bypassCountriesCache;
+        if (res.error) showToast(res.error);
+        else showToast(chk.checked ? `✓ Bypass ${c.name} enabled (priority over Auto-Switch)` : `Bypass ${c.name} disabled`);
+        renderBypassCountryList();
+        await refreshState();
+      } catch (e) {
+        showToast(e.message);
+        chk.checked = !chk.checked;
+      }
+    };
+    const sl = document.createElement('span');
+    sl.className = 'slider';
+    sw.append(chk, sl);
+    actions.appendChild(sw);
+
+    row.append(left, actions);
+    list.appendChild(row);
+  }
+}
+
+$('bc-search').oninput = renderBypassCountryList;
+$('bc-auto-update').onchange = async () => {
+  try {
+    await api('/api/bypass/settings', {
+      method: 'POST',
+      body: { auto_update: $('bc-auto-update').checked }
+    });
+    showToast($('bc-auto-update').checked ? 'Auto-update on startup enabled' : 'Auto-update on startup disabled');
+  } catch (e) {
+    showToast(e.message);
+  }
 };
 
 $('dd-tools-btn').onclick = () => toggleHeaderMenu('dd-tools-menu');
-$('mp-tunnel').onclick = () => toggleHeaderMenu('dd-tunnel-menu');
+$('mp-tunnel').onclick = () => {
+  toggleHeaderMenu('dd-tunnel-menu');
+  if (!$('dd-tunnel-menu').classList.contains('hidden')) {
+    $('dd-tunnel-search').value = '';
+    renderTunnelMenu(appState.config);
+    setTimeout(() => $('dd-tunnel-search').focus(), 20);
+  }
+};
+$('dd-tunnel-search').oninput = () => renderTunnelMenu(appState.config);
+$('dd-tunnel-test-btn').onclick = (ev) => {
+  ev.stopPropagation();
+  testAllPickerConfigs($('dd-tunnel-test-btn'), () => renderTunnelMenu(appState.config));
+};
+$('tp-search').oninput = renderActiveTargetPicker;
+$('tp-test-btn').onclick = (ev) => {
+  ev.stopPropagation();
+  testAllPickerConfigs($('tp-test-btn'), renderActiveTargetPicker);
+};
 
 $('mp-direct').onclick = async () => {
   await api('/api/mode', { method: 'POST', body: { mode: 'direct' } });
@@ -2542,7 +3025,12 @@ $('mp-proxy').onclick = async () => {
 
 $('mp-autoswitch').onclick = async () => {
   try {
-    const res = await api('/api/mode', { method: 'POST', body: { mode: 'auto_switch' } });
+    const payload = { mode: 'auto_switch' };
+    const res = await api('/api/mode', { method: 'POST', body: payload });
+    if (res.needs_windows_admin) {
+      openWinAdminModal({ mode: 'auto_switch', auto_switch_tun: true });
+      return;
+    }
     if (res.error) showToast(res.error);
   } catch (e) {
     showToast(e.message);
@@ -2551,11 +3039,18 @@ $('mp-autoswitch').onclick = async () => {
 };
 
 $('chk-autoswitch-tun').onchange = async () => {
+  const wantTun = $('chk-autoswitch-tun').checked;
   try {
+    const payload = { auto_switch_tun: wantTun };
     const res = await api('/api/mode', {
       method: 'POST',
-      body: { auto_switch_tun: $('chk-autoswitch-tun').checked }
+      body: payload
     });
+    if (res.needs_windows_admin) {
+      $('chk-autoswitch-tun').checked = false;
+      openWinAdminModal({ mode: 'auto_switch', auto_switch_tun: true });
+      return;
+    }
     if (res.error) showToast(res.error);
   } catch (e) {
     showToast(e.message);
@@ -2567,6 +3062,10 @@ $('btn-power-toggle').onclick = async () => {
   const nextMode = appState.config.mode === 'direct' ? 'auto_switch' : 'direct';
   try {
     const res = await api('/api/mode', { method: 'POST', body: { mode: nextMode } });
+    if (res.needs_windows_admin) {
+      openWinAdminModal({ mode: 'auto_switch', auto_switch_tun: true });
+      return;
+    }
     if (res.error) showToast(res.error);
   } catch (e) {
     showToast(e.message);
@@ -2772,11 +3271,9 @@ $('btn-activity-clear').onclick = async () => {
 };
 
 // Toolbar & Tools Menu Triggers
-[$('btn-add-proxy'), $('dd-btn-add-proxy')].forEach((b) => (b.onclick = () => openProxyModal(null)));
-[$('btn-open-uri'), $('dd-btn-import-uri')].forEach((b) => (b.onclick = () => { closeAllHeaderMenus(); $('uri-modal').classList.remove('hidden'); }));
-$('dd-btn-new-group').onclick = openCreateGroupModal;
-$('dd-btn-add-sub').onclick = () => openSubModal();
-[$('btn-open-targets'), $('btn-settings-targets'), $('dd-btn-targets')].forEach(
+$('btn-add-proxy').onclick = () => openProxyModal(null);
+$('btn-open-uri').onclick = () => { closeAllHeaderMenus(); $('uri-modal').classList.remove('hidden'); };
+[$('btn-open-targets'), $('dd-btn-targets')].forEach(
   (b) => (b.onclick = () => { closeAllHeaderMenus(); $('targets-modal').classList.remove('hidden'); })
 );
 
@@ -2784,14 +3281,6 @@ $('test-target-select').onchange = async () => {
   await api('/api/test-targets', {
     method: 'POST',
     body: { active_test_target_id: $('test-target-select').value }
-  });
-  await refreshState();
-};
-
-$('set-active-target').onchange = async () => {
-  await api('/api/test-targets', {
-    method: 'POST',
-    body: { active_test_target_id: $('set-active-target').value }
   });
   await refreshState();
 };
@@ -3121,9 +3610,7 @@ function closeThemeModal() {
   }
 }
 
-[$('dd-btn-themes'), $('btn-settings-themes')].forEach((b) => {
-  if (b) b.onclick = openThemeModal;
-});
+$('dd-btn-themes').onclick = openThemeModal;
 [$('thm-close'), $('thm-done')].forEach((b) => {
   if (b) b.onclick = closeThemeModal;
 });
@@ -3203,40 +3690,28 @@ document.querySelectorAll('[data-tmode]').forEach((btn) => {
   };
 });
 
-async function handleCheckUpdate(openSettingsIfFound = false) {
+async function handleCheckUpdate(_unused = false) {
   closeAllHeaderMenus();
-  const btn = $('btn-check-update');
   const topBtn = $('btn-top-update');
   const topLbl = $('lbl-top-update');
-  btn.disabled = true;
-  btn.textContent = 'Checking...';
   if (topBtn) topBtn.disabled = true;
   if (topLbl) topLbl.textContent = 'Checking...';
   try {
     const info = await api('/api/update/check');
-    $('lbl-update-status').textContent = info.message;
     showToast(info.message);
-    const installBtn = $('btn-install-update');
     if (info.update_available && info.asset_url) {
       latestAvailableUpdateInfo = info;
-      installBtn.textContent = `⬇ Update to v${info.latest_version}`;
-      installBtn.classList.remove('hidden');
       if (topBtn) topBtn.classList.add('has-update');
       if (topLbl) topLbl.textContent = `⬇ v${info.latest_version}`;
-      if (openSettingsIfFound) switchPage('settings');
     } else {
       latestAvailableUpdateInfo = null;
-      installBtn.classList.add('hidden');
       if (topBtn) topBtn.classList.remove('has-update');
       if (topLbl) topLbl.textContent = 'Update';
     }
   } catch (e) {
-    $('lbl-update-status').textContent = e.message;
     showToast(e.message);
     if (topLbl) topLbl.textContent = 'Update';
   }
-  btn.disabled = false;
-  btn.textContent = '↻ Check Update';
   if (topBtn) topBtn.disabled = false;
 }
 
@@ -3252,8 +3727,6 @@ function handleUpdateProgressEvent(msg) {
   const wrap = $('footer-update-wrap');
   const txt = $('footer-update-text');
   const fill = $('footer-update-fill');
-  const installBtn = $('btn-install-update');
-  const statusLbl = $('lbl-update-status');
 
   const stage = msg.stage || '';
   const ver = msg.version || '';
@@ -3266,30 +3739,21 @@ function handleUpdateProgressEvent(msg) {
       ? `${pct}% (${formatBytes(msg.downloaded || 0)} / ${formatBytes(msg.total)})`
       : formatBytes(msg.downloaded || 0);
     txt.textContent = `⬇ v${ver} · ${dlStr}`;
-    statusLbl.textContent = `Downloading v${ver}... ${dlStr}`;
   } else if (stage === 'verifying') {
     wrap.classList.remove('hidden');
     fill.style.width = '99%';
     txt.textContent = `⬇ Verifying v${ver}...`;
-    statusLbl.textContent = `Verifying downloaded binary v${ver}...`;
   } else if (stage === 'ready') {
     pendingReadyUpdateVersion = ver;
     wrap.classList.remove('hidden');
     fill.style.width = '100%';
     txt.textContent = `✓ v${ver} ready — click to install`;
-    statusLbl.textContent = `Update v${ver} downloaded and ready to install.`;
-    installBtn.disabled = false;
-    installBtn.textContent = `⬆ Install v${ver} Now`;
-    installBtn.classList.remove('hidden');
     openUpdateConfirmModal(ver);
   } else if (stage === 'error') {
     wrap.classList.add('hidden');
     pendingReadyUpdateVersion = null;
     const errMsg = msg.error || msg.message || 'Update download failed';
-    statusLbl.textContent = errMsg;
     showToast(errMsg);
-    installBtn.disabled = false;
-    installBtn.textContent = '⬇ Retry Update';
   }
 }
 
@@ -3298,10 +3762,6 @@ async function handleInstallUpdate() {
     openUpdateConfirmModal(pendingReadyUpdateVersion);
     return;
   }
-  const btn = $('btn-install-update');
-  btn.disabled = true;
-  btn.textContent = 'Downloading...';
-  $('lbl-update-status').textContent = 'Starting update download from GitHub...';
   $('footer-update-wrap').classList.remove('hidden');
   $('footer-update-fill').style.width = '0%';
   $('footer-update-text').textContent = '⬇ Starting download...';
@@ -3311,9 +3771,6 @@ async function handleInstallUpdate() {
   } catch (e) {
     $('footer-update-wrap').classList.add('hidden');
     showToast(e.message);
-    $('lbl-update-status').textContent = e.message;
-    btn.disabled = false;
-    btn.textContent = '⬇ Update Now';
   }
 }
 
@@ -3334,7 +3791,6 @@ $('ucm-install').onclick = async () => {
   try {
     const res = await api('/api/update/apply', { method: 'POST' });
     showToast(res.message || 'Applying update and restarting Xetun...');
-    $('lbl-update-status').textContent = res.message || 'Restarting Xetun...';
     $('update-confirm-modal').classList.add('hidden');
   } catch (e) {
     showToast(e.message);
@@ -3343,7 +3799,6 @@ $('ucm-install').onclick = async () => {
   }
 };
 
-$('btn-check-update').onclick = () => handleCheckUpdate(false);
 $('dd-btn-check-update').onclick = () => handleCheckUpdate(true);
 $('btn-top-update').onclick = () => {
   if (pendingReadyUpdateVersion) {
@@ -3354,7 +3809,6 @@ $('btn-top-update').onclick = () => {
     handleCheckUpdate(true);
   }
 };
-$('btn-install-update').onclick = handleInstallUpdate;
 
 async function handleCreateDesktopShortcut() {
   closeAllHeaderMenus();
@@ -3367,7 +3821,6 @@ async function handleCreateDesktopShortcut() {
   }
 }
 $('dd-btn-desktop').onclick = handleCreateDesktopShortcut;
-$('btn-settings-desktop').onclick = handleCreateDesktopShortcut;
 
 $('proxy-filter').oninput = () => {
   renderCurrentProxiesView();
@@ -3484,12 +3937,24 @@ $('btn-import-whitedns').onclick = async () => {
   }
 };
 
+$('nr-type').onchange = updateRuleBuilderHints;
+
+// When leaving Domain input, strip http(s):// and auto-append `*` if user didn't add `*`
+$('nr-pattern').addEventListener('blur', () => {
+  if ($('nr-type').value === 'domain_suffix') {
+    const cur = $('nr-pattern').value.trim();
+    if (cur) {
+      $('nr-pattern').value = normalizeDomainInput(cur, true);
+    }
+  }
+});
+
 $('btn-add-rule').onclick = async () => {
   let pat = $('nr-pattern').value.trim();
   const mtype = $('nr-type').value;
   if (!pat) return;
-  if ((mtype === 'domain_suffix' || mtype === 'domain_exact') && (pat.startsWith('http://') || pat.startsWith('https://'))) {
-    try { pat = new URL(pat).hostname; } catch {}
+  if (mtype === 'domain_suffix') {
+    pat = normalizeDomainInput(pat, false);
   }
   await api('/api/rules/quick', {
     method: 'POST',
@@ -3497,7 +3962,7 @@ $('btn-add-rule').onclick = async () => {
       enabled: true,
       match_type: mtype,
       pattern: pat,
-      target: $('nr-target').value,
+      target: nrSelectedTarget || 'direct',
       note: $('nr-note').value.trim()
     }
   });
@@ -3507,7 +3972,28 @@ $('btn-add-rule').onclick = async () => {
   await refreshState();
 };
 
-$('fallback-select').onchange = () => saveRules(appState.config.rules, $('fallback-select').value);
+$('fallback-picker-btn').onclick = (ev) => {
+  ev.stopPropagation();
+  openTargetPicker(
+    $('fallback-picker-btn'),
+    appState.config.auto_fallback_target || 'direct',
+    true,
+    (pickedId) => saveRules(appState.config.rules, pickedId)
+  );
+};
+
+$('nr-target-picker-btn').onclick = (ev) => {
+  ev.stopPropagation();
+  openTargetPicker(
+    $('nr-target-picker-btn'),
+    nrSelectedTarget || 'direct',
+    true,
+    (pickedId) => {
+      nrSelectedTarget = pickedId;
+      renderPickerTrigger($('nr-target-picker-btn'), $('nr-target-picker-label'), nrSelectedTarget);
+    }
+  );
+};
 
 $('btn-pick-app').onclick = async () => {
   $('app-modal').classList.remove('hidden');
@@ -3542,24 +4028,12 @@ function renderAppPicker() {
     row.onclick = () => {
       $('nr-type').value = 'process_name';
       $('nr-pattern').value = a.process_name;
+      updateRuleBuilderHints();
       $('app-modal').classList.add('hidden');
     };
     list.appendChild(row);
   }
 }
-
-$('btn-save-settings').onclick = async () => {
-  await api('/api/settings', {
-    method: 'POST',
-    body: {
-      mixed_port: Number($('set-mixed-port').value) || 10808,
-      remote_dns: $('set-remote-dns').value.trim() || '1.1.1.1',
-      bypass_lan: $('set-bypass-lan').checked
-    }
-  });
-  showToast('Network settings saved');
-  await refreshState();
-};
 
 async function triggerBackupExport() {
   closeAllHeaderMenus();
@@ -3583,7 +4057,6 @@ async function triggerBackupExport() {
   }
 }
 $('btn-export-json').onclick = triggerBackupExport;
-$('dd-btn-export').onclick = triggerBackupExport;
 
 function loadImport(file) {
   if (!file) return;

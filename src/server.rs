@@ -190,13 +190,43 @@ pub fn check_tun_capability() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        Command::new("net")
-            .arg("session")
-            .creation_flags(0x0800_0000)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        // Use native Win32 OpenProcessToken + GetTokenInformation(TokenElevation) instead of `net session`
+        // (`net session` fails even as Administrator on Windows Home / when LanmanServer is stopped).
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn CloseHandle(h: isize) -> i32;
+        }
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn OpenProcessToken(process_handle: isize, desired_access: u32, token_handle: *mut isize) -> i32;
+            fn GetTokenInformation(
+                token_handle: isize,
+                token_info_class: u32,
+                token_info: *mut std::ffi::c_void,
+                token_info_len: u32,
+                return_len: *mut u32,
+            ) -> i32;
+        }
+        const TOKEN_QUERY: u32 = 0x0008;
+        const TOKEN_ELEVATION_CLASS: u32 = 20;
+        unsafe {
+            let mut token: isize = 0;
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut elevation: u32 = 0;
+            let mut ret_len: u32 = 0;
+            let ok = GetTokenInformation(
+                token,
+                TOKEN_ELEVATION_CLASS,
+                (&mut elevation as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+                &mut ret_len,
+            );
+            let _ = CloseHandle(token);
+            ok != 0 && elevation != 0
+        }
     }
     #[cfg(not(any(unix, target_os = "windows")))]
     {
@@ -282,7 +312,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/rules", post(api_save_rules))
         .route("/api/rules/quick", post(api_add_quick_rule))
         .route("/api/settings", post(api_save_settings))
+        .route("/api/bypass/countries", get(api_get_bypass_countries))
+        .route("/api/bypass/countries/:code/download", post(api_download_bypass_country))
+        .route("/api/bypass/countries/:code/toggle", post(api_toggle_bypass_country))
+        .route("/api/bypass/countries/:code", delete(api_delete_bypass_country))
+        .route("/api/bypass/settings", post(api_save_bypass_settings))
         .route("/api/tun/authorize", post(api_authorize_tun))
+        .route("/api/windows/elevate", post(api_windows_elevate))
         .route("/api/theme", post(api_set_appearance))
         .route("/api/appearance", post(api_set_appearance))
         .route("/api/themes", post(api_save_custom_theme))
@@ -344,7 +380,9 @@ async fn api_get_state(State(state): State<AppState>) -> impl IntoResponse {
         "config": cfg,
         "running": running,
         "last_error": last_error,
+        "is_windows": cfg!(target_os = "windows"),
         "tun_capable": check_tun_capability(),
+        "bypass_countries_active": cfg.bypass_countries.iter().filter(|c| crate::geo_rules::is_country_downloaded(c)).count(),
         "singbox_path": singbox_binary_path().to_string_lossy(),
         "logs_count": logs_count,
         "telemetry": telemetry,
@@ -378,6 +416,21 @@ async fn api_set_mode(
         || (target_mode == OperatingMode::AutoSwitch && target_tun);
 
     if needs_tun && !check_tun_capability() {
+        #[cfg(target_os = "windows")]
+        {
+            let cfg = state.config.read().await.clone();
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": false,
+                    "needs_windows_admin": true,
+                    "error": "Tunnel (TUN) mode on Windows requires Administrator privileges.",
+                    "config": cfg
+                })),
+            )
+                .into_response();
+        }
+        #[cfg(not(target_os = "windows"))]
         if let Err(e) = ensure_tun_authorized().await {
             let cfg = state.config.read().await.clone();
             return (
@@ -2245,6 +2298,290 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
                 }
             }
         }
+    }
+}
+
+async fn api_get_bypass_countries(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.config.read().await.clone();
+    let countries = crate::geo_rules::list_countries_status(&cfg);
+    Json(json!({
+        "ok": true,
+        "repo": "chocolate4u/Iran-sing-box-rules",
+        "auto_update": cfg.bypass_countries_auto_update,
+        "countries": countries
+    }))
+}
+
+async fn api_download_bypass_country(
+    State(state): State<AppState>,
+    Path(code): Path<String>,
+) -> impl IntoResponse {
+    let proxy_port = {
+        let cfg = state.config.read().await;
+        let sb_running = state.singbox.lock().await.is_running();
+        if sb_running && cfg.mode != OperatingMode::Direct {
+            Some(cfg.mixed_port)
+        } else {
+            None
+        }
+    };
+
+    match crate::geo_rules::download_country_rules(&code, proxy_port).await {
+        Ok(changed) => {
+            let need_reload = {
+                let cfg = state.config.read().await;
+                changed
+                    && cfg
+                        .bypass_countries
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&code))
+            };
+            if need_reload {
+                let _ = state.apply_runtime().await;
+            }
+            let cfg = state.config.read().await.clone();
+            let countries = crate::geo_rules::list_countries_status(&cfg);
+            Json(json!({
+                "ok": true,
+                "changed": changed,
+                "auto_update": cfg.bypass_countries_auto_update,
+                "countries": countries
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ToggleBypassCountryReq {
+    enabled: bool,
+}
+
+async fn api_toggle_bypass_country(
+    State(state): State<AppState>,
+    Path(code): Path<String>,
+    Json(body): Json<ToggleBypassCountryReq>,
+) -> impl IntoResponse {
+    let cc = code.trim().to_ascii_lowercase();
+    if crate::geo_rules::find_country_def(&cc).is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("Unknown country: {cc}") })),
+        )
+            .into_response();
+    }
+    if body.enabled && !crate::geo_rules::is_country_downloaded(&cc) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Please download this country's list first before enabling." })),
+        )
+            .into_response();
+    }
+
+    {
+        let mut cfg = state.config.write().await;
+        cfg.bypass_countries.retain(|c| !c.eq_ignore_ascii_case(&cc));
+        if body.enabled {
+            cfg.bypass_countries.push(cc.clone());
+        }
+        let _ = save_config(&cfg);
+    }
+
+    let apply_res = state.apply_runtime().await;
+    let cfg = state.config.read().await.clone();
+    let countries = crate::geo_rules::list_countries_status(&cfg);
+    Json(json!({
+        "ok": apply_res.is_ok(),
+        "error": apply_res.err(),
+        "auto_update": cfg.bypass_countries_auto_update,
+        "countries": countries,
+        "config": cfg
+    }))
+    .into_response()
+}
+
+async fn api_delete_bypass_country(
+    State(state): State<AppState>,
+    Path(code): Path<String>,
+) -> impl IntoResponse {
+    let cc = code.trim().to_ascii_lowercase();
+    let was_enabled = {
+        let mut cfg = state.config.write().await;
+        let before = cfg.bypass_countries.len();
+        cfg.bypass_countries.retain(|c| !c.eq_ignore_ascii_case(&cc));
+        let changed = cfg.bypass_countries.len() != before;
+        if changed {
+            let _ = save_config(&cfg);
+        }
+        changed
+    };
+    let _ = crate::geo_rules::delete_country_rules(&cc);
+    if was_enabled {
+        let _ = state.apply_runtime().await;
+    }
+    let cfg = state.config.read().await.clone();
+    let countries = crate::geo_rules::list_countries_status(&cfg);
+    Json(json!({
+        "ok": true,
+        "auto_update": cfg.bypass_countries_auto_update,
+        "countries": countries,
+        "config": cfg
+    }))
+}
+
+#[derive(Deserialize)]
+struct BypassSettingsReq {
+    auto_update: bool,
+}
+
+async fn api_save_bypass_settings(
+    State(state): State<AppState>,
+    Json(body): Json<BypassSettingsReq>,
+) -> impl IntoResponse {
+    let cfg = {
+        let mut cfg = state.config.write().await;
+        cfg.bypass_countries_auto_update = body.auto_update;
+        let _ = save_config(&cfg);
+        cfg.clone()
+    };
+    Json(json!({
+        "ok": true,
+        "auto_update": cfg.bypass_countries_auto_update
+    }))
+}
+
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct WindowsElevateReq {
+    mode: Option<OperatingMode>,
+    active_proxy_id: Option<String>,
+    auto_switch_tun: Option<bool>,
+}
+
+async fn api_windows_elevate(
+    State(state): State<AppState>,
+    Json(body): Json<WindowsElevateReq>,
+) -> impl IntoResponse {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (state, body);
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Windows elevation is only supported on Windows." })),
+        )
+            .into_response()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        // Snapshot previous config so we can cleanly restore it if the user clicks "No" on UAC
+        let prev_cfg = state.config.read().await.clone();
+        {
+            let mut cfg = state.config.write().await;
+            if let Some(m) = body.mode {
+                cfg.mode = m;
+            }
+            if let Some(pid) = body.active_proxy_id {
+                cfg.active_proxy_id = pid;
+            }
+            if let Some(t) = body.auto_switch_tun {
+                cfg.auto_switch_tun = t;
+            }
+            normalize_config(&mut cfg);
+            let _ = save_config(&cfg);
+        }
+
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                let mut cfg = state.config.write().await;
+                *cfg = prev_cfg;
+                let _ = save_config(&cfg);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("Cannot locate xetun.exe: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+
+        let dir_str = exe
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let exe_str = exe.to_string_lossy().to_string();
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let verb = to_wide("runas");
+        let file = to_wide(&exe_str);
+        let params = to_wide("--elevated-relaunch");
+        let dir = to_wide(&dir_str);
+
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                verb.as_ptr(),
+                file.as_ptr(),
+                params.as_ptr(),
+                dir.as_ptr(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+
+        if rc <= 32 {
+            // User canceled UAC or elevation failed — restore previous config and keep running!
+            let mut cfg = state.config.write().await;
+            *cfg = prev_cfg;
+            let _ = save_config(&cfg);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": "Administrator elevation was canceled.",
+                    "config": cfg.clone()
+                })),
+            )
+                .into_response();
+        }
+
+        // UAC succeeded and elevated xetun.exe is starting (--elevated-relaunch waits for our lock).
+        // Cleanly stop sing-box, close UI, remove daemon.json, and exit so elevated instance takes over!
+        let exit_state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            {
+                let mut sb = exit_state.singbox.lock().await;
+                sb.stop();
+            }
+            if let Some(ui_pid) = *exit_state.ui_pid.lock().await {
+                use std::os::windows::process::CommandExt;
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &ui_pid.to_string(), "/F"])
+                    .creation_flags(0x0800_0000)
+                    .output();
+            }
+            apply_system_proxy(false, 10808);
+            let _ = fs::remove_file(crate::config::daemon_info_path());
+            std::process::exit(0);
+        });
+
+        Json(json!({ "ok": true, "restarting_as_admin": true })).into_response()
     }
 }
 

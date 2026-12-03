@@ -293,8 +293,11 @@ fn sample_right_half_rgb(rgb_list: &[(f32, f32, f32)], ny: f32) -> (f32, f32, f3
 /// Renders the iconic 3D Isometric Split-Cube hexagon (64x64 ARGB, 2x2 supersampled anti-aliasing).
 /// - Left Half (`x <= -gap`): fixed mode shade (Grey / Deep Green / Deep Red) with 3D top-left & front-left facets.
 /// - Right Half (`x >= +gap`): single or multi-color active proxy shade with 3D top-right & front-right facets.
-pub fn render_split_cube_argb(left_hex: &str, right_colors: &[String]) -> (i32, i32, Vec<u8>) {
-    let size = 64i32;
+pub fn render_split_cube_argb_sized(
+    size: i32,
+    left_hex: &str,
+    right_colors: &[String],
+) -> (i32, i32, Vec<u8>) {
     let mut data = vec![0u8; (size * size * 4) as usize];
     let left_rgb = parse_hex_rgb(left_hex);
     let mut right_rgbs: Vec<(f32, f32, f32)> =
@@ -374,19 +377,31 @@ pub fn render_split_cube_argb(left_hex: &str, right_colors: &[String]) -> (i32, 
     (size, size, data)
 }
 
-/// Renders the 3D Isometric Split-Cube hexagon as RGBA (used for Window Icons and Windows Tray Icon).
-pub fn render_split_cube_rgba(left_hex: &str, right_colors: &[String]) -> (u32, u32, Vec<u8>) {
-    let (w, h, argb) = render_split_cube_argb(left_hex, right_colors);
+pub fn render_split_cube_argb(left_hex: &str, right_colors: &[String]) -> (i32, i32, Vec<u8>) {
+    render_split_cube_argb_sized(64, left_hex, right_colors)
+}
+
+pub fn render_split_cube_rgba_sized(
+    size: u32,
+    left_hex: &str,
+    right_colors: &[String],
+) -> (u32, u32, Vec<u8>) {
+    let (w, h, argb) = render_split_cube_argb_sized(size as i32, left_hex, right_colors);
     let mut rgba = vec![0u8; argb.len()];
-    for chunk in argb.chunks_exact(4).enumerate() {
-        let (i, px) = chunk;
+    for (i, px) in argb.chunks_exact(4).enumerate() {
         let base = i * 4;
-        rgba[base] = px[1];     // R
-        rgba[base + 1] = px[2]; // G
-        rgba[base + 2] = px[3]; // B
-        rgba[base + 3] = px[0]; // A
+        rgba[base] = px[1];
+        rgba[base + 1] = px[2];
+        rgba[base + 2] = px[3];
+        rgba[base + 3] = px[0];
     }
     (w as u32, h as u32, rgba)
+}
+
+/// Renders the 3D Isometric Split-Cube hexagon as RGBA (used for Window Icons and Windows Tray Icon).
+#[allow(dead_code)]
+pub fn render_split_cube_rgba(left_hex: &str, right_colors: &[String]) -> (u32, u32, Vec<u8>) {
+    render_split_cube_rgba_sized(64, left_hex, right_colors)
 }
 
 #[cfg(target_os = "linux")]
