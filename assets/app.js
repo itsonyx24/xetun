@@ -604,12 +604,14 @@ function renderHeaderSplitCube(leftHex, rightColors) {
   }
 
   // Rewriting the SVG DOM guarantees instant gradient invalidation in WebKitGTK!
+  // Using `gradientUnits="userSpaceOnUse"` across y=14..114 makes multi-color bands span the
+  // entire right half ONCE (matching the Rust System Tray icon) instead of repeating per facet!
   svg.innerHTML = `
     <defs>
       <linearGradient id="hc-lt" x1="0%" y1="0%" x2="100%" y2="100%">${stopsToSvg(ltStops)}</linearGradient>
       <linearGradient id="hc-lf" x1="0%" y1="0%" x2="0%" y2="100%">${stopsToSvg(lfStops)}</linearGradient>
-      <linearGradient id="hc-rt" x1="0%" y1="0%" x2="0%" y2="100%">${stopsToSvg(rtStops)}</linearGradient>
-      <linearGradient id="hc-rf" x1="0%" y1="0%" x2="0%" y2="100%">${stopsToSvg(rfStops)}</linearGradient>
+      <linearGradient id="hc-rt" gradientUnits="userSpaceOnUse" x1="0" y1="14" x2="0" y2="114">${stopsToSvg(rtStops)}</linearGradient>
+      <linearGradient id="hc-rf" gradientUnits="userSpaceOnUse" x1="0" y1="14" x2="0" y2="114">${stopsToSvg(rfStops)}</linearGradient>
     </defs>
     <path d="M 59 14 L 18 37 Q 14 39.5 14 44 L 59 65 Z" fill="url(#hc-lt)"/>
     <path d="M 14 44 L 59 65 L 59 114 L 18 91 Q 14 88.5 14 84 Z" fill="url(#hc-lf)"/>
