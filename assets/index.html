@@ -220,36 +220,50 @@
         </div>
       </div>
 
-      <div class="rule-builder-wrap">
-        <div class="rule-builder-card">
-          <select id="nr-type" class="select">
-            <option value="process_name">App</option>
-            <option value="domain_suffix">Domain</option>
-            <option value="ip_cidr">IP</option>
-          </select>
-          <div class="pattern-wrap">
-            <input id="nr-pattern" class="input mono" type="text" placeholder="chrome, firefox, telegram, code...">
-            <button class="btn" id="btn-pick-app">Pick App</button>
+      <div class="as-collapsible-box" id="add-rule-collapsible">
+        <button type="button" class="as-collapse-bar" id="btn-toggle-add-rule" aria-expanded="false">
+          <div class="as-collapse-left">
+            <span class="as-collapse-caret" id="add-rule-caret">▸</span>
+            <strong>+ Add New Rule</strong>
+            <span class="muted-inline">Route traffic by App, Domain, or IP</span>
           </div>
-          <button type="button" class="picker-trigger-btn" id="nr-target-picker-btn" style="min-width:210px">
-            <span class="picker-trigger-label" id="nr-target-picker-label">Select Config...</span>
-            <span class="picker-trigger-caret">▾</span>
-          </button>
-          <input id="nr-note" class="input" type="text" placeholder="Note (optional)">
-          <button class="btn btn-primary" id="btn-add-rule">+ Add Rule</button>
+          <span class="as-collapse-pill">Expand</span>
+        </button>
+        <div class="rule-builder-wrap hidden" id="add-rule-body">
+          <div class="rule-builder-card" style="margin:0; border:none; border-top:1px solid var(--border-subtle); border-radius:0;">
+            <select id="nr-type" class="select">
+              <option value="process_name">App</option>
+              <option value="domain_suffix">Domain</option>
+              <option value="ip_cidr">IP</option>
+            </select>
+            <div class="pattern-wrap">
+              <input id="nr-pattern" class="input mono" type="text" placeholder="chrome, firefox, telegram, code...">
+              <button class="btn" id="btn-pick-app">Pick App</button>
+            </div>
+            <button type="button" class="picker-trigger-btn" id="nr-target-picker-btn" style="min-width:210px">
+              <span class="picker-trigger-label" id="nr-target-picker-label">Select Config...</span>
+              <span class="picker-trigger-caret">▾</span>
+            </button>
+            <input id="nr-note" class="input" type="text" placeholder="Note (optional)">
+            <button class="btn btn-primary" id="btn-add-rule">+ Add Rule</button>
+          </div>
+          <div class="rule-builder-hint hidden" id="nr-hint" style="margin:0; border:none; border-top:1px solid var(--border-subtle); border-radius:0 0 var(--radius-md) var(--radius-md);"></div>
         </div>
-        <div class="rule-builder-hint hidden" id="nr-hint"></div>
       </div>
 
       <div class="as-used-panel hidden" id="as-used-targets-panel">
-        <div class="as-used-head">
-          <div class="as-used-title-wrap">
+        <div class="as-collapse-bar as-used-toggle-bar" id="btn-toggle-used-targets" role="button" tabindex="0" aria-expanded="false">
+          <div class="as-collapse-left">
+            <span class="as-collapse-caret" id="as-used-caret">▸</span>
             <strong>Active Configs in Rules (<span id="as-used-count">0</span>)</strong>
             <span class="muted-inline">Test health or replace a config across all its rules in 1 click</span>
           </div>
-          <button type="button" class="btn btn-accent-soft btn-table" id="btn-as-test-used" title="Test latency of all configs used in Auto-Switch rules &amp; Fallback">⚡ Test Used Configs</button>
+          <div style="display:flex; align-items:center; gap:8px;">
+            <button type="button" class="btn btn-accent-soft btn-table" id="btn-as-test-used" title="Test latency of all configs used in Auto-Switch rules &amp; Fallback">⚡ Test Used</button>
+            <span class="as-collapse-pill" id="as-used-pill-lbl">Replace / Manage</span>
+          </div>
         </div>
-        <div class="as-used-cards" id="as-used-targets-list"></div>
+        <div class="as-used-cards hidden" id="as-used-targets-list"></div>
       </div>
 
       <div class="page-toolbar" style="border-bottom:none; padding-bottom:4px">

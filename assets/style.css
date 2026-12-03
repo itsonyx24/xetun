@@ -1428,33 +1428,64 @@ body.col-resizing * {
 .rule-ping-btn.lat-good { color: #f59e0b; border-color: rgba(245, 158, 11, 0.35); }
 .rule-ping-btn.lat-bad  { color: var(--danger); border-color: rgba(239, 68, 68, 0.42); }
 
-/* Auto-Switch Active Configs Strip (Bulk Replace + Live Ping) */
+/* Auto-Switch Collapsible Bars (Add New Rule + Active Configs Bulk Replace) */
+.as-collapsible-box,
 .as-used-panel {
-  margin: 4px 14px 4px;
-  padding: 9px 12px;
+  margin: 6px 14px 4px;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
+  overflow: hidden;
 }
-.as-used-head {
+.as-collapse-bar {
+  width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin-bottom: 8px;
-  flex-wrap: wrap;
+  padding: 8px 12px;
+  background: transparent;
+  border: none;
+  color: var(--text-main);
+  font-family: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease;
 }
-.as-used-title-wrap {
+.as-collapse-bar:hover {
+  background: var(--bg-elevated);
+}
+.as-collapse-left {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 12px;
+  min-width: 0;
   flex-wrap: wrap;
+}
+.as-collapse-caret {
+  display: inline-block;
+  width: 12px;
+  font-size: 11px;
+  color: var(--accent);
+  text-align: center;
+}
+.as-collapse-pill {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  white-space: nowrap;
 }
 .as-used-cards {
   display: flex;
   flex-wrap: wrap;
   gap: 7px;
+  padding: 9px 12px;
+  border-top: 1px solid var(--border-subtle);
 }
 .as-used-card {
   display: inline-flex;

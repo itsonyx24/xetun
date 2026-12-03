@@ -95,13 +95,14 @@ impl RingLogStore {
             return Vec::new();
         }
         let has_leaf_proxy = map.keys().any(|k| !k.starts_with("lb_"));
-        let mut pairs: Vec<(String, u64)> = map
+        let mut pairs: Vec<(String, Instant, u64)> = map
             .iter()
             .filter(|(k, _)| !has_leaf_proxy || !k.starts_with("lb_"))
-            .map(|(k, (_, w))| (k.clone(), *w))
+            .map(|(k, (ts, w))| (k.clone(), *ts, *w))
             .collect();
-        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        pairs.into_iter().map(|(k, _)| k).collect()
+        // Order by most-recent activity first (then transfer weight), so the latest 5 unique colors are always used
+        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
+        pairs.into_iter().map(|(k, _, _)| k).collect()
     }
 
     /// Instantly pulse an outbound tag directly from real-time `sing-box` logs

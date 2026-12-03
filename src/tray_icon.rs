@@ -110,7 +110,11 @@ impl TraySnapshot {
                     let mut dynamic_colors: Vec<String> = Vec::new();
                     for tag in &telemetry.active_outbounds {
                         if let Some(p) = cfg.profiles.iter().find(|p| &p.id == tag) {
-                            if !dynamic_colors.contains(&p.color) {
+                            if dynamic_colors.len() < 5
+                                && !dynamic_colors
+                                    .iter()
+                                    .any(|c| c.eq_ignore_ascii_case(&p.color))
+                            {
                                 dynamic_colors.push(p.color.clone());
                             }
                             if !active_flow_names.contains(&p.name) {
@@ -121,7 +125,11 @@ impl TraySnapshot {
                             .iter()
                             .find(|lb| &lb.id == tag || format!("{}-urltest", lb.id) == *tag)
                         {
-                            if !dynamic_colors.contains(&lb.color) {
+                            if dynamic_colors.len() < 5
+                                && !dynamic_colors
+                                    .iter()
+                                    .any(|c| c.eq_ignore_ascii_case(&lb.color))
+                            {
                                 dynamic_colors.push(lb.color.clone());
                             }
                             let label = format!("⚡ {}", lb.name);

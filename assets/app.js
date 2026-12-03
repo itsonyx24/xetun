@@ -653,18 +653,27 @@ function updateLiveTelemetryDom() {
     }
   } else if (config.mode === 'auto_switch') {
     const flowColors = [];
+    const seenFlowColors = new Set();
     const flowNames = [];
 
     for (const tag of activeOutbounds) {
       const p = config.profiles.find((x) => x.id === tag);
       if (p) {
         activeProfileIds.add(p.id);
-        if (!flowColors.includes(p.color)) flowColors.push(p.color);
+        const lc = String(p.color || '').toLowerCase();
+        if (lc && !seenFlowColors.has(lc) && flowColors.length < 5) {
+          seenFlowColors.add(lc);
+          flowColors.push(p.color);
+        }
         if (!flowNames.includes(p.name)) flowNames.push(p.name);
       } else {
         const lb = lbs.find((x) => x.id === tag || `${x.id}-urltest` === tag);
         if (lb) {
-          if (!flowColors.includes(lb.color)) flowColors.push(lb.color);
+          const lc = String(lb.color || '').toLowerCase();
+          if (lc && !seenFlowColors.has(lc) && flowColors.length < 5) {
+            seenFlowColors.add(lc);
+            flowColors.push(lb.color);
+          }
           const lbl = `⚡ ${lb.name}`;
           if (!flowNames.includes(lbl)) flowNames.push(lbl);
         }
@@ -2608,9 +2617,7 @@ function renderRules() {
 
     const tbadge = document.createElement('span');
     tbadge.className = 'proto-pill';
-    const isMulti = r.match_type === 'process_name' && MULTI_VARIANT_APPS.has((r.pattern || '').trim().toLowerCase());
-    tbadge.textContent = isMulti ? 'App · All' : (typeNames[r.match_type] || r.match_type);
-    if (isMulti) tbadge.style.borderColor = 'var(--accent)';
+    tbadge.textContent = typeNames[r.match_type] || r.match_type;
 
     const pat = document.createElement('input');
     pat.className = 'input input-sm mono';
@@ -4150,7 +4157,46 @@ $('btn-add-rule').onclick = async () => {
   await refreshState();
 };
 
-$('btn-as-test-used').onclick = async () => {
+// Collapsible "Add New Rule" & "Active Configs in Rules" toggles (both collapsed by default)
+let addRuleExpanded = false;
+let usedTargetsExpanded = false;
+
+function setAddRuleExpanded(open) {
+  addRuleExpanded = Boolean(open);
+  $('add-rule-body').classList.toggle('hidden', !addRuleExpanded);
+  $('add-rule-caret').textContent = addRuleExpanded ? '▾' : '▸';
+  $('btn-toggle-add-rule').setAttribute('aria-expanded', String(addRuleExpanded));
+  const pill = $('btn-toggle-add-rule').querySelector('.as-collapse-pill');
+  if (pill) pill.textContent = addRuleExpanded ? 'Hide' : 'Expand';
+  if (addRuleExpanded) {
+    updateRuleBuilderHints();
+    setTimeout(() => $('nr-pattern').focus(), 20);
+  }
+}
+
+function setUsedTargetsExpanded(open) {
+  usedTargetsExpanded = Boolean(open);
+  $('as-used-targets-list').classList.toggle('hidden', !usedTargetsExpanded);
+  $('as-used-caret').textContent = usedTargetsExpanded ? '▾' : '▸';
+  $('btn-toggle-used-targets').setAttribute('aria-expanded', String(usedTargetsExpanded));
+  $('as-used-pill-lbl').textContent = usedTargetsExpanded ? 'Hide' : 'Replace / Manage';
+}
+
+$('btn-toggle-add-rule').onclick = () => setAddRuleExpanded(!addRuleExpanded);
+$('btn-toggle-used-targets').onclick = (ev) => {
+  if (ev.target.closest('#btn-as-test-used')) return;
+  setUsedTargetsExpanded(!usedTargetsExpanded);
+};
+$('btn-toggle-used-targets').onkeydown = (ev) => {
+  if (ev.key === 'Enter' || ev.key === ' ') {
+    ev.preventDefault();
+    setUsedTargetsExpanded(!usedTargetsExpanded);
+  }
+};
+
+$('btn-as-test-used').onclick = async (ev) => {
+  ev.stopPropagation();
+  setUsedTargetsExpanded(true);
   const used = collectUsedAutoSwitchTargets(appState.config);
   const uniquePids = new Set();
   for (const u of used) {
