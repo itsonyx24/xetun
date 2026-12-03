@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Xetun - 2.2.1</title>
+  <title>Xetun - 2.2.2</title>
   <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
@@ -182,25 +182,26 @@
           </div>
         </div>
 
-        <div class="table-scroll">
-          <table class="data-table proxy-main-table">
-            <thead>
-              <tr>
-                <th class="col-chk"><input type="checkbox" id="chk-select-all" title="Select all configs"></th>
-                <th class="col-idx">#</th>
-                <th class="col-grp hidden" id="th-group-col">Group</th>
-                <th class="col-type sortable" data-sort="protocol">Type ↕</th>
-                <th class="col-addr">Address</th>
-                <th class="col-name sortable" data-sort="name">Name ↕</th>
-                <th class="col-lat sortable" data-sort="latency">Latency ↕</th>
-                <th class="col-speed" title="Live real-time transfer speed (download / upload per second)">Speed</th>
-                <th class="col-traf" title="Total cumulative data transferred this session">Traffic</th>
-                <th class="col-port-num" title="Dedicated 127.0.0.1 HTTP+SOCKS5 port (right-click a row → Start Proxy Mode)">Local Port</th>
-                <th class="col-actions">Actions</th>
-              </tr>
-            </thead>
-            <tbody id="proxies-tbody"></tbody>
-          </table>
+        <div class="table-scroll-wrap" id="configs-table-wrap">
+          <div class="table-scroll" id="configs-table-scroll">
+            <table class="data-table proxy-main-table">
+              <thead>
+                <tr>
+                  <th class="col-idx"><span class="idx-hdr-wrap"><input type="checkbox" id="chk-select-all" title="Select all configs"><span>#</span></span></th>
+                  <th class="col-grp hidden" id="th-group-col">Group</th>
+                  <th class="col-type sortable" data-sort="protocol">Type ↕</th>
+                  <th class="col-addr">Address</th>
+                  <th class="col-name sortable" data-sort="name">Name ↕</th>
+                  <th class="col-lat sortable" data-sort="latency">Latency ↕</th>
+                  <th class="col-speed" title="Live real-time transfer speed (download / upload per second)">Speed</th>
+                  <th class="col-traf" title="Total cumulative data transferred this session">Traffic</th>
+                  <th class="col-port-num" title="Dedicated 127.0.0.1 HTTP+SOCKS5 port (right-click a row → Start Proxy Mode)">Local Port</th>
+                </tr>
+              </thead>
+              <tbody id="proxies-tbody"></tbody>
+            </table>
+          </div>
+          <div class="table-overflow-fade-right" aria-hidden="true"><span>›</span></div>
         </div>
       </div>
     </main>
@@ -966,7 +967,7 @@
           <path d="M 114 44 L 114 84 Q 114 88.5 110 91 L 69 114 L 69 65 Z" fill="url(#ab-rf)"/>
         </svg>
         <h2 class="about-title" style="margin:10px 0 4px">Xetun</h2>
-        <div class="about-version mono" id="about-version">v2.2.1</div>
+        <div class="about-version mono" id="about-version">v2.2.2</div>
         <p class="muted" style="margin:10px 0 0; font-size:12px;">
           Open-source multi-protocol proxy, Load Balancer, Auto-Switch &amp; WhiteDNS router powered by Rust &amp; sing-box.
         </p>
@@ -999,8 +1000,9 @@
     </div>
   </div>
 
-  <!-- Floating Reusable Grouped Config Picker Popover (for Auto-Switch Fallback & Rule Targets) -->
+  <!-- Floating Reusable Grouped Config Picker Popover (for Auto-Switch Fallback, Rule Targets, Bulk Replace & Activity Quick-Add) -->
   <div class="dd-menu dd-picker-menu hidden" id="target-picker-popover" style="position:fixed; width:340px; z-index:960;">
+    <div class="picker-ctx-title hidden" id="tp-title"></div>
     <div class="picker-head">
       <input id="tp-search" class="input input-sm" type="text" placeholder="Filter configs or groups...">
       <button type="button" class="btn btn-accent-soft btn-table" id="tp-test-btn" title="Test latency of configs">⚡ Test</button>

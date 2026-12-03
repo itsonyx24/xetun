@@ -387,7 +387,13 @@ function toggleHeaderMenu(menuId) {
 
 document.addEventListener('click', (e) => {
   if (!e.target.closest('.ctx-menu')) closeContextMenu();
-  if (!e.target.closest('.dd-wrap') && !e.target.closest('#target-picker-popover') && !e.target.closest('.picker-trigger-btn')) {
+  if (
+    !e.target.closest('.dd-wrap') &&
+    !e.target.closest('#target-picker-popover') &&
+    !e.target.closest('.picker-trigger-btn') &&
+    !e.target.closest('.activity-quick-btn') &&
+    !e.target.closest('.as-used-replace-btn')
+  ) {
     closeAllHeaderMenus();
   }
 });
@@ -786,7 +792,7 @@ function renderAll() {
   $('cnt-proxies').textContent = String(config.profiles.length);
   $('cnt-rules').textContent = String(config.rules.length);
   $('cnt-logs').textContent = String(logs.length);
-  const appVer = appState.app_version || '2.2.1';
+  const appVer = appState.app_version || '2.2.2';
   const verStr = `v${appVer}`;
   document.title = `Xetun - ${appVer}`;
   if ($('about-version')) $('about-version').textContent = verStr;
@@ -1113,11 +1119,21 @@ function renderTunnelMenu(config) {
   });
 }
 
-function openTargetPicker(anchorEl, selectedId, includeSystemActions, onSelectCb) {
+function openTargetPicker(anchorEl, selectedId, includeSystemActions, onSelectCb, headerTitle = '') {
   closeContextMenu();
   ['dd-tunnel-menu', 'dd-tools-menu'].forEach((id) => $(id)?.classList.add('hidden'));
   activeTargetPickerCtx = { anchorEl, selectedId, includeSystemActions, onSelectCb };
   const pop = $('target-picker-popover');
+  const titleEl = $('tp-title');
+  if (titleEl) {
+    if (headerTitle) {
+      titleEl.textContent = headerTitle;
+      titleEl.classList.remove('hidden');
+    } else {
+      titleEl.textContent = '';
+      titleEl.classList.add('hidden');
+    }
+  }
   $('tp-search').value = '';
   renderActiveTargetPicker();
   pop.classList.remove('hidden');
@@ -1523,10 +1539,10 @@ async function updateLbStrategyQuick(lb, strategy) {
   await refreshState();
 }
 
-function openProxyRowContextMenu(ev, p) {
+function openProxyRowContextMenu(ev, p, parentLb = null) {
   const isTunActive = appState.config.mode === 'fixed' && appState.config.active_proxy_id === p.id;
   const isProxyActive = Boolean(p.local_port_enabled);
-  openContextMenu(ev, [
+  const items = [
     {
       label: isTunActive ? 'Stop Tunnel Mode' : 'Start Tunnel Mode',
       onClick: () => activateTunnelTarget(p.id)
@@ -1550,17 +1566,31 @@ function openProxyRowContextMenu(ev, p) {
     {
       label: '↺ Reset Traffic',
       onClick: () => resetTargetTraffic([p.id], p.name)
-    },
-    { sep: true },
-    {
-      label: 'Delete Config',
+    }
+  ];
+  if (parentLb && !parentLb.auto_generated && parentLb.proxy_ids.length > 2) {
+    items.push({ sep: true }, {
+      label: `Remove from "${parentLb.name}"`,
       danger: true,
       onClick: async () => {
-        await api(`/api/profiles/${p.id}`, { method: 'DELETE' });
+        const nextIds = parentLb.proxy_ids.filter((id) => id !== p.id);
+        await api('/api/load-balancers', {
+          method: 'POST',
+          body: { id: parentLb.id, proxy_ids: nextIds }
+        });
         await refreshState();
       }
+    });
+  }
+  items.push({ sep: true }, {
+    label: 'Delete Config',
+    danger: true,
+    onClick: async () => {
+      await api(`/api/profiles/${p.id}`, { method: 'DELETE' });
+      await refreshState();
     }
-  ]);
+  });
+  openContextMenu(ev, items);
 }
 
 function appendExpandedLbMemberRows(tbody, lb, showGroupCol) {
@@ -1572,9 +1602,8 @@ function appendExpandedLbMemberRows(tbody, lb, showGroupCol) {
     subTr.className = 'lb-sub-row';
     subTr.setAttribute('data-pid', p.id);
     subTr.style.setProperty('--row-color', p.color);
-    subTr.oncontextmenu = (ev) => openProxyRowContextMenu(ev, p);
+    subTr.oncontextmenu = (ev) => openProxyRowContextMenu(ev, p, lb);
 
-    const tdEmpty = document.createElement('td');
     const tdIdx = document.createElement('td');
     tdIdx.innerHTML = `<span class="idx-cell"><span class="muted-inline">↳</span><span class="dot" style="background:${p.color}"></span><span class="mono">${mIdx + 1}</span></span>`;
 
@@ -1628,23 +1657,6 @@ function appendExpandedLbMemberRows(tbody, lb, showGroupCol) {
     const [u, d] = getProfileTraffic(p.id);
     updateTrafficCell(tdTraf, u, d);
 
-    const tdAct = document.createElement('td');
-    if (!lb.auto_generated && lb.proxy_ids.length > 2) {
-      const btnRem = document.createElement('button');
-      btnRem.className = 'btn btn-danger btn-table';
-      btnRem.textContent = 'Remove';
-      btnRem.onclick = async (ev) => {
-        ev.stopPropagation();
-        const nextIds = lb.proxy_ids.filter((id) => id !== p.id);
-        await api('/api/load-balancers', {
-          method: 'POST',
-          body: { id: lb.id, proxy_ids: nextIds }
-        });
-        await refreshState();
-      };
-      tdAct.appendChild(btnRem);
-    }
-
     const tdPortNum = document.createElement('td');
     tdPortNum.className = 'mono';
     tdPortNum.innerHTML = p.local_port_enabled && p.local_port
@@ -1657,9 +1669,9 @@ function appendExpandedLbMemberRows(tbody, lb, showGroupCol) {
       gb.className = 'grp-badge';
       gb.textContent = gname;
       tdGrp.appendChild(gb);
-      subTr.append(tdEmpty, tdIdx, tdGrp, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortNum, tdAct);
+      subTr.append(tdIdx, tdGrp, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortNum);
     } else {
-      subTr.append(tdEmpty, tdIdx, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortNum, tdAct);
+      subTr.append(tdIdx, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortNum);
     }
 
     tbody.appendChild(subTr);
@@ -1746,13 +1758,21 @@ function buildLocalPortCell(entity, apiUrl, entityLabel) {
   return tdPortNum;
 }
 
+function updateConfigsTableOverflowHint() {
+  const wrap = $('configs-table-wrap');
+  const sc = $('configs-table-scroll');
+  if (!wrap || !sc) return;
+  const hasMoreRight = sc.scrollWidth - sc.clientWidth - sc.scrollLeft > 4;
+  wrap.classList.toggle('has-overflow-right', hasMoreRight);
+}
+
 function renderUnifiedTable(isLbHub) {
   const { config } = appState;
   const tbody = $('proxies-tbody');
   tbody.innerHTML = '';
 
   const q = $('proxy-filter').value.trim().toLowerCase();
-  const colSpan = isLbHub ? 11 : 10;
+  const colSpan = isLbHub ? 9 : 8;
   const selSet = groupSelectedIds;
 
   const lbs = (config.load_balancers || [])
@@ -1800,12 +1820,8 @@ function renderUnifiedTable(isLbHub) {
     };
     tr.oncontextmenu = (ev) => openLbRowContextMenu(ev, lb);
 
-    const tdChk = document.createElement('td');
-    tdChk.style.textAlign = 'center';
-    tdChk.innerHTML = `<span class="lb-expand-caret">${isExpanded ? '▾' : '▸'}</span>`;
-
     const tdIdx = document.createElement('td');
-    tdIdx.innerHTML = `<span class="idx-cell"><span class="dot" style="background:${lb.color}"></span><span class="mono">${isTunActive ? '✓' : rowNum++}</span></span>`;
+    tdIdx.innerHTML = `<span class="idx-cell"><span class="lb-expand-caret">${isExpanded ? '▾' : '▸'}</span><span class="dot" style="background:${lb.color}"></span><span class="mono">${isTunActive ? '✓' : rowNum++}</span></span>`;
 
     const tdType = document.createElement('td');
     tdType.innerHTML = `<span class="proto-tag proto-lb">${lb.auto_generated ? '⚡ Auto LB' : '⚡ Load Balance'}</span>`;
@@ -1859,46 +1875,6 @@ function renderUnifiedTable(isLbHub) {
     const [lu, ld] = getLbTraffic(lb);
     updateTrafficCell(tdTraf, lu, ld);
 
-    const tdAct = document.createElement('td');
-    const actWrap = document.createElement('div');
-    actWrap.className = 'row-actions';
-
-    const btnEdit = document.createElement('button');
-    btnEdit.className = 'btn btn-table';
-    btnEdit.textContent = 'Edit';
-    btnEdit.onclick = (ev) => {
-      ev.stopPropagation();
-      openLbModal(lb);
-    };
-
-    const extraBtns = document.createElement('span');
-    extraBtns.className = 'extra-inline-btns';
-
-    if (!lb.auto_generated) {
-      const btnDel = document.createElement('button');
-      btnDel.className = 'btn btn-danger btn-table';
-      btnDel.textContent = '✕';
-      btnDel.onclick = async (ev) => {
-        ev.stopPropagation();
-        await api(`/api/load-balancers/${encodeURIComponent(lb.id)}`, { method: 'DELETE' });
-        await refreshState();
-      };
-      extraBtns.appendChild(btnDel);
-    }
-
-    const btnMore = document.createElement('button');
-    btnMore.type = 'button';
-    btnMore.className = 'btn btn-table btn-more-vert';
-    btnMore.textContent = '⋮';
-    btnMore.title = 'Tunnel & More Actions';
-    btnMore.onclick = (ev) => {
-      const r = btnMore.getBoundingClientRect();
-      openLbRowContextMenu({ preventDefault() {}, stopPropagation() { ev.stopPropagation(); }, clientX: r.right - 180, clientY: r.bottom + 4 }, lb);
-    };
-
-    actWrap.append(btnEdit, extraBtns, btnMore);
-    tdAct.appendChild(actWrap);
-
     const tdPortNum = buildLocalPortCell(
       lb,
       `/api/load-balancers/${encodeURIComponent(lb.id)}/port`,
@@ -1913,9 +1889,9 @@ function renderUnifiedTable(isLbHub) {
         ? `Auto · ${getGroupName(lb.group_id)}`
         : getGroupName(lb.group_id);
       tdGrp.appendChild(gb);
-      tr.append(tdChk, tdIdx, tdGrp, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortNum, tdAct);
+      tr.append(tdIdx, tdGrp, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortNum);
     } else {
-      tr.append(tdChk, tdIdx, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortNum, tdAct);
+      tr.append(tdIdx, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortNum);
     }
     tbody.appendChild(tr);
 
@@ -1947,16 +1923,22 @@ function renderUnifiedTable(isLbHub) {
     };
     tr.oncontextmenu = (ev) => openProxyRowContextMenu(ev, p);
 
-    const tdChk = document.createElement('td');
-    tdChk.style.textAlign = 'center';
+    const tdIdx = document.createElement('td');
+    const idxCell = document.createElement('span');
+    idxCell.className = 'idx-cell';
     const chk = document.createElement('input');
     chk.type = 'checkbox';
     chk.checked = isSelected;
+    chk.onclick = (ev) => ev.stopPropagation();
     chk.onchange = toggleSelect;
-    tdChk.appendChild(chk);
-
-    const tdIdx = document.createElement('td');
-    tdIdx.innerHTML = `<span class="idx-cell"><span class="dot" style="background:${p.color}"></span><span class="mono">${isTunActive ? '✓' : rowNum++}</span></span>`;
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    dot.style.background = p.color;
+    const numSpan = document.createElement('span');
+    numSpan.className = 'mono';
+    numSpan.textContent = isTunActive ? '✓' : String(rowNum++);
+    idxCell.append(chk, dot, numSpan);
+    tdIdx.appendChild(idxCell);
 
     const tdType = document.createElement('td');
     const ptag = document.createElement('span');
@@ -2026,63 +2008,10 @@ function renderUnifiedTable(isLbHub) {
       p.name
     );
 
-    const tdAct = document.createElement('td');
-    const actWrap = document.createElement('div');
-    actWrap.className = 'row-actions';
-
-    const extraBtns = document.createElement('span');
-    extraBtns.className = 'extra-inline-btns';
-
-    const btnCopy = document.createElement('button');
-    btnCopy.className = 'btn btn-table';
-    btnCopy.textContent = '📋';
-    btnCopy.title = 'Copy URI';
-    btnCopy.onclick = async (ev) => {
-      ev.stopPropagation();
-      try {
-        const res = await api(`/api/profiles/${encodeURIComponent(p.id)}/uri`);
-        await navigator.clipboard.writeText(res.uri);
-        showToast('Copied config URI');
-      } catch (e) {
-        showToast(e.message);
-      }
-    };
-
-    const btnEdit = document.createElement('button');
-    btnEdit.className = 'btn btn-table';
-    btnEdit.textContent = 'Edit';
-    btnEdit.onclick = (ev) => {
-      ev.stopPropagation();
-      openProxyModal(p);
-    };
-
-    const btnDel = document.createElement('button');
-    btnDel.className = 'btn btn-danger btn-table';
-    btnDel.textContent = '✕';
-    btnDel.onclick = async (ev) => {
-      ev.stopPropagation();
-      await api(`/api/profiles/${p.id}`, { method: 'DELETE' });
-      await refreshState();
-    };
-
-    extraBtns.append(btnCopy, btnEdit, btnDel);
-
-    const btnMore = document.createElement('button');
-    btnMore.type = 'button';
-    btnMore.className = 'btn btn-table btn-more-vert';
-    btnMore.textContent = '⋮';
-    btnMore.title = 'Tunnel & More Actions';
-    btnMore.onclick = (ev) => {
-      const r = btnMore.getBoundingClientRect();
-      openProxyRowContextMenu({ preventDefault() {}, stopPropagation() { ev.stopPropagation(); }, clientX: r.right - 180, clientY: r.bottom + 4 }, p);
-    };
-
-    actWrap.append(extraBtns, btnMore);
-    tdAct.appendChild(actWrap);
-
-    tr.append(tdChk, tdIdx, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortNum, tdAct);
+    tr.append(tdIdx, tdType, tdAddr, tdName, tdLat, tdSpeed, tdTraf, tdPortNum);
     tbody.appendChild(tr);
   }
+  requestAnimationFrame(updateConfigsTableOverflowHint);
 }
 
 function renderGroupTogglePills(containerId, targetSet, onChanged) {
@@ -2524,9 +2453,13 @@ function renderAutoSwitchUsedTargets(config) {
     swapBtn.title = `Replace "${meta.label}" in all ${parts.join(' + ')} with another config`;
     swapBtn.onclick = (ev) => {
       ev.stopPropagation();
-      openTargetPicker(swapBtn, u.id, true, (pickedId) => {
-        bulkReplaceAutoSwitchTarget(u.id, pickedId);
-      });
+      openTargetPicker(
+        swapBtn,
+        u.id,
+        true,
+        (pickedId) => bulkReplaceAutoSwitchTarget(u.id, pickedId),
+        `Replace "${meta.label}" with:`
+      );
     };
 
     card.append(dot, name, cntBadge, pingBtn, swapBtn);
@@ -2761,24 +2694,62 @@ function renderConnections() {
     const tdQuick = document.createElement('td');
     const qWrap = document.createElement('div');
     qWrap.className = 'row-actions';
+    const defaultQuickTarget =
+      (outLb ? outLb.id : outProf ? outProf.id : '') ||
+      appState.config.profiles[0]?.id ||
+      'direct';
     if (item.process_name) {
       const bApp = document.createElement('button');
-      bApp.className = 'btn btn-table';
+      bApp.type = 'button';
+      bApp.className = 'btn btn-table activity-quick-btn';
       bApp.textContent = '+App';
-      bApp.onclick = () => quickRule('process_name', item.process_name);
+      bApp.title = `Choose config for App "${item.process_name}"`;
+      bApp.onclick = (ev) => {
+        ev.stopPropagation();
+        openTargetPicker(
+          bApp,
+          defaultQuickTarget,
+          true,
+          (pickedId) => quickRule('process_name', item.process_name, pickedId),
+          `Route App "${item.process_name}" via:`
+        );
+      };
       qWrap.appendChild(bApp);
     }
     if (item.host) {
+      const domPat = normalizeDomainInput(item.host, true);
       const bDom = document.createElement('button');
-      bDom.className = 'btn btn-table';
+      bDom.type = 'button';
+      bDom.className = 'btn btn-table activity-quick-btn';
       bDom.textContent = '+Dom';
-      bDom.onclick = () => quickRule('domain_suffix', item.host);
+      bDom.title = `Choose config for Domain "${domPat}"`;
+      bDom.onclick = (ev) => {
+        ev.stopPropagation();
+        openTargetPicker(
+          bDom,
+          defaultQuickTarget,
+          true,
+          (pickedId) => quickRule('domain_suffix', domPat, pickedId),
+          `Route Domain "${domPat}" via:`
+        );
+      };
       qWrap.appendChild(bDom);
     } else if (item.dst_ip) {
       const bIp = document.createElement('button');
-      bIp.className = 'btn btn-table';
+      bIp.type = 'button';
+      bIp.className = 'btn btn-table activity-quick-btn';
       bIp.textContent = '+IP';
-      bIp.onclick = () => quickRule('ip_cidr', item.dst_ip);
+      bIp.title = `Choose config for IP "${item.dst_ip}"`;
+      bIp.onclick = (ev) => {
+        ev.stopPropagation();
+        openTargetPicker(
+          bIp,
+          defaultQuickTarget,
+          true,
+          (pickedId) => quickRule('ip_cidr', item.dst_ip, pickedId),
+          `Route IP "${item.dst_ip}" via:`
+        );
+      };
       qWrap.appendChild(bIp);
     }
     tdQuick.appendChild(qWrap);
@@ -2811,8 +2782,8 @@ function renderCoreLogs() {
   box.scrollTop = box.scrollHeight;
 }
 
-async function quickRule(matchType, pattern) {
-  const target = appState.config.profiles[0]?.id || 'direct';
+async function quickRule(matchType, pattern, chosenTarget) {
+  const target = chosenTarget || appState.config.profiles[0]?.id || 'direct';
   await api('/api/rules/quick', {
     method: 'POST',
     body: {
@@ -2823,7 +2794,9 @@ async function quickRule(matchType, pattern) {
       note: 'From Activity'
     }
   });
-  showToast(`Added ${matchType} rule for ${pattern}`);
+  const typeLbl = matchType === 'process_name' ? 'App' : matchType === 'ip_cidr' ? 'IP' : 'Domain';
+  const targetLbl = getTargetDisplayMeta(target).label;
+  showToast(`✓ Added ${typeLbl} rule: ${pattern} → ${targetLbl}`);
   await refreshState();
 }
 
@@ -3311,7 +3284,7 @@ document.querySelectorAll('.sortable').forEach((th) => {
 
 // Interactive Draggable Column Resizing (persisted in localStorage + double-click to reset!)
 function initResizableTables() {
-  const STORAGE_KEY = 'xetun_col_widths_v2';
+  const STORAGE_KEY = 'xetun_col_widths_v3';
   let savedWidths = {};
   try {
     savedWidths = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}') || {};
@@ -3337,6 +3310,7 @@ function initResizableTables() {
       const hasCustom = ths.some((th, i) => savedWidths[colKey(th, i)]);
       if (!hasCustom) {
         table.style.width = '';
+        updateConfigsTableOverflowHint();
         return;
       }
       let sum = 0;
@@ -3346,6 +3320,7 @@ function initResizableTables() {
       }
       const parentW = table.parentElement?.clientWidth || 0;
       table.style.width = sum > parentW ? `${Math.round(sum)}px` : '100%';
+      updateConfigsTableOverflowHint();
     };
 
     const resetAllColumns = () => {
@@ -3426,6 +3401,13 @@ function initResizableTables() {
 }
 
 initResizableTables();
+if ($('configs-table-scroll')) {
+  $('configs-table-scroll').addEventListener('scroll', updateConfigsTableOverflowHint, { passive: true });
+  window.addEventListener('resize', updateConfigsTableOverflowHint);
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(updateConfigsTableOverflowHint).observe($('configs-table-scroll'));
+  }
+}
 
 // Activity Sub-tabs
 document.querySelectorAll('[data-act]').forEach((btn) => {
