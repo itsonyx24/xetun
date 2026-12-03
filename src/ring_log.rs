@@ -292,7 +292,7 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
                     let mut initialized = false;
 
                     while let Some(msg_res) = ws_stream.next().await {
-                        if clash_port_rx.read().await.is_none() {
+                        if *clash_port_rx.read().await != Some(port) {
                             store.reset_speed().await;
                             break;
                         }

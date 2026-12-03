@@ -31,6 +31,7 @@ pub struct SingBoxRuntimePorts {
     pub lb_listen_ports: HashMap<String, u16>,
     pub lb_member_ports: HashMap<String, u16>,
     pub probe_http_port: Option<u16>,
+    pub clash_api_port: u16,
     pub probe_only: bool,
 }
 
@@ -1299,6 +1300,12 @@ pub fn generate_singbox_config_with_runtime(
         dns_block["rules"] = json!(dns_rules);
     }
 
+    let clash_port = if rt.clash_api_port > 0 {
+        rt.clash_api_port
+    } else {
+        cfg.clash_api_port
+    };
+
     let mut root = json!({
         "log": {
             "level": "info",
@@ -1316,7 +1323,7 @@ pub fn generate_singbox_config_with_runtime(
         },
         "experimental": {
             "clash_api": {
-                "external_controller": format!("127.0.0.1:{}", cfg.clash_api_port)
+                "external_controller": format!("127.0.0.1:{}", clash_port)
             }
         }
     });
@@ -1338,10 +1345,72 @@ fn allocate_ephemeral_port() -> Result<u16, String> {
     Ok(p)
 }
 
+/// Automatically reserve a conflict-free loopback port for the internal Clash telemetry API.
+/// Prefers `preferred` (or `cfg.clash_api_port` / 19098) if free and not colliding with
+/// `mixed_port`, dedicated proxy/LB ports, or internal runtime ports; otherwise picks a free
+/// OS-assigned loopback port automatically.
+pub fn allocate_clash_api_port(
+    cfg: &XetunConfig,
+    preferred: Option<u16>,
+    extra_reserved: &[u16],
+) -> Result<u16, String> {
+    let mut reserved = HashSet::new();
+    reserved.insert(cfg.mixed_port);
+    for p in &cfg.profiles {
+        if p.local_port_enabled {
+            if let Some(lp) = p.local_port {
+                reserved.insert(lp);
+            }
+        }
+    }
+    for lb in &cfg.load_balancers {
+        if lb.local_port_enabled {
+            if let Some(lp) = lb.local_port {
+                reserved.insert(lp);
+            }
+        }
+    }
+    for &p in extra_reserved {
+        reserved.insert(p);
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(pref) = preferred {
+        if pref >= 1024 {
+            candidates.push(pref);
+        }
+    }
+    if cfg.clash_api_port >= 1024 && !candidates.contains(&cfg.clash_api_port) {
+        candidates.push(cfg.clash_api_port);
+    }
+    if !candidates.contains(&19098) {
+        candidates.push(19098);
+    }
+
+    for cand in candidates {
+        if reserved.contains(&cand) {
+            continue;
+        }
+        if TcpListener::bind(("127.0.0.1", cand)).is_ok() {
+            return Ok(cand);
+        }
+    }
+
+    for _ in 0..32 {
+        let p = allocate_ephemeral_port()?;
+        if p >= 1024 && !reserved.contains(&p) {
+            return Ok(p);
+        }
+    }
+
+    Err("Failed to allocate a free local Clash telemetry API port".to_string())
+}
+
 pub struct SingBoxProcess {
     child: Option<Child>,
     pub probe_only_active: bool,
     pub probe_http_port: Option<u16>,
+    pub active_clash_port: Option<u16>,
     pub last_error: Option<String>,
     pub core_logs: Arc<StdMutex<VecDeque<String>>>,
     log_tx: Option<broadcast::Sender<Value>>,
@@ -1356,6 +1425,7 @@ impl SingBoxProcess {
             child: None,
             probe_only_active: false,
             probe_http_port: None,
+            active_clash_port: None,
             last_error: None,
             core_logs: Arc::new(StdMutex::new(VecDeque::with_capacity(250))),
             log_tx,
@@ -1405,6 +1475,7 @@ impl SingBoxProcess {
         self.whitedns.stop_all();
         self.probe_only_active = false;
         self.probe_http_port = None;
+        self.active_clash_port = None;
         if let Some(mut child) = self.child.take() {
             #[cfg(unix)]
             {
@@ -1440,10 +1511,16 @@ impl SingBoxProcess {
     /// Ensure sing-box probe & Clash API are available even when in Direct mode.
     pub fn ensure_probe_running(&mut self, cfg: &XetunConfig) -> Result<(u16, Option<u16>), String> {
         if self.is_running() {
-            return Ok((cfg.clash_api_port, self.probe_http_port));
+            return Ok((
+                self.active_clash_port.unwrap_or(cfg.clash_api_port),
+                self.probe_http_port,
+            ));
         }
         self.start_engine(cfg, true)?;
-        Ok((cfg.clash_api_port, self.probe_http_port))
+        Ok((
+            self.active_clash_port.unwrap_or(cfg.clash_api_port),
+            self.probe_http_port,
+        ))
     }
 
     fn start_engine(&mut self, cfg: &XetunConfig, probe_only: bool) -> Result<(), String> {
@@ -1479,11 +1556,22 @@ impl SingBoxProcess {
         };
         self.probe_http_port = probe_port;
 
+        let mut extra_reserved: Vec<u16> = Vec::new();
+        extra_reserved.extend(wdns_ports.values().copied());
+        extra_reserved.extend(lb_listen_ports.values().copied());
+        extra_reserved.extend(lb_member_ports.values().copied());
+        if let Some(pp) = probe_port {
+            extra_reserved.push(pp);
+        }
+        let clash_port = allocate_clash_api_port(cfg, Some(cfg.clash_api_port), &extra_reserved)?;
+        self.active_clash_port = Some(clash_port);
+
         let rt = SingBoxRuntimePorts {
             whitedns_ports: wdns_ports,
             lb_listen_ports,
             lb_member_ports,
             probe_http_port: probe_port,
+            clash_api_port: clash_port,
             probe_only,
         };
 
@@ -1793,6 +1881,7 @@ mod tests {
                 ("p_wdns".into(), 28904),
             ]),
             probe_http_port: Some(28905),
+            clash_api_port: 19098,
             probe_only: false,
         };
 
@@ -1934,5 +2023,34 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn allocate_clash_api_port_falls_back_when_busy_or_colliding() {
+        let blocker = TcpListener::bind("127.0.0.1:0").expect("bind blocker");
+        let busy_port = blocker.local_addr().unwrap().port();
+
+        let mut cfg = XetunConfig::default();
+        cfg.clash_api_port = busy_port;
+        cfg.mixed_port = 10808;
+
+        // When preferred & cfg.clash_api_port are busy, and default 19098 is excluded,
+        // allocate_clash_api_port must automatically pick a different free port.
+        let picked = allocate_clash_api_port(&cfg, Some(busy_port), &[19098]).unwrap();
+        assert_ne!(picked, busy_port);
+        assert_ne!(picked, 19098);
+        assert_ne!(picked, cfg.mixed_port);
+        assert!(picked >= 1024);
+        assert!(TcpListener::bind(("127.0.0.1", picked)).is_ok());
+
+        // When cfg.mixed_port equals cfg.clash_api_port, it must also relocate automatically.
+        let mut cfg2 = XetunConfig::default();
+        cfg2.mixed_port = 19098;
+        cfg2.clash_api_port = 19098;
+        let picked2 = allocate_clash_api_port(&cfg2, Some(19098), &[]).unwrap();
+        assert_ne!(picked2, 19098);
+        assert!(picked2 >= 1024);
+
+        drop(blocker);
     }
 }

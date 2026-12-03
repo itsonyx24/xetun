@@ -2413,7 +2413,6 @@ function renderTargetsModalList() {
 function renderSettings() {
   const c = appState.config;
   $('set-mixed-port').value = c.mixed_port;
-  $('set-clash-port').value = c.clash_api_port;
   $('set-remote-dns').value = c.remote_dns;
   $('set-bypass-lan').checked = c.bypass_lan;
 }
@@ -3037,7 +3036,6 @@ function openMixedPortModal() {
   closeContextMenu();
   const cfg = appState?.config || {};
   $('mpm-mixed-port').value = cfg.mixed_port || 10808;
-  $('mpm-clash-port').value = cfg.clash_api_port || 19098;
   $('mpm-remote-dns').value = cfg.remote_dns || '1.1.1.1';
   $('mpm-bypass-lan').checked = Boolean(cfg.bypass_lan);
   $('mixed-port-modal').classList.remove('hidden');
@@ -3050,13 +3048,8 @@ $('footer-ports').onclick = openMixedPortModal;
 });
 $('mpm-save').onclick = async () => {
   const mixedPort = Number($('mpm-mixed-port').value);
-  const clashPort = Number($('mpm-clash-port').value);
   if (!mixedPort || mixedPort < 1024 || mixedPort > 65535) {
     showToast('Mixed Port must be between 1024 and 65535');
-    return;
-  }
-  if (!clashPort || clashPort < 1024 || clashPort > 65535) {
-    showToast('Clash API Port must be between 1024 and 65535');
     return;
   }
   try {
@@ -3064,7 +3057,6 @@ $('mpm-save').onclick = async () => {
       method: 'POST',
       body: {
         mixed_port: mixedPort,
-        clash_api_port: clashPort,
         remote_dns: $('mpm-remote-dns').value.trim() || '1.1.1.1',
         bypass_lan: $('mpm-bypass-lan').checked
       }
@@ -3561,7 +3553,6 @@ $('btn-save-settings').onclick = async () => {
     method: 'POST',
     body: {
       mixed_port: Number($('set-mixed-port').value) || 10808,
-      clash_api_port: Number($('set-clash-port').value) || 19098,
       remote_dns: $('set-remote-dns').value.trim() || '1.1.1.1',
       bypass_lan: $('set-bypass-lan').checked
     }

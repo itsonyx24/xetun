@@ -76,12 +76,16 @@ impl AppState {
             || (cfg.mode == OperatingMode::AutoSwitch && cfg.auto_switch_tun);
         let sb_needed = cfg.mode != OperatingMode::Direct;
 
-        let apply_res = if uses_tun && !check_tun_capability() {
-            Err("TUN permission is not authorized yet. Authorize once to use Tunnel / TUN mode."
-                .to_string())
+        let (apply_res, active_clash_port) = if uses_tun && !check_tun_capability() {
+            (
+                Err("TUN permission is not authorized yet. Authorize once to use Tunnel / TUN mode."
+                    .to_string()),
+                None,
+            )
         } else {
             let mut sb = self.singbox.lock().await;
-            sb.apply_config(&cfg)
+            let res = sb.apply_config(&cfg);
+            (res, sb.active_clash_port)
         };
 
         let last_err = match &apply_res {
@@ -89,15 +93,23 @@ impl AppState {
             Err(e) => Some(e.clone()),
         };
 
+        let mut final_cfg = cfg;
         if !sb_needed || apply_res.is_err() {
             *self.clash_port.write().await = None;
-            apply_system_proxy(false, cfg.mixed_port);
+            apply_system_proxy(false, final_cfg.mixed_port);
         } else {
-            *self.clash_port.write().await = Some(cfg.clash_api_port);
-            if cfg.mode == OperatingMode::AutoSwitch && !cfg.auto_switch_tun {
-                apply_system_proxy(true, cfg.mixed_port);
+            let resolved_clash = active_clash_port.unwrap_or(final_cfg.clash_api_port);
+            *self.clash_port.write().await = Some(resolved_clash);
+            if resolved_clash != final_cfg.clash_api_port {
+                final_cfg.clash_api_port = resolved_clash;
+                let mut w = self.config.write().await;
+                w.clash_api_port = resolved_clash;
+                let _ = save_config(&w);
+            }
+            if final_cfg.mode == OperatingMode::AutoSwitch && !final_cfg.auto_switch_tun {
+                apply_system_proxy(true, final_cfg.mixed_port);
             } else {
-                apply_system_proxy(false, cfg.mixed_port);
+                apply_system_proxy(false, final_cfg.mixed_port);
             }
         }
 
@@ -105,7 +117,7 @@ impl AppState {
         let lats = self.latencies.read().await.clone();
         if let Some(tray) = self.tray.lock().await.as_ref() {
             tray.update(TraySnapshot::from_runtime(
-                &cfg,
+                &final_cfg,
                 last_err.clone(),
                 tel,
                 &lats,
@@ -114,7 +126,7 @@ impl AppState {
 
         let _ = self.state_tx.send(json!({
             "type": "state_changed",
-            "config": cfg,
+            "config": final_cfg,
             "last_error": last_err
         }));
 
@@ -861,7 +873,8 @@ async fn api_set_profile_port(
                 )
                     .into_response();
             };
-            let already_bound_by_us = prev_enabled && prev_port == Some(port);
+            let already_bound_by_us = (prev_enabled && prev_port == Some(port))
+                || *state.clash_port.read().await == Some(port);
             if let Err(e) = validate_dedicated_port(&cfg, port, &id, !already_bound_by_us) {
                 return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
             }
@@ -915,7 +928,8 @@ async fn api_set_lb_port(
                 )
                     .into_response();
             };
-            let already_bound_by_us = prev_enabled && prev_port == Some(port);
+            let already_bound_by_us = (prev_enabled && prev_port == Some(port))
+                || *state.clash_port.read().await == Some(port);
             if let Err(e) = validate_dedicated_port(&cfg, port, &id, !already_bound_by_us) {
                 return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
             }
@@ -1884,7 +1898,8 @@ async fn api_apply_staged_update(State(state): State<AppState>) -> impl IntoResp
 #[derive(Deserialize)]
 struct SaveSettingsReq {
     mixed_port: u16,
-    clash_api_port: u16,
+    #[serde(default)]
+    clash_api_port: Option<u16>,
     bypass_lan: bool,
     remote_dns: String,
 }
@@ -1896,7 +1911,11 @@ async fn api_save_settings(
     {
         let mut cfg = state.config.write().await;
         cfg.mixed_port = body.mixed_port;
-        cfg.clash_api_port = body.clash_api_port;
+        if let Some(p) = body.clash_api_port {
+            if p >= 1024 {
+                cfg.clash_api_port = p;
+            }
+        }
         cfg.bypass_lan = body.bypass_lan;
         cfg.remote_dns = body.remote_dns;
         normalize_config(&mut cfg);

@@ -904,11 +904,6 @@ pub fn validate_dedicated_port(
             "Port {port} is reserved for Xetun's main Mixed Port."
         ));
     }
-    if port == cfg.clash_api_port {
-        return Err(format!(
-            "Port {port} is reserved for Xetun's Clash Telemetry API."
-        ));
-    }
     if let Some(other) = cfg
         .profiles
         .iter()

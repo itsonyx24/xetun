@@ -29,7 +29,7 @@ use config::{
 };
 use ring_log::{spawn_clash_collector, LiveTrafficTelemetry, RingLogStore};
 use server::{build_router, ensure_tun_authorized, refresh_subscription_by_id, AppState};
-use singbox::{ensure_singbox_binary, SingBoxProcess};
+use singbox::{allocate_clash_api_port, ensure_singbox_binary, SingBoxProcess};
 use sysproxy::apply_system_proxy;
 use tray_icon::{TrayAction, TrayController, TraySnapshot};
 use whitedns::ensure_masterdns_binary;
@@ -145,7 +145,10 @@ fn main() {
         cleanup_legacy_visible_runtime_files();
         let _ = ensure_singbox_binary();
         let _ = ensure_masterdns_binary();
-        let cfg = load_config();
+        let mut cfg = load_config();
+        if let Ok(port) = allocate_clash_api_port(&cfg, Some(cfg.clash_api_port), &[]) {
+            cfg.clash_api_port = port;
+        }
         let _ = save_config(&cfg);
         let token = uuid::Uuid::new_v4().to_string();
         let clash_port = Arc::new(RwLock::new(None));

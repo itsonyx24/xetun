@@ -13,7 +13,7 @@
       <div class="header-left">
         <button type="button" class="top-tile active" data-page="proxies">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/></svg>
-          <span>Proxies (<span id="cnt-proxies">0</span>)</span>
+          <span>Configs (<span id="cnt-proxies">0</span>)</span>
         </button>
 
         <button type="button" class="top-tile" data-page="autoswitch">
@@ -334,10 +334,6 @@
             <div class="field">
               <label>Mixed Port (HTTP + SOCKS5)</label>
               <input id="set-mixed-port" class="input mono" type="number" min="1024" max="65535">
-            </div>
-            <div class="field">
-              <label>Clash API Port (Local Telemetry)</label>
-              <input id="set-clash-port" class="input mono" type="number" min="1024" max="65535">
             </div>
             <div class="field">
               <label>Remote DNS Server</label>
@@ -864,10 +860,6 @@
           <div class="field">
             <label>Mixed Port (127.0.0.1 HTTP + SOCKS5)</label>
             <input id="mpm-mixed-port" class="input mono" type="number" min="1024" max="65535" placeholder="10808">
-          </div>
-          <div class="field">
-            <label>Clash API Port (Local Telemetry)</label>
-            <input id="mpm-clash-port" class="input mono" type="number" min="1024" max="65535" placeholder="19098">
           </div>
           <div class="field">
             <label>Remote DNS Server</label>
