@@ -4057,6 +4057,10 @@ async function triggerBackupExport() {
   }
 }
 $('btn-export-json').onclick = triggerBackupExport;
+$('btn-import-json').onclick = () => {
+  $('import-file').value = '';
+  $('import-file').click();
+};
 
 function loadImport(file) {
   if (!file) return;
@@ -4068,7 +4072,10 @@ function loadImport(file) {
   };
   r.readAsText(file);
 }
-$('import-file').onchange = (e) => loadImport(e.target.files?.[0]);
+$('import-file').onchange = (e) => {
+  loadImport(e.target.files?.[0]);
+  e.target.value = '';
+};
 $('import-drop').ondragover = (e) => e.preventDefault();
 $('import-drop').ondrop = (e) => {
   e.preventDefault();
@@ -4084,7 +4091,8 @@ async function commitImport(replace) {
     });
     pendingImportJson = null;
     $('import-actions').classList.add('hidden');
-    showToast(`Imported ${res.profiles_imported} proxies, ${res.rules_imported} rules (${res.format})`);
+    $('backup-modal').classList.add('hidden');
+    showToast(`Imported ${res.profiles_imported} configs, ${res.rules_imported} rules (${res.format})`);
     await refreshState();
   } catch (e) {
     showToast(e.message);

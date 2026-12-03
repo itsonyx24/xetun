@@ -888,17 +888,20 @@
         <button class="btn btn-ghost btn-table" id="bkm-close">✕</button>
       </div>
       <div class="modal-body">
-        <p class="muted" style="margin-top:0">Supports Xetun JSON backups, sing-box JSON, CrimsonProxy JSON, and SwitchyOmega <code>.bak</code> files.</p>
-        <button class="btn btn-primary" id="btn-export-json" style="margin-bottom:10px">Export JSON Backup</button>
+        <p class="muted" style="margin-top:0">Export your full Xetun setup or import from Xetun JSON backups, sing-box JSON, CrimsonProxy JSON, and SwitchyOmega <code>.bak</code> files.</p>
+        <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+          <button class="btn btn-primary" id="btn-export-json">💾 Export JSON Backup</button>
+          <button class="btn" id="btn-import-json">📥 Import Backup (.json / .bak)</button>
+        </div>
         <div class="muted mono hidden" id="export-status-msg" style="margin-bottom:10px; font-size:11.5px; word-break:break-all;"></div>
         <label class="dropzone" id="import-drop">
           <input type="file" id="import-file" accept=".json,.bak,application/json" hidden>
-          <span>Click or drop <strong>.json</strong> / <strong>.bak</strong> file here</span>
+          <span>Or drag &amp; drop a <strong>.json</strong> / <strong>.bak</strong> backup file here</span>
         </label>
         <div class="import-actions hidden" id="import-actions" style="margin-top:10px">
           <span id="import-file-name" class="mono"></span>
           <div style="display:flex; gap:8px; margin-top:8px">
-            <button class="btn" id="btn-imp-merge">Merge</button>
+            <button class="btn" id="btn-imp-merge">Merge with Current</button>
             <button class="btn btn-primary" id="btn-imp-replace">Replace All</button>
           </div>
         </div>
