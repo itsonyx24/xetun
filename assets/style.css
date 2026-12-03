@@ -1388,13 +1388,113 @@ body.col-resizing * {
 }
 .rule-row {
   display: grid;
-  grid-template-columns: auto auto 138px 1.2fr 220px 1fr auto;
+  grid-template-columns: auto auto 94px 1.15fr 264px 0.85fr auto;
   gap: 8px;
   align-items: center;
   padding: 6px 10px;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
+}
+.rule-target-cell {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.rule-target-cell .picker-trigger-btn {
+  flex: 1;
+  min-width: 0;
+}
+.rule-ping-btn {
+  flex-shrink: 0;
+  height: 26px;
+  min-width: 56px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.rule-ping-btn:hover {
+  border-color: var(--accent);
+  color: var(--text-main);
+}
+.rule-ping-btn.lat-fast { color: #22c55e; border-color: rgba(34, 197, 94, 0.35); }
+.rule-ping-btn.lat-good { color: #f59e0b; border-color: rgba(245, 158, 11, 0.35); }
+.rule-ping-btn.lat-bad  { color: var(--danger); border-color: rgba(239, 68, 68, 0.42); }
+
+/* Auto-Switch Active Configs Strip (Bulk Replace + Live Ping) */
+.as-used-panel {
+  margin: 4px 14px 4px;
+  padding: 9px 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+.as-used-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+.as-used-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+.as-used-cards {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.as-used-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  font-size: 12px;
+  max-width: 100%;
+}
+.as-used-card.as-used-bad {
+  border-color: rgba(239, 68, 68, 0.55);
+}
+.as-used-name {
+  font-weight: 600;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.as-used-cnt {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.as-used-cnt:hover {
+  border-color: var(--accent);
+  color: var(--text-main);
+}
+.as-used-replace-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  font-weight: 600;
 }
 .rule-row.disabled {
   opacity: 0.52;

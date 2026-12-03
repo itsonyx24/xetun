@@ -1948,8 +1948,10 @@ fn detect_and_pulse_outbound(
         return;
     };
 
-    if line.contains("inbound/mixed[probe-in]") {
-        if let Some(cid) = extract_singbox_conn_id(line) {
+    let clean = strip_ansi_codes(line);
+
+    if clean.contains("inbound/mixed[probe-in]") {
+        if let Some(cid) = extract_singbox_conn_id(&clean) {
             let mut q = probe_cids.lock().unwrap();
             if q.len() >= 256 {
                 q.pop_front();
@@ -1960,12 +1962,12 @@ fn detect_and_pulse_outbound(
     }
 
     // Matches `outbound/<type>[<tag>]: outbound ...` and `endpoint/wireguard[<tag>]: outbound ...`
-    let marker = line
+    let marker = clean
         .find("outbound/")
         .map(|p| p + 9)
-        .or_else(|| line.find("endpoint/").map(|p| p + 9));
+        .or_else(|| clean.find("endpoint/").map(|p| p + 9));
     if let Some(start_pos) = marker {
-        let rest = &line[start_pos..];
+        let rest = &clean[start_pos..];
         let Some(lb) = rest.find('[') else { return };
         let after_lb = &rest[lb + 1..];
         let Some(rb) = after_lb.find("]: ") else { return };
@@ -1978,7 +1980,7 @@ fn detect_and_pulse_outbound(
         {
             return;
         }
-        if let Some(cid) = extract_singbox_conn_id(line) {
+        if let Some(cid) = extract_singbox_conn_id(&clean) {
             let is_probe = probe_cids.lock().unwrap().iter().any(|x| x == &cid);
             if is_probe {
                 return;

@@ -187,7 +187,7 @@ fn main() {
         let clash_port = Arc::new(RwLock::new(None));
         let logs = Arc::new(RingLogStore::new());
         let latencies = Arc::new(RwLock::new(HashMap::new()));
-        let (state_tx, _) = broadcast::channel(256);
+        let (state_tx, _) = broadcast::channel(512);
         let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<TrayAction>();
 
         spawn_clash_collector(Arc::clone(&logs), Arc::clone(&clash_port));
@@ -257,17 +257,33 @@ fn main() {
             });
         }
 
-        // Event-driven live telemetry & active-config ring color updater (zero idle polling)
+        // Event-driven live telemetry & active-config ring color updater (resilient to burst lag!)
         let tray_state = state.clone();
         let mut tel_rx = state.logs.telemetry_tx.subscribe();
         tokio::spawn(async move {
-            while let Ok(tel) = tel_rx.recv().await {
-                tray_state.refresh_tray().await;
-                if tray_state.state_tx.receiver_count() > 0 {
-                    let _ = tray_state.state_tx.send(serde_json::json!({
-                        "type": "telemetry",
-                        "telemetry": tel
-                    }));
+            loop {
+                match tel_rx.recv().await {
+                    Ok(tel) => {
+                        tray_state.refresh_tray().await;
+                        if tray_state.state_tx.receiver_count() > 0 {
+                            let _ = tray_state.state_tx.send(serde_json::json!({
+                                "type": "telemetry",
+                                "telemetry": tel
+                            }));
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Never exit on traffic burst lag — grab latest snapshot and keep running!
+                        let tel = tray_state.logs.telemetry_snapshot().await;
+                        tray_state.refresh_tray().await;
+                        if tray_state.state_tx.receiver_count() > 0 {
+                            let _ = tray_state.state_tx.send(serde_json::json!({
+                                "type": "telemetry",
+                                "telemetry": tel
+                            }));
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });

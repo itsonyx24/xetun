@@ -70,8 +70,8 @@ pub struct RingLogStore {
 
 impl RingLogStore {
     pub fn new() -> Self {
-        let (tx, _) = broadcast::channel(256);
-        let (telemetry_tx, _) = broadcast::channel(64);
+        let (tx, _) = broadcast::channel(1024);
+        let (telemetry_tx, _) = broadcast::channel(512);
         Self {
             entries: RwLock::new(VecDeque::with_capacity(MAX_REQUEST_LOGS)),
             seen_ids: RwLock::new(VecDeque::with_capacity(4096)),

@@ -775,7 +775,7 @@ function renderAll() {
   $('cnt-proxies').textContent = String(config.profiles.length);
   $('cnt-rules').textContent = String(config.rules.length);
   $('cnt-logs').textContent = String(logs.length);
-  const appVer = appState.app_version || '2.2.0';
+  const appVer = appState.app_version || '2.2.1';
   const verStr = `v${appVer}`;
   document.title = `Xetun - ${appVer}`;
   if ($('about-version')) $('about-version').textContent = verStr;
@@ -2104,6 +2104,7 @@ async function testSingleProxy(id) {
   const targetId = $('test-target-select').value;
   latencyMap.set(id, { pending: true });
   renderCurrentProxiesView();
+  if (activePage === 'autoswitch') renderRules();
   try {
     const res = await api(`/api/profiles/${id}/test`, {
       method: 'POST',
@@ -2114,6 +2115,7 @@ async function testSingleProxy(id) {
     latencyMap.set(id, { ok: false, error: e.message });
   }
   renderCurrentProxiesView();
+  if (activePage === 'autoswitch') renderRules();
 }
 
 function suggestNextFreePort() {
@@ -2368,6 +2370,159 @@ function updateRuleBuilderHints() {
   }
 }
 
+function getTargetLatencyStatus(targetId) {
+  const cfg = appState?.config;
+  if (!cfg || !targetId || targetId === 'direct' || targetId === 'reject') return null;
+  const lb = (cfg.load_balancers || []).find((x) => x.id === targetId);
+  if (lb) {
+    let best = null;
+    let anyPending = false;
+    let anyTested = false;
+    for (const pid of lb.proxy_ids || []) {
+      const lat = latencyMap.get(pid);
+      if (!lat) continue;
+      anyTested = true;
+      if (lat.pending) anyPending = true;
+      if (lat.ok && (best === null || lat.delay_ms < best)) best = lat.delay_ms;
+    }
+    if (anyPending && best === null) return { text: '...', cls: 'lat-idle', failed: false };
+    if (best !== null) return { text: `${best} ms`, cls: best < 260 ? 'lat-fast' : 'lat-good', failed: false };
+    if (anyTested) return { text: 'Down', cls: 'lat-bad', failed: true };
+    return { text: 'Test', cls: 'lat-idle', failed: false };
+  }
+  const p = (cfg.profiles || []).find((x) => x.id === targetId);
+  if (!p) return { text: 'Missing', cls: 'lat-bad', failed: true };
+  const lat = latencyMap.get(p.id);
+  if (!lat) return { text: 'Test', cls: 'lat-idle', failed: false };
+  if (lat.pending) return { text: '...', cls: 'lat-idle', failed: false };
+  if (lat.ok) return { text: `${lat.delay_ms} ms`, cls: lat.delay_ms < 260 ? 'lat-fast' : 'lat-good', failed: false };
+  if (lat.blocked) return { text: 'Blocked', cls: 'lat-bad', failed: true, title: lat.error || 'Blocked' };
+  return { text: lat.error === 'Timeout' ? 'Timeout' : 'Fail', cls: 'lat-bad', failed: true, title: lat.error || 'Failed' };
+}
+
+async function testAutoSwitchTarget(targetId) {
+  const cfg = appState?.config;
+  if (!cfg || !targetId || targetId === 'direct' || targetId === 'reject') return;
+  const lb = (cfg.load_balancers || []).find((x) => x.id === targetId);
+  if (lb) {
+    await testLoadBalancerMembers(lb);
+    renderRules();
+  } else if ((cfg.profiles || []).some((p) => p.id === targetId)) {
+    await testSingleProxy(targetId);
+  }
+}
+
+async function bulkReplaceAutoSwitchTarget(oldTargetId, newTargetId) {
+  if (!oldTargetId || !newTargetId || oldTargetId === newTargetId) return;
+  const cfg = appState.config;
+  let replacedCount = 0;
+  const nextRules = cfg.rules.map((r) => {
+    if (r.target === oldTargetId) {
+      replacedCount++;
+      return { ...r, target: newTargetId };
+    }
+    return r;
+  });
+  let nextFallback = cfg.auto_fallback_target || 'direct';
+  const replacedFallback = nextFallback === oldTargetId;
+  if (replacedFallback) {
+    nextFallback = newTargetId;
+  }
+  const oldMeta = getTargetDisplayMeta(oldTargetId);
+  const newMeta = getTargetDisplayMeta(newTargetId);
+  await saveRules(nextRules, nextFallback);
+  const parts = [];
+  if (replacedCount > 0) parts.push(`${replacedCount} rule(s)`);
+  if (replacedFallback) parts.push('Fallback');
+  showToast(`✓ Replaced "${oldMeta.label}" → "${newMeta.label}" in ${parts.join(' + ')}`);
+}
+
+function collectUsedAutoSwitchTargets(config) {
+  const usageMap = new Map();
+  const ensureSlot = (tid) => {
+    if (!tid || tid === 'direct' || tid === 'reject') return null;
+    if (!usageMap.has(tid)) usageMap.set(tid, { id: tid, ruleCount: 0, isFallback: false });
+    return usageMap.get(tid);
+  };
+  for (const r of config.rules || []) {
+    const slot = ensureSlot(r.target);
+    if (slot) slot.ruleCount++;
+  }
+  const fbSlot = ensureSlot(config.auto_fallback_target);
+  if (fbSlot) fbSlot.isFallback = true;
+  return [...usageMap.values()].sort((a, b) => b.ruleCount - a.ruleCount);
+}
+
+function renderAutoSwitchUsedTargets(config) {
+  const panel = $('as-used-targets-panel');
+  const listEl = $('as-used-targets-list');
+  const cntEl = $('as-used-count');
+  if (!panel || !listEl) return;
+
+  const used = collectUsedAutoSwitchTargets(config);
+  if (used.length === 0) {
+    panel.classList.add('hidden');
+    return;
+  }
+  panel.classList.remove('hidden');
+  cntEl.textContent = String(used.length);
+  listEl.innerHTML = '';
+
+  for (const u of used) {
+    const meta = getTargetDisplayMeta(u.id);
+    const lat = getTargetLatencyStatus(u.id);
+    const card = document.createElement('div');
+    card.className = `as-used-card${lat?.failed ? ' as-used-bad' : ''}`;
+    card.style.borderLeft = `3px solid ${meta.color}`;
+
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    dot.style.background = meta.color;
+
+    const name = document.createElement('span');
+    name.className = 'as-used-name';
+    name.textContent = meta.label;
+    name.title = meta.label;
+
+    const cntBadge = document.createElement('button');
+    cntBadge.type = 'button';
+    cntBadge.className = 'as-used-cnt mono';
+    const parts = [];
+    if (u.ruleCount > 0) parts.push(`${u.ruleCount} ${u.ruleCount === 1 ? 'rule' : 'rules'}`);
+    if (u.isFallback) parts.push('Fallback');
+    cntBadge.textContent = parts.join(' + ');
+    cntBadge.title = `Click to filter rules using "${meta.label}"`;
+    cntBadge.onclick = () => {
+      const cur = $('rules-filter').value.trim();
+      const targetName = meta.label.replace(/^⚡\s*/, '').replace(/\s*\([^)]*\)$/, '').trim();
+      $('rules-filter').value = cur.toLowerCase() === targetName.toLowerCase() ? '' : targetName;
+      renderRules();
+    };
+
+    const pingBtn = document.createElement('button');
+    pingBtn.type = 'button';
+    pingBtn.className = `rule-ping-btn mono ${lat?.cls || 'lat-idle'}`;
+    pingBtn.textContent = lat?.text || 'Test';
+    pingBtn.title = lat?.title ? `${lat.title} (click to re-test)` : `Click to test "${meta.label}"`;
+    pingBtn.onclick = () => testAutoSwitchTarget(u.id);
+
+    const swapBtn = document.createElement('button');
+    swapBtn.type = 'button';
+    swapBtn.className = 'btn btn-table as-used-replace-btn';
+    swapBtn.textContent = '⇄ Replace';
+    swapBtn.title = `Replace "${meta.label}" in all ${parts.join(' + ')} with another config`;
+    swapBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      openTargetPicker(swapBtn, u.id, true, (pickedId) => {
+        bulkReplaceAutoSwitchTarget(u.id, pickedId);
+      });
+    };
+
+    card.append(dot, name, cntBadge, pingBtn, swapBtn);
+    listEl.appendChild(card);
+  }
+}
+
 function renderRules() {
   const { config } = appState;
   const lbs = config.load_balancers || [];
@@ -2385,6 +2540,7 @@ function renderRules() {
   }
   renderPickerTrigger($('nr-target-picker-btn'), $('nr-target-picker-label'), nrSelectedTarget);
   updateRuleBuilderHints();
+  renderAutoSwitchUsedTargets(config);
 
   const q = $('rules-filter').value.trim().toLowerCase();
   const listEl = $('rules-list');
@@ -2403,7 +2559,11 @@ function renderRules() {
 
   const rows = config.rules
     .map((r, i) => ({ r, i }))
-    .filter(({ r }) => !q || `${r.pattern} ${r.note} ${r.match_type}`.toLowerCase().includes(q));
+    .filter(({ r }) => {
+      if (!q) return true;
+      const tlabel = getTargetDisplayMeta(r.target).label;
+      return `${r.pattern} ${r.note} ${r.match_type} ${tlabel}`.toLowerCase().includes(q);
+    });
 
   if (rows.length === 0) {
     const empty = document.createElement('div');
@@ -2463,6 +2623,9 @@ function renderRules() {
       saveRules(next);
     };
 
+    const targetWrap = document.createElement('div');
+    targetWrap.className = 'rule-target-cell';
+
     const tbtn = document.createElement('button');
     tbtn.type = 'button';
     tbtn.className = 'picker-trigger-btn';
@@ -2482,6 +2645,21 @@ function renderRules() {
         saveRules(next);
       });
     };
+    targetWrap.appendChild(tbtn);
+
+    const tlat = getTargetLatencyStatus(r.target);
+    if (tlat) {
+      const tping = document.createElement('button');
+      tping.type = 'button';
+      tping.className = `rule-ping-btn mono ${tlat.cls}`;
+      tping.textContent = tlat.text;
+      tping.title = tlat.title ? `${tlat.title} (click to test)` : 'Click to test this config';
+      tping.onclick = (ev) => {
+        ev.stopPropagation();
+        testAutoSwitchTarget(r.target);
+      };
+      targetWrap.appendChild(tping);
+    }
 
     const note = document.createElement('input');
     note.className = 'input input-sm';
@@ -2501,7 +2679,7 @@ function renderRules() {
       saveRules(next);
     };
 
-    row.append(order, sw, tbadge, pat, tbtn, note, del);
+    row.append(order, sw, tbadge, pat, targetWrap, note, del);
     listEl.appendChild(row);
   }
 }
@@ -3970,6 +4148,49 @@ $('btn-add-rule').onclick = async () => {
   $('nr-note').value = '';
   showToast('Rule added');
   await refreshState();
+};
+
+$('btn-as-test-used').onclick = async () => {
+  const used = collectUsedAutoSwitchTargets(appState.config);
+  const uniquePids = new Set();
+  for (const u of used) {
+    const lb = (appState.config.load_balancers || []).find((x) => x.id === u.id);
+    if (lb) {
+      for (const pid of lb.proxy_ids || []) uniquePids.add(pid);
+    } else if ((appState.config.profiles || []).some((p) => p.id === u.id)) {
+      uniquePids.add(u.id);
+    }
+  }
+  const queue = [...uniquePids];
+  if (queue.length === 0) return;
+
+  const btn = $('btn-as-test-used');
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = `Testing ${queue.length}...`;
+  const targetId = $('test-target-select').value;
+  for (const id of queue) latencyMap.set(id, { pending: true });
+  renderRules();
+
+  const workers = Array.from({ length: Math.min(8, queue.length) }, async () => {
+    while (queue.length > 0) {
+      const id = queue.shift();
+      try {
+        const res = await api(`/api/profiles/${id}/test`, {
+          method: 'POST',
+          body: { target_id: targetId }
+        });
+        latencyMap.set(id, res);
+      } catch (e) {
+        latencyMap.set(id, { ok: false, error: e.message });
+      }
+      renderRules();
+      renderCurrentProxiesView();
+    }
+  });
+  await Promise.all(workers);
+  btn.disabled = false;
+  btn.textContent = orig;
 };
 
 $('fallback-picker-btn').onclick = (ev) => {

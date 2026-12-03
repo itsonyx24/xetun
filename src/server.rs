@@ -62,7 +62,12 @@ pub struct AppState {
 impl AppState {
     pub async fn refresh_tray(&self) {
         let cfg = self.config.read().await.clone();
-        let last_err = self.singbox.lock().await.last_error.clone();
+        // Never block tray updates while sing-box is mid-restart (`apply_config` holds the mutex)
+        let last_err = self
+            .singbox
+            .try_lock()
+            .ok()
+            .and_then(|sb| sb.last_error.clone());
         let tel = self.logs.telemetry_snapshot().await;
         let lats = self.latencies.read().await.clone();
         if let Some(tray) = self.tray.lock().await.as_ref() {
@@ -2280,15 +2285,33 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
 
     loop {
         tokio::select! {
-            Ok(entry) = log_rx.recv() => {
-                let msg = json!({ "type": "log", "entry": entry }).to_string();
-                if socket.send(Message::Text(msg)).await.is_err() {
-                    break;
+            res = log_rx.recv() => {
+                match res {
+                    Ok(entry) => {
+                        let msg = json!({ "type": "log", "entry": entry }).to_string();
+                        if socket.send(Message::Text(msg)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
-            Ok(st) = state_rx.recv() => {
-                if socket.send(Message::Text(st.to_string())).await.is_err() {
-                    break;
+            res = state_rx.recv() => {
+                match res {
+                    Ok(st) => {
+                        if socket.send(Message::Text(st.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let tel = state.logs.telemetry_snapshot().await;
+                        let msg = json!({ "type": "telemetry", "telemetry": tel }).to_string();
+                        if socket.send(Message::Text(msg)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
             msg = socket.next() => {
