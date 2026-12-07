@@ -269,8 +269,15 @@
         <div class="as-used-cards hidden" id="as-used-targets-list"></div>
       </div>
 
-      <div class="page-toolbar" style="border-bottom:none; padding-bottom:4px">
-        <input id="rules-filter" class="input search-input" type="text" placeholder="Filter rules by pattern, note, or config name...">
+      <div class="page-toolbar as-rules-toolbar" style="border-bottom:none; padding-bottom:4px">
+        <input id="rules-filter" class="input search-input as-rules-search" type="text" placeholder="Filter rules by pattern, note, or config name...">
+        <div class="as-priority-bar">
+          <span class="as-priority-label">Priority Mode:</span>
+          <div class="seg-control" id="as-priority-seg" role="group" aria-label="Auto-Switch Rule Priority Mode">
+            <button type="button" class="seg-btn active" id="btn-prio-domains-first" data-priority-mode="domains_first" title="Domains &amp; IPs share Priority 1 (evaluated first in your manual ↑↓ order), and Apps are evaluated after them in Priority 2.">Domains &amp; IPs First</button>
+            <button type="button" class="seg-btn" id="btn-prio-manual" data-priority-mode="manual" title="Strict top-to-bottom manual order across all rules. Move any App, Domain, or IP rule freely with ↑↓.">Manual Order</button>
+          </div>
+        </div>
       </div>
 
       <div class="table-scroll" style="padding: 6px 14px 14px;">

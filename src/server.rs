@@ -1657,6 +1657,7 @@ async fn api_test_profile(
 struct SaveRulesReq {
     rules: Vec<RoutingRule>,
     auto_fallback_target: Option<String>,
+    rule_priority_mode: Option<crate::config::RulePriorityMode>,
 }
 
 async fn api_save_rules(
@@ -1668,6 +1669,9 @@ async fn api_save_rules(
         cfg.rules = body.rules;
         if let Some(fb) = body.auto_fallback_target {
             cfg.auto_fallback_target = fb;
+        }
+        if let Some(pm) = body.rule_priority_mode {
+            cfg.rule_priority_mode = pm;
         }
         normalize_config(&mut cfg);
         if let Err(e) = save_config(&cfg) {

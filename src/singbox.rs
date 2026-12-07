@@ -1352,7 +1352,7 @@ pub fn generate_singbox_config_with_runtime(
     };
 
     let mut rule_targets_ordered: Vec<String> = Vec::new();
-    for r in &cfg.rules {
+    for r in cfg.effective_ordered_rules() {
         if r.enabled && valid_target(&r.target) && !rule_targets_ordered.contains(&r.target) {
             rule_targets_ordered.push(r.target.clone());
         }
@@ -1607,7 +1607,7 @@ pub fn generate_singbox_config_with_runtime(
                 }
             }
             OperatingMode::AutoSwitch => {
-                for r in &cfg.rules {
+                for r in cfg.effective_ordered_rules() {
                     if !r.enabled {
                         continue;
                     }

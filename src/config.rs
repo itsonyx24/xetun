@@ -100,6 +100,20 @@ pub enum RuleMatchType {
     Port,
 }
 
+impl RuleMatchType {
+    pub fn is_app_rule(&self) -> bool {
+        matches!(self, RuleMatchType::ProcessName | RuleMatchType::ProcessPath)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RulePriorityMode {
+    #[default]
+    DomainsFirst,
+    Manual,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProxyProfile {
@@ -430,6 +444,8 @@ pub struct XetunConfig {
     pub auto_switch_tun: bool,
     pub active_proxy_id: String,
     pub auto_fallback_target: String,
+    #[serde(default)]
+    pub rule_priority_mode: RulePriorityMode,
     // Named Load Balancer Groups
     pub load_balancers: Vec<LoadBalanceGroup>,
     // Legacy single-LB fields (auto-migrated if present)
@@ -472,6 +488,7 @@ impl Default for XetunConfig {
             auto_switch_tun: false,
             active_proxy_id: String::new(),
             auto_fallback_target: "direct".to_string(),
+            rule_priority_mode: RulePriorityMode::DomainsFirst,
             load_balancers: Vec::new(),
             load_balance_enabled: false,
             load_balance_ids: Vec::new(),
@@ -559,6 +576,26 @@ impl XetunConfig {
             .cloned()
             .or_else(|| self.test_targets.first().cloned())
             .unwrap_or_else(|| default_test_targets().into_iter().next().unwrap())
+    }
+
+    /// Returns Auto-Switch routing rules in their effective evaluation order:
+    /// - `RulePriorityMode::DomainsFirst`: all Domain, IP, and Port rules together in tier 1
+    ///   (preserving their relative manual order), followed by all App rules in tier 2
+    ///   (preserving their relative manual order).
+    /// - `RulePriorityMode::Manual`: exact `self.rules` top-to-bottom manual order.
+    pub fn effective_ordered_rules(&self) -> Vec<&RoutingRule> {
+        match self.rule_priority_mode {
+            RulePriorityMode::Manual => self.rules.iter().collect(),
+            RulePriorityMode::DomainsFirst => {
+                let mut ordered: Vec<&RoutingRule> = self
+                    .rules
+                    .iter()
+                    .filter(|r| !r.match_type.is_app_rule())
+                    .collect();
+                ordered.extend(self.rules.iter().filter(|r| r.match_type.is_app_rule()));
+                ordered
+            }
+        }
     }
 }
 
@@ -2034,5 +2071,88 @@ mod tests {
         cfg.rules[2].target = "new_random_2".into();
         normalize_config(&mut cfg);
         assert!(cfg.missing_target_names.is_empty());
+    }
+
+    #[test]
+    fn rule_priority_mode_domains_first_vs_manual_orders_singbox_rules_and_dns() {
+        let mut p1 = ProxyProfile::default();
+        p1.id = "px_1".into();
+        p1.name = "Proxy 1".into();
+        p1.server = "198.51.100.1".into();
+        p1.port = 1080;
+
+        let mut p2 = ProxyProfile::default();
+        p2.id = "px_2".into();
+        p2.name = "Proxy 2".into();
+        p2.server = "198.51.100.2".into();
+        p2.port = 1080;
+
+        let mut cfg = XetunConfig::default();
+        cfg.mode = OperatingMode::AutoSwitch;
+        cfg.auto_switch_tun = true;
+        cfg.profiles = vec![p1, p2];
+        cfg.rules = vec![
+            RoutingRule {
+                id: "r_app_ff".into(),
+                enabled: true,
+                match_type: RuleMatchType::ProcessName,
+                pattern: "firefox".into(),
+                target: "px_1".into(),
+                note: String::new(),
+            },
+            RoutingRule {
+                id: "r_ip".into(),
+                enabled: true,
+                match_type: RuleMatchType::IpCidr,
+                pattern: "93.184.216.34".into(),
+                target: "px_2".into(),
+                note: String::new(),
+            },
+            RoutingRule {
+                id: "r_app_tg".into(),
+                enabled: true,
+                match_type: RuleMatchType::ProcessName,
+                pattern: "telegram".into(),
+                target: "px_1".into(),
+                note: String::new(),
+            },
+            RoutingRule {
+                id: "r_dom".into(),
+                enabled: true,
+                match_type: RuleMatchType::DomainSuffix,
+                pattern: "openai.com*".into(),
+                target: "px_2".into(),
+                note: String::new(),
+            },
+        ];
+        normalize_config(&mut cfg);
+
+        // 1. Default mode is DomainsFirst: IP & Domain stay in their manual relative order above all Apps!
+        assert_eq!(cfg.rule_priority_mode, RulePriorityMode::DomainsFirst);
+        let eff_ids: Vec<&str> = cfg
+            .effective_ordered_rules()
+            .into_iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(eff_ids, vec!["r_ip", "r_dom", "r_app_ff", "r_app_tg"]);
+
+        let sb_dom_first = crate::singbox::generate_singbox_config(&cfg)
+            .expect("sing-box config in domains_first mode")
+            .to_string();
+        let pos_dom_route = sb_dom_first.find("openai.com").expect("openai.com in config");
+        let pos_ff_route = sb_dom_first.find("firefox").expect("firefox in config");
+        assert!(
+            pos_dom_route < pos_ff_route,
+            "In DomainsFirst mode, domain/IP rules must precede app rules in DNS and Route"
+        );
+
+        // 2. Switching to Manual mode preserves the exact stored array order (firefox first)!
+        cfg.rule_priority_mode = RulePriorityMode::Manual;
+        let manual_ids: Vec<&str> = cfg
+            .effective_ordered_rules()
+            .into_iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(manual_ids, vec!["r_app_ff", "r_ip", "r_app_tg", "r_dom"]);
     }
 }

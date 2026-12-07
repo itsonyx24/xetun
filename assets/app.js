@@ -2615,8 +2615,18 @@ function renderAutoSwitchUsedTargets(config) {
   }
 }
 
+function isAppRuleMatchType(matchType) {
+  return matchType === 'process_name' || matchType === 'process_path';
+}
+
 function renderRules() {
   const { config } = appState;
+  const priorityMode = config.rule_priority_mode === 'manual' ? 'manual' : 'domains_first';
+  const btnDomFirst = $('btn-prio-domains-first');
+  const btnManual = $('btn-prio-manual');
+  if (btnDomFirst) btnDomFirst.classList.toggle('active', priorityMode === 'domains_first');
+  if (btnManual) btnManual.classList.toggle('active', priorityMode === 'manual');
+
   const lbs = config.load_balancers || [];
   const validLbs = lbs.filter((lb) => lb.enabled && (lb.proxy_ids || []).length > 0);
   const validTargets = new Set([
@@ -2650,15 +2660,15 @@ function renderRules() {
     port: 'Port'
   };
 
-  const rows = config.rules
-    .map((r, i) => ({ r, i }))
-    .filter(({ r }) => {
-      if (!q) return true;
-      const tlabel = getTargetDisplayMeta(r.target).label;
-      return `${r.pattern} ${r.note} ${r.match_type} ${tlabel}`.toLowerCase().includes(q);
-    });
+  const matchesFilter = (r) => {
+    if (!q) return true;
+    const tlabel = getTargetDisplayMeta(r.target).label;
+    return `${r.pattern} ${r.note} ${r.match_type} ${tlabel}`.toLowerCase().includes(q);
+  };
 
-  if (rows.length === 0) {
+  const allIndexed = config.rules.map((r, i) => ({ r, i }));
+
+  if (allIndexed.length === 0) {
     const empty = document.createElement('div');
     empty.style.cssText = 'text-align:center; padding:28px; color:var(--text-muted);';
     empty.textContent = 'No Auto-Switch rules yet. Add rules above (unmatched traffic uses Fallback).';
@@ -2666,7 +2676,7 @@ function renderRules() {
     return;
   }
 
-  for (const { r, i } of rows) {
+  const buildRuleRowEl = (r, i, groupIndices, posInGroup) => {
     const rowBroken = isAutoSwitchTargetBroken(config, r.target).broken;
     const row = document.createElement('div');
     row.className = `rule-row${r.enabled ? '' : ' disabled'}${rowBroken ? ' rule-row-missing' : ''}`;
@@ -2676,14 +2686,16 @@ function renderRules() {
     const up = document.createElement('button');
     up.className = 'icon-btn';
     up.textContent = '↑';
-    up.disabled = i === 0;
-    up.onclick = () => moveRule(i, -1);
+    up.disabled = posInGroup <= 0;
+    up.title = priorityMode === 'domains_first' ? 'Move up within this priority level' : 'Move rule up';
+    up.onclick = () => moveRuleWithinGroup(groupIndices, posInGroup, -1);
 
     const dn = document.createElement('button');
     dn.className = 'icon-btn';
     dn.textContent = '↓';
-    dn.disabled = i === config.rules.length - 1;
-    dn.onclick = () => moveRule(i, 1);
+    dn.disabled = posInGroup >= groupIndices.length - 1;
+    dn.title = priorityMode === 'domains_first' ? 'Move down within this priority level' : 'Move rule down';
+    dn.onclick = () => moveRuleWithinGroup(groupIndices, posInGroup, 1);
     order.append(up, dn);
 
     const sw = document.createElement('label');
@@ -2780,26 +2792,118 @@ function renderRules() {
     };
 
     row.append(order, sw, tbadge, pat, targetWrap, note, del);
-    listEl.appendChild(row);
+    return row;
+  };
+
+  if (priorityMode === 'manual') {
+    const manualGroupIndices = allIndexed.map((x) => x.i);
+    const visible = allIndexed
+      .map((item, pos) => ({ ...item, pos }))
+      .filter(({ r }) => matchesFilter(r));
+
+    if (visible.length === 0) {
+      const empty = document.createElement('div');
+      empty.style.cssText = 'text-align:center; padding:28px; color:var(--text-muted);';
+      empty.textContent = 'No rules match your search filter.';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (const { r, i, pos } of visible) {
+      listEl.appendChild(buildRuleRowEl(r, i, manualGroupIndices, pos));
+    }
+    return;
+  }
+
+  // Priority Mode: "domains_first" — Tier 1: Domains & IPs together, Tier 2: Apps
+  const tier1All = allIndexed.filter(({ r }) => !isAppRuleMatchType(r.match_type));
+  const tier2All = allIndexed.filter(({ r }) => isAppRuleMatchType(r.match_type));
+  const tier1Indices = tier1All.map((x) => x.i);
+  const tier2Indices = tier2All.map((x) => x.i);
+
+  const tier1Visible = tier1All
+    .map((item, pos) => ({ ...item, pos }))
+    .filter(({ r }) => matchesFilter(r));
+  const tier2Visible = tier2All
+    .map((item, pos) => ({ ...item, pos }))
+    .filter(({ r }) => matchesFilter(r));
+
+  if (tier1Visible.length === 0 && tier2Visible.length === 0) {
+    const empty = document.createElement('div');
+    empty.style.cssText = 'text-align:center; padding:28px; color:var(--text-muted);';
+    empty.textContent = 'No rules match your search filter.';
+    listEl.appendChild(empty);
+    return;
+  }
+
+  const appendTierHeader = (badgeText, isSecondary, titleText, totalCount, hintText) => {
+    const hdr = document.createElement('div');
+    hdr.className = 'as-tier-header';
+    const left = document.createElement('div');
+    left.className = 'as-tier-left';
+
+    const badge = document.createElement('span');
+    badge.className = `as-tier-badge${isSecondary ? ' as-tier-secondary' : ''}`;
+    badge.textContent = badgeText;
+
+    const strong = document.createElement('strong');
+    strong.textContent = `${titleText} (${totalCount})`;
+
+    const hint = document.createElement('span');
+    hint.className = 'muted-inline';
+    hint.textContent = hintText;
+
+    left.append(badge, strong, hint);
+    hdr.appendChild(left);
+    listEl.appendChild(hdr);
+  };
+
+  if (tier1Visible.length > 0) {
+    appendTierHeader(
+      'Priority 1',
+      false,
+      'Domains & IPs',
+      tier1All.length,
+      'Matched first · use ↑↓ to order among Domains & IPs'
+    );
+    for (const { r, i, pos } of tier1Visible) {
+      listEl.appendChild(buildRuleRowEl(r, i, tier1Indices, pos));
+    }
+  }
+
+  if (tier2Visible.length > 0) {
+    appendTierHeader(
+      'Priority 2',
+      true,
+      'Apps',
+      tier2All.length,
+      'Matched after Domains & IPs · use ↑↓ to order among Apps'
+    );
+    for (const { r, i, pos } of tier2Visible) {
+      listEl.appendChild(buildRuleRowEl(r, i, tier2Indices, pos));
+    }
   }
 }
 
-async function saveRules(rules, fallback) {
+async function saveRules(rules, fallback, priorityMode) {
   await api('/api/rules', {
     method: 'POST',
     body: {
       rules,
-      auto_fallback_target: fallback ?? appState.config.auto_fallback_target
+      auto_fallback_target: fallback ?? appState.config.auto_fallback_target,
+      rule_priority_mode: priorityMode ?? appState.config.rule_priority_mode ?? 'domains_first'
     }
   });
   await refreshState();
 }
 
-function moveRule(i, delta) {
+function moveRuleWithinGroup(groupIndices, posInGroup, delta) {
+  const targetPos = posInGroup + delta;
+  if (targetPos < 0 || targetPos >= groupIndices.length) return;
+  const idxA = groupIndices[posInGroup];
+  const idxB = groupIndices[targetPos];
   const next = [...appState.config.rules];
-  const t = i + delta;
-  if (t < 0 || t >= next.length) return;
-  [next[i], next[t]] = [next[t], next[i]];
+  [next[idxA], next[idxB]] = [next[idxB], next[idxA]];
   saveRules(next);
 }
 
@@ -4330,6 +4434,23 @@ $('btn-toggle-used-targets').onclick = (ev) => {
   if (ev.target.closest('#btn-as-test-used')) return;
   setUsedTargetsExpanded(!usedTargetsExpanded);
 };
+
+async function setAutoSwitchPriorityMode(mode) {
+  const current = appState?.config?.rule_priority_mode === 'manual' ? 'manual' : 'domains_first';
+  if (current === mode) return;
+  await saveRules(
+    appState.config.rules,
+    appState.config.auto_fallback_target,
+    mode
+  );
+  showToast(
+    mode === 'domains_first'
+      ? 'Priority Mode: Domains & IPs First (evaluated before Apps)'
+      : 'Priority Mode: Manual Order (strict top-to-bottom list order)'
+  );
+}
+$('btn-prio-domains-first').onclick = () => setAutoSwitchPriorityMode('domains_first');
+$('btn-prio-manual').onclick = () => setAutoSwitchPriorityMode('manual');
 $('btn-toggle-used-targets').onkeydown = (ev) => {
   if (ev.key === 'Enter' || ev.key === ' ') {
     ev.preventDefault();
