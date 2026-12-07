@@ -1,6 +1,6 @@
 [package]
 name = "xetun"
-version = "2.2.2"
+version = "2.3.0"
 edition = "2021"
 description = "Lightweight system-wide proxy & multi-protocol router for Linux and Windows powered by Rust and sing-box"
 

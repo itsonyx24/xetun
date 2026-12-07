@@ -90,51 +90,55 @@ fn apply_system_proxy_linux(enable: bool, port: u16) {
     let port_str = port.to_string();
 
     // KDE Plasma 6 / 5 (`kwriteconfig6` or `kwriteconfig5`)
+    // Note: KDE's native kioslaverc format uses `<scheme>://<host> <port>` (space-separated port),
+    // which is parsed by both KIO/Qt apps and Chromium/Electron's KDE proxy resolver.
     for kw in ["kwriteconfig6", "kwriteconfig5"] {
         if has_binary(kw) {
             if enable {
-                let proxy_url = format!("http://{host}:{port_str}");
-                let socks_url = format!("socks://{host}:{port_str}");
+                let proxy_val = format!("http://{host} {port_str}");
+                let socks_val = format!("socks://{host} {port_str}");
                 let _ = Command::new(kw)
                     .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"])
                     .output();
                 let _ = Command::new(kw)
-                    .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &proxy_url])
+                    .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ReversedException", "false"])
                     .output();
                 let _ = Command::new(kw)
-                    .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &proxy_url])
+                    .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &proxy_val])
                     .output();
                 let _ = Command::new(kw)
-                    .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", &socks_url])
+                    .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &proxy_val])
                     .output();
                 let _ = Command::new(kw)
-                    .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "NoProxyFor", "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"])
+                    .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ftpProxy", &proxy_val])
+                    .output();
+                let _ = Command::new(kw)
+                    .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", &socks_val])
+                    .output();
+                let _ = Command::new(kw)
+                    .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "NoProxyFor", "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.local"])
                     .output();
             } else {
                 let _ = Command::new(kw)
                     .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"])
                     .output();
             }
-            // Notify running KIO / KDE apps of proxy reload
-            for qdbus in ["qdbus6", "qdbus", "dbus-send"] {
-                if has_binary(qdbus) {
-                    if qdbus == "dbus-send" {
-                        let _ = Command::new("dbus-send")
-                            .args(["--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"])
-                            .output();
-                    } else {
-                        let _ = Command::new(qdbus)
-                            .args(["org.kde.klauncher5", "/KIO/Scheduler", "reparseSlaveConfiguration", ""])
-                            .output();
-                    }
-                    break;
-                }
+            // Broadcast D-Bus signal so running Plasma 5 & Plasma 6 apps/browsers reload immediately
+            if has_binary("dbus-send") {
+                let _ = Command::new("dbus-send")
+                    .args([
+                        "--type=signal",
+                        "/KIO/Scheduler",
+                        "org.kde.KIO.Scheduler.reparseSlaveConfiguration",
+                        "string:",
+                    ])
+                    .output();
             }
             break;
         }
     }
 
-    // GNOME fallback (`gsettings`)
+    // GNOME / GTK / GIO (`gsettings` — also read by Firefox & Chromium on many desktops)
     if has_binary("gsettings") {
         if enable {
             let _ = Command::new("gsettings")
@@ -142,6 +146,14 @@ fn apply_system_proxy_linux(enable: bool, port: u16) {
                 .output();
             let _ = Command::new("gsettings")
                 .args(["set", "org.gnome.system.proxy", "use-same-proxy", "false"])
+                .output();
+            let _ = Command::new("gsettings")
+                .args([
+                    "set",
+                    "org.gnome.system.proxy",
+                    "ignore-hosts",
+                    "['localhost', '127.0.0.0/8', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']",
+                ])
                 .output();
             let _ = Command::new("gsettings")
                 .args(["set", "org.gnome.system.proxy.http", "enabled", "true"])

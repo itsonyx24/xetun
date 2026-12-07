@@ -296,6 +296,7 @@ html, body {
 }
 
 .top-tile {
+  position: relative;
   display: inline-flex;
   flex-direction: column;
   align-items: center;
@@ -326,6 +327,33 @@ html, body {
   background: var(--bg-surface);
   border-color: var(--accent);
   box-shadow: inset 0 -2px 0 var(--accent);
+}
+.top-tile.has-alert {
+  border-color: rgba(239, 68, 68, 0.72);
+}
+.top-tile.has-alert.active {
+  border-color: var(--accent);
+}
+.nav-alert-badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 99px;
+  background: #ef4444;
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 6px rgba(239, 68, 68, 0.45);
+  border: 1.5px solid var(--bg-app);
+  pointer-events: none;
+  z-index: 2;
 }
 
 /* Throne-style Square Frame Holding the Live Multi-Color Ring */
@@ -1483,6 +1511,29 @@ body.col-resizing * {
   border-radius: var(--radius-md);
   overflow: hidden;
 }
+.as-used-panel.has-issues {
+  border-color: rgba(239, 68, 68, 0.65);
+  box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.14);
+}
+.as-section-alert-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 99px;
+  background: #ef4444;
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  box-shadow: 0 1px 4px rgba(239, 68, 68, 0.4);
+}
+#as-used-subtitle.has-issues {
+  color: var(--danger);
+  font-weight: 600;
+}
 .as-collapse-bar {
   width: 100%;
   display: flex;
@@ -1546,6 +1597,18 @@ body.col-resizing * {
 }
 .as-used-card.as-used-bad {
   border-color: rgba(239, 68, 68, 0.55);
+}
+.as-used-card.as-used-missing {
+  border-color: rgba(239, 68, 68, 0.85);
+  background: rgba(239, 68, 68, 0.08);
+}
+.as-used-card.as-used-missing .as-used-replace-btn {
+  border-color: rgba(239, 68, 68, 0.65);
+  color: var(--danger);
+}
+.rule-row.rule-row-missing {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.05);
 }
 .as-used-name {
   font-weight: 600;

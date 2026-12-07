@@ -20,9 +20,10 @@ use tokio::sync::{broadcast, Mutex, RwLock};
 
 use crate::config::{
     daemon_info_path, detect_os_prefers_dark, generate_smart_lb_name, infer_lb_group_id,
-    next_available_color_with_lbs, normalize_config, save_config, validate_dedicated_port,
-    validate_unique_entity_color, CustomGroup, CustomTheme, LoadBalanceGroup, OperatingMode,
-    ProxyProfile, RoutingRule, Subscription, TestTarget, XetunConfig,
+    next_available_color_with_lbs, normalize_config, reconcile_subscription_nodes, save_config,
+    snapshot_referenced_target_names, validate_dedicated_port, validate_unique_entity_color,
+    CustomGroup, CustomTheme, LoadBalanceGroup, OperatingMode, ProxyProfile, RoutingRule,
+    Subscription, TestTarget, XetunConfig,
 };
 use crate::desktop_shortcut::{create_desktop_shortcut, desktop_shortcut_exists};
 use crate::ring_log::{discover_linux_apps, RingLogStore};
@@ -546,6 +547,7 @@ async fn api_delete_group(
 
     {
         let mut cfg = state.config.write().await;
+        snapshot_referenced_target_names(&mut cfg);
         cfg.subscriptions.retain(|s| s.id != id);
         cfg.custom_groups.retain(|g| g.id != id);
         cfg.profiles.retain(|p| {
@@ -736,6 +738,7 @@ async fn api_delete_load_balancer(
             )
                 .into_response();
         }
+        snapshot_referenced_target_names(&mut cfg);
         cfg.load_balancers.retain(|lb| lb.id != id);
         normalize_config(&mut cfg);
         let _ = save_config(&cfg);
@@ -806,11 +809,49 @@ async fn api_upsert_profile(
                     profile.local_port = slot.local_port;
                     profile.local_port_enabled = slot.local_port_enabled;
                 }
+                // Preserve protocol fields not exposed directly in the UI edit modal
+                if profile.alter_id == 0 && slot.alter_id > 0 {
+                    profile.alter_id = slot.alter_id;
+                }
+                if (profile.vmess_cipher.is_empty() || profile.vmess_cipher == "auto")
+                    && !slot.vmess_cipher.is_empty()
+                    && slot.vmess_cipher != "auto"
+                {
+                    profile.vmess_cipher = slot.vmess_cipher.clone();
+                }
+                if !profile.zero_rtt && slot.zero_rtt {
+                    profile.zero_rtt = slot.zero_rtt;
+                }
+                if profile.ss_plugin.is_empty() && !slot.ss_plugin.is_empty() {
+                    profile.ss_plugin = slot.ss_plugin.clone();
+                    profile.ss_plugin_opts = slot.ss_plugin_opts.clone();
+                }
+                if profile.hy2_ports.is_empty() && !slot.hy2_ports.is_empty() {
+                    profile.hy2_ports = slot.hy2_ports.clone();
+                }
+                if profile.notes.is_empty() && !slot.notes.is_empty() {
+                    profile.notes = slot.notes.clone();
+                }
+                if profile.transport == "ws" {
+                    let (clean_p, ed) =
+                        crate::uri_parser::split_ws_path_early_data(&profile.ws_path);
+                    profile.ws_path = clean_p;
+                    if ed > 0 {
+                        profile.ws_early_data = ed;
+                    }
+                }
                 *slot = profile.clone();
             }
         } else {
             if profile.id.trim().is_empty() {
                 profile.id = format!("px_{}", &uuid::Uuid::new_v4().to_string()[..8]);
+            }
+            if profile.transport == "ws" {
+                let (clean_p, ed) = crate::uri_parser::split_ws_path_early_data(&profile.ws_path);
+                profile.ws_path = clean_p;
+                if ed > 0 {
+                    profile.ws_early_data = ed;
+                }
             }
             cfg.profiles.push(profile.clone());
         }
@@ -1056,9 +1097,11 @@ pub async fn refresh_subscription_by_id(state: &AppState, sub_id: &str) -> Resul
         return Err("Subscription not found".to_string());
     };
 
+    let ua = format!("Xetun/{APP_VERSION} (sing-box)");
     let direct_client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(14))
-        .user_agent("Xetun/2.1 (sing-box)")
+        .user_agent(&ua)
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
@@ -1071,8 +1114,9 @@ pub async fn refresh_subscription_by_id(state: &AppState, sub_id: &str) -> Resul
         if let Some(pport) = current_local_proxy_port(state).await {
             if let Ok(px) = reqwest::Proxy::all(format!("http://127.0.0.1:{pport}")) {
                 if let Ok(px_client) = reqwest::Client::builder()
+                    .no_proxy()
                     .timeout(std::time::Duration::from_secs(16))
-                    .user_agent("Xetun/2.1 (sing-box)")
+                    .user_agent(&ua)
                     .proxy(px)
                     .build()
                 {
@@ -1132,8 +1176,9 @@ pub async fn refresh_subscription_by_id(state: &AppState, sub_id: &str) -> Resul
 
     let mut new_nodes = parse_subscription_body(&body_text, &other_profiles, sub_id)?;
 
-    {
+    let removed_old_ids: Vec<String> = {
         let mut cfg = state.config.write().await;
+        snapshot_referenced_target_names(&mut cfg);
         let old_sub_nodes: Vec<ProxyProfile> = cfg
             .profiles
             .iter()
@@ -1141,17 +1186,15 @@ pub async fn refresh_subscription_by_id(state: &AppState, sub_id: &str) -> Resul
             .cloned()
             .collect();
 
-        for node in &mut new_nodes {
-            if let Some(prev) = old_sub_nodes
-                .iter()
-                .find(|o| o.name == node.name && o.server == node.server && o.port == node.port)
-            {
-                node.id = prev.id.clone();
-                node.color = prev.color.clone();
-                node.local_port_enabled = prev.local_port_enabled;
-                node.local_port = prev.local_port;
-            }
-        }
+        reconcile_subscription_nodes(&old_sub_nodes, &mut new_nodes);
+
+        let surviving_ids: std::collections::HashSet<&str> =
+            new_nodes.iter().map(|n| n.id.as_str()).collect();
+        let stale_ids: Vec<String> = old_sub_nodes
+            .iter()
+            .filter(|o| !surviving_ids.contains(o.id.as_str()))
+            .map(|o| o.id.clone())
+            .collect();
 
         let mut merged = other_profiles;
         merged.extend(new_nodes.clone());
@@ -1169,6 +1212,14 @@ pub async fn refresh_subscription_by_id(state: &AppState, sub_id: &str) -> Resul
         }
         normalize_config(&mut cfg);
         let _ = save_config(&cfg);
+        stale_ids
+    };
+
+    if !removed_old_ids.is_empty() {
+        let mut lats = state.latencies.write().await;
+        for sid in removed_old_ids {
+            lats.remove(&sid);
+        }
     }
 
     let _ = state.apply_runtime().await;
@@ -1270,6 +1321,7 @@ async fn api_delete_subscription(
 ) -> impl IntoResponse {
     {
         let mut cfg = state.config.write().await;
+        snapshot_referenced_target_names(&mut cfg);
         cfg.subscriptions.retain(|s| s.id != id);
         cfg.profiles.retain(|p| p.subscription_id.as_deref() != Some(&id));
         normalize_config(&mut cfg);
@@ -1286,6 +1338,7 @@ async fn api_delete_profile(
 ) -> impl IntoResponse {
     {
         let mut cfg = state.config.write().await;
+        snapshot_referenced_target_names(&mut cfg);
         cfg.profiles.retain(|p| p.id != id);
         normalize_config(&mut cfg);
         let _ = save_config(&cfg);
@@ -1342,7 +1395,7 @@ async fn api_test_profile(
         (cfg.clone(), prof)
     };
 
-    let Some(profile) = profile_opt else {
+    let Some(_profile) = profile_opt else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": "Profile not found" })),
@@ -1370,7 +1423,7 @@ async fn api_test_profile(
     } else {
         raw_test_url.clone()
     };
-    let timeout_ms = chosen_target.timeout_ms.clamp(1500, 20000);
+    let timeout_ms = chosen_target.timeout_ms.clamp(2000, 20000);
 
     // Ensure sing-box probe listener & Clash API are running
     let probe_ports_res = {
@@ -1378,206 +1431,225 @@ async fn api_test_profile(
         sb.ensure_probe_running(&cfg_snap)
     };
 
-    if let Ok((_cp, Some(pport))) = probe_ports_res {
-        if let Ok(px) = reqwest::Proxy::all(format!("http://127.0.0.1:{pport}")) {
-            let px_authed = px.basic_auth(&id, "xetun-probe");
-            let total_timeout_ms = if is_gemini || is_chatgpt {
-                timeout_ms.max(10000)
-            } else {
-                timeout_ms
-            };
-            if let Ok(client) = reqwest::Client::builder()
-                .proxy(px_authed)
-                .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-                .connect_timeout(std::time::Duration::from_millis(timeout_ms))
-                .timeout(std::time::Duration::from_millis(total_timeout_ms))
-                .build()
-            {
-                let start = std::time::Instant::now();
-                let mut req_builder = client
-                    .get(&effective_url)
-                    .header("Accept-Language", "en-US,en;q=0.9");
-                if is_gemini || is_chatgpt {
-                    // Request gzip so Gemini's ~940 KB HTML shrinks to ~145 KB (fast & reliable)
-                    req_builder = req_builder.header("Accept-Encoding", "gzip");
-                }
-                if is_gemini {
-                    // Bypass EU GDPR cookie consent interstitial so European proxies load the real Gemini app
-                    req_builder = req_builder.header(
-                        "Cookie",
-                        "SOCS=CAISNQgDEitib3FfaWRlbnRpdHlmcm9udGVuZHVpc2VydmVyXzIwMjMwODI5LjA3X3AxGgJlbiACGgYIgJnPpwY",
-                    );
-                }
-                match req_builder.send().await {
-                    Ok(resp) => {
-                        // Measure true HTTP response TTFB latency before reading body
-                        let delay = start.elapsed().as_millis().max(1) as u64;
-                        let status = resp.status();
-                        let final_url = resp.url().as_str().to_ascii_lowercase();
-
-                        if status.as_u16() == 403 || status.as_u16() == 451 {
-                            state.latencies.write().await.remove(&id);
-                            return Json(json!({
-                                "ok": false,
-                                "blocked": true,
-                                "error": format!("HTTP {} — Blocked / Region Not Supported", status.as_u16()),
-                                "target_name": chosen_target.name
-                            }))
-                            .into_response();
-                        }
-                        if status.as_u16() == 429 || final_url.contains("/sorry/") {
-                            state.latencies.write().await.remove(&id);
-                            return Json(json!({
-                                "ok": false,
-                                "blocked": true,
-                                "error": "Rate Limited / CAPTCHA Challenge",
-                                "target_name": chosen_target.name
-                            }))
-                            .into_response();
-                        }
-                        if !status.is_success() {
-                            state.latencies.write().await.remove(&id);
-                            return Json(json!({
-                                "ok": false,
-                                "error": format!("HTTP {}", status.as_u16()),
-                                "target_name": chosen_target.name
-                            }))
-                            .into_response();
-                        }
-
-                        if is_gemini {
-                            if final_url.contains("/faq")
-                                || final_url.contains("unsupported")
-                                || final_url.contains("support.google.com")
-                                || final_url.contains("answer/13575153")
-                            {
-                                state.latencies.write().await.remove(&id);
-                                return Json(json!({
-                                    "ok": false,
-                                    "blocked": true,
-                                    "error": "Gemini is not available in this proxy's country",
-                                    "target_name": chosen_target.name
-                                }))
-                                .into_response();
-                            }
-
-                            let body = match read_probe_body_text(resp).await {
-                                Ok(b) => b,
-                                Err(err_msg) => {
-                                    state.latencies.write().await.remove(&id);
-                                    return Json(json!({
-                                        "ok": false,
-                                        "error": err_msg,
-                                        "target_name": chosen_target.name
-                                    }))
-                                    .into_response();
-                                }
-                            };
-                            let lower = body.to_ascii_lowercase();
-                            if lower.contains("isn't currently supported")
-                                || lower.contains("is not currently supported")
-                                || lower.contains("not available in your country")
-                                || lower.contains("not supported in your country")
-                                || lower.contains("not available in your location")
-                                || lower.contains("not available in your region")
-                                || lower.contains("region is not supported")
-                                || lower.contains("af-error-container")
-                            {
-                                state.latencies.write().await.remove(&id);
-                                return Json(json!({
-                                    "ok": false,
-                                    "blocked": true,
-                                    "error": "Gemini is not available in this proxy's country",
-                                    "target_name": chosen_target.name
-                                }))
-                                .into_response();
-                            }
-
-                            if !body.contains("BardChatUi") && !body.contains("Google Gemini") {
-                                state.latencies.write().await.remove(&id);
-                                return Json(json!({
-                                    "ok": false,
-                                    "blocked": true,
-                                    "error": "Unexpected page (Gemini app did not load)",
-                                    "target_name": chosen_target.name
-                                }))
-                                .into_response();
-                            }
-                        } else if is_chatgpt {
-                            let body = match read_probe_body_text(resp).await {
-                                Ok(b) => b,
-                                Err(err_msg) => {
-                                    state.latencies.write().await.remove(&id);
-                                    return Json(json!({
-                                        "ok": false,
-                                        "error": err_msg,
-                                        "target_name": chosen_target.name
-                                    }))
-                                    .into_response();
-                                }
-                            };
-                            let lower = body.to_ascii_lowercase();
-                            if lower.contains("unable to load site")
-                                || lower.contains("unsupported country")
-                                || lower.contains("cf-error")
-                            {
-                                state.latencies.write().await.remove(&id);
-                                return Json(json!({
-                                    "ok": false,
-                                    "blocked": true,
-                                    "error": "Blocked by OpenAI / Region Restriction",
-                                    "target_name": chosen_target.name
-                                }))
-                                .into_response();
-                            }
-                        }
-
-                        state.latencies.write().await.insert(id.clone(), delay);
-                        state.refresh_tray().await;
-                        return Json(json!({
-                            "ok": true,
-                            "delay_ms": delay,
-                            "target_name": chosen_target.name,
-                            "target_url": effective_url
-                        }))
-                        .into_response();
+    match probe_ports_res {
+        Ok((_cp, Some(pport))) => {
+            if let Ok(px) = reqwest::Proxy::all(format!("http://127.0.0.1:{pport}")) {
+                let px_authed = px.basic_auth(&id, "xetun-probe");
+                let total_timeout_ms = if is_gemini || is_chatgpt {
+                    timeout_ms.max(10000)
+                } else {
+                    timeout_ms.max(6000)
+                };
+                if let Ok(client) = reqwest::Client::builder()
+                    .no_proxy()
+                    .proxy(px_authed)
+                    .pool_max_idle_per_host(0)
+                    .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                    .connect_timeout(std::time::Duration::from_millis(timeout_ms))
+                    .timeout(std::time::Duration::from_millis(total_timeout_ms))
+                    .build()
+                {
+                    let start = std::time::Instant::now();
+                    let mut req_builder = client
+                        .get(&effective_url)
+                        .header("Accept-Language", "en-US,en;q=0.9");
+                    if is_gemini || is_chatgpt {
+                        // Request gzip so Gemini's ~940 KB HTML shrinks to ~145 KB (fast & reliable)
+                        req_builder = req_builder.header("Accept-Encoding", "gzip");
                     }
-                    Err(e) => {
-                        state.latencies.write().await.remove(&id);
-                        let msg = if e.is_timeout() {
-                            "Timeout".to_string()
-                        } else {
-                            "Unreachable".to_string()
-                        };
-                        return Json(json!({
-                            "ok": false,
-                            "error": msg,
-                            "target_name": chosen_target.name
-                        }))
-                        .into_response();
+                    if is_gemini {
+                        // Bypass EU GDPR cookie consent interstitial so European proxies load the real Gemini app
+                        req_builder = req_builder.header(
+                            "Cookie",
+                            "SOCS=CAISNQgDEitib3FfaWRlbnRpdHlmcm9udGVuZHVpc2VydmVyXzIwMjMwODI5LjA3X3AxGgJlbiACGgYIgJnPpwY",
+                        );
+                    }
+                    match req_builder.send().await {
+                        Ok(resp) => {
+                            // Measure true HTTP response TTFB latency before reading body
+                            let delay = start.elapsed().as_millis().max(1) as u64;
+                            let status = resp.status();
+                            let final_url = resp.url().as_str().to_ascii_lowercase();
+
+                            if status.as_u16() == 403 || status.as_u16() == 451 {
+                                state.latencies.write().await.remove(&id);
+                                return Json(json!({
+                                    "ok": false,
+                                    "blocked": true,
+                                    "error": format!("HTTP {} — Blocked / Region Not Supported", status.as_u16()),
+                                    "target_name": chosen_target.name
+                                }))
+                                .into_response();
+                            }
+                            if status.as_u16() == 429 || final_url.contains("/sorry/") {
+                                state.latencies.write().await.remove(&id);
+                                return Json(json!({
+                                    "ok": false,
+                                    "blocked": true,
+                                    "error": "Rate Limited / CAPTCHA Challenge",
+                                    "target_name": chosen_target.name
+                                }))
+                                .into_response();
+                            }
+                            if status.as_u16() == 502 || status.as_u16() == 504 {
+                                state.latencies.write().await.remove(&id);
+                                return Json(json!({
+                                    "ok": false,
+                                    "error": "Unreachable / Proxy Handshake Failed",
+                                    "target_name": chosen_target.name
+                                }))
+                                .into_response();
+                            }
+                            if !status.is_success() {
+                                state.latencies.write().await.remove(&id);
+                                return Json(json!({
+                                    "ok": false,
+                                    "error": format!("HTTP {}", status.as_u16()),
+                                    "target_name": chosen_target.name
+                                }))
+                                .into_response();
+                            }
+
+                            if is_gemini {
+                                if final_url.contains("/faq")
+                                    || final_url.contains("unsupported")
+                                    || final_url.contains("support.google.com")
+                                    || final_url.contains("answer/13575153")
+                                {
+                                    state.latencies.write().await.remove(&id);
+                                    return Json(json!({
+                                        "ok": false,
+                                        "blocked": true,
+                                        "error": "Gemini is not available in this proxy's country",
+                                        "target_name": chosen_target.name
+                                    }))
+                                    .into_response();
+                                }
+
+                                let body = match read_probe_body_text(resp).await {
+                                    Ok(b) => b,
+                                    Err(err_msg) => {
+                                        state.latencies.write().await.remove(&id);
+                                        return Json(json!({
+                                            "ok": false,
+                                            "error": err_msg,
+                                            "target_name": chosen_target.name
+                                        }))
+                                        .into_response();
+                                    }
+                                };
+                                let lower = body.to_ascii_lowercase();
+                                if lower.contains("isn't currently supported")
+                                    || lower.contains("is not currently supported")
+                                    || lower.contains("not available in your country")
+                                    || lower.contains("not supported in your country")
+                                    || lower.contains("not available in your location")
+                                    || lower.contains("not available in your region")
+                                    || lower.contains("region is not supported")
+                                    || lower.contains("af-error-container")
+                                {
+                                    state.latencies.write().await.remove(&id);
+                                    return Json(json!({
+                                        "ok": false,
+                                        "blocked": true,
+                                        "error": "Gemini is not available in this proxy's country",
+                                        "target_name": chosen_target.name
+                                    }))
+                                    .into_response();
+                                }
+
+                                if !body.contains("BardChatUi") && !body.contains("Google Gemini") {
+                                    state.latencies.write().await.remove(&id);
+                                    return Json(json!({
+                                        "ok": false,
+                                        "blocked": true,
+                                        "error": "Unexpected page (Gemini app did not load)",
+                                        "target_name": chosen_target.name
+                                    }))
+                                    .into_response();
+                                }
+                            } else if is_chatgpt {
+                                let body = match read_probe_body_text(resp).await {
+                                    Ok(b) => b,
+                                    Err(err_msg) => {
+                                        state.latencies.write().await.remove(&id);
+                                        return Json(json!({
+                                            "ok": false,
+                                            "error": err_msg,
+                                            "target_name": chosen_target.name
+                                        }))
+                                        .into_response();
+                                    }
+                                };
+                                let lower = body.to_ascii_lowercase();
+                                if lower.contains("unable to load site")
+                                    || lower.contains("unsupported country")
+                                    || lower.contains("cf-error")
+                                {
+                                    state.latencies.write().await.remove(&id);
+                                    return Json(json!({
+                                        "ok": false,
+                                        "blocked": true,
+                                        "error": "Blocked by OpenAI / Region Restriction",
+                                        "target_name": chosen_target.name
+                                    }))
+                                    .into_response();
+                                }
+                            }
+
+                            state.latencies.write().await.insert(id.clone(), delay);
+                            state.refresh_tray().await;
+                            return Json(json!({
+                                "ok": true,
+                                "delay_ms": delay,
+                                "target_name": chosen_target.name,
+                                "target_url": effective_url
+                            }))
+                            .into_response();
+                        }
+                        Err(e) => {
+                            state.latencies.write().await.remove(&id);
+                            let msg = if e.is_timeout() {
+                                "Timeout".to_string()
+                            } else {
+                                "Unreachable".to_string()
+                            };
+                            return Json(json!({
+                                "ok": false,
+                                "error": msg,
+                                "target_name": chosen_target.name
+                            }))
+                            .into_response();
+                        }
                     }
                 }
             }
+            state.latencies.write().await.remove(&id);
+            Json(json!({
+                "ok": false,
+                "error": "Failed initializing probe HTTP client",
+                "target_name": chosen_target.name
+            }))
+            .into_response()
         }
-    }
-
-    // Fallback: TCP connect check if sing-box probe couldn't start
-    let addr = format!("{}:{}", profile.server, profile.port);
-    let start = std::time::Instant::now();
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(4),
-        tokio::net::TcpStream::connect(&addr),
-    )
-    .await
-    {
-        Ok(Ok(_)) => {
-            let ms = start.elapsed().as_millis() as u64;
-            state.latencies.write().await.insert(id, ms);
-            state.refresh_tray().await;
-            Json(json!({ "ok": true, "delay_ms": ms, "note": "TCP handshake" })).into_response()
+        Ok((_, None)) => {
+            state.latencies.write().await.remove(&id);
+            Json(json!({
+                "ok": false,
+                "error": "Invalid or incomplete config parameters",
+                "target_name": chosen_target.name
+            }))
+            .into_response()
         }
-        Ok(Err(e)) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
-        Err(_) => Json(json!({ "ok": false, "error": "Timeout" })).into_response(),
+        Err(err_msg) => {
+            state.latencies.write().await.remove(&id);
+            Json(json!({
+                "ok": false,
+                "error": err_msg,
+                "target_name": chosen_target.name
+            }))
+            .into_response()
+        }
     }
 }
 
@@ -2242,6 +2314,7 @@ async fn api_import(
     {
         let mut cfg = state.config.write().await;
         if body.replace {
+            cfg.missing_target_names.clear();
             cfg.profiles = profiles;
             cfg.rules = rules;
         } else {

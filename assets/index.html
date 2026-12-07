@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Xetun - 2.2.2</title>
+  <title>Xetun - 2.3.0</title>
   <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
@@ -16,9 +16,10 @@
           <span>Configs (<span id="cnt-proxies">0</span>)</span>
         </button>
 
-        <button type="button" class="top-tile" data-page="autoswitch">
+        <button type="button" class="top-tile" id="nav-tile-autoswitch" data-page="autoswitch">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.5 6h7M6 8.5v4a3.5 3.5 0 0 0 3.5 3.5h6"/></svg>
           <span>Auto-Switch (<span id="cnt-rules">0</span>)</span>
+          <span class="nav-alert-badge hidden" id="badge-autoswitch-issues" title="Missing config(s) in Auto-Switch rules">0</span>
         </button>
 
         <button type="button" class="top-tile" data-page="activity">
@@ -257,7 +258,8 @@
           <div class="as-collapse-left">
             <span class="as-collapse-caret" id="as-used-caret">▸</span>
             <strong>Active Configs in Rules (<span id="as-used-count">0</span>)</strong>
-            <span class="muted-inline">Test health or replace a config across all its rules in 1 click</span>
+            <span class="as-section-alert-badge hidden" id="as-used-issue-badge" title="Removed or empty config(s) used in rules">0</span>
+            <span class="muted-inline" id="as-used-subtitle">Test health or replace a config across all its rules in 1 click</span>
           </div>
           <div style="display:flex; align-items:center; gap:8px;">
             <button type="button" class="btn btn-accent-soft btn-table" id="btn-as-test-used" title="Test latency of all configs used in Auto-Switch rules &amp; Fallback">⚡ Test Used</button>
@@ -552,8 +554,9 @@
               <option value="tcp">TCP</option>
               <option value="ws">WebSocket (ws)</option>
               <option value="grpc">gRPC</option>
-              <option value="httpupgrade">HTTPUpgrade / XHTTP</option>
+              <option value="httpupgrade">HTTPUpgrade</option>
               <option value="http">HTTP/2 (h2)</option>
+              <option value="quic">QUIC</option>
             </select>
           </div>
           <div class="field proto-field" data-protos="vless,vmess,trojan">
@@ -967,7 +970,7 @@
           <path d="M 114 44 L 114 84 Q 114 88.5 110 91 L 69 114 L 69 65 Z" fill="url(#ab-rf)"/>
         </svg>
         <h2 class="about-title" style="margin:10px 0 4px">Xetun</h2>
-        <div class="about-version mono" id="about-version">v2.2.2</div>
+        <div class="about-version mono" id="about-version">v2.3.0</div>
         <p class="muted" style="margin:10px 0 0; font-size:12px;">
           Open-source multi-protocol proxy, Load Balancer, Auto-Switch &amp; WhiteDNS router powered by Rust &amp; sing-box.
         </p>

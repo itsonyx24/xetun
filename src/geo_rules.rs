@@ -195,10 +195,12 @@ async fn fetch_srs_bytes(remote_file: &str, proxy_port: Option<u16>) -> Result<V
         ),
     ];
 
+    let ua = format!("Xetun/{}", env!("CARGO_PKG_VERSION"));
     let mut clients: Vec<reqwest::Client> = Vec::new();
     if let Ok(direct_client) = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(20))
-        .user_agent("Xetun/2.2.0")
+        .user_agent(&ua)
         .build()
     {
         clients.push(direct_client);
@@ -206,9 +208,10 @@ async fn fetch_srs_bytes(remote_file: &str, proxy_port: Option<u16>) -> Result<V
     if let Some(port) = proxy_port {
         if let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
             if let Ok(proxy_client) = reqwest::Client::builder()
+                .no_proxy()
                 .proxy(proxy)
                 .timeout(Duration::from_secs(25))
-                .user_agent("Xetun/2.2.0")
+                .user_agent(&ua)
                 .build()
             {
                 clients.push(proxy_client);

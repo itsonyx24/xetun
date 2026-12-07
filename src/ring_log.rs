@@ -367,6 +367,7 @@ pub fn spawn_clash_collector(store: Arc<RingLogStore>, clash_port_rx: Arc<RwLock
                                                         if raw_tag == "direct"
                                                             || raw_tag == "reject"
                                                             || raw_tag == "dns-out"
+                                                            || raw_tag == "dns-auto-urltest"
                                                         {
                                                             continue;
                                                         }

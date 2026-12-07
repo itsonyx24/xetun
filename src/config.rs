@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -126,17 +126,21 @@ pub struct ProxyProfile {
     pub alpn: String,
     pub reality_public_key: String,
     pub reality_short_id: String,
-    pub transport: String, // tcp | ws | grpc | http | httpupgrade
+    pub transport: String, // tcp | ws | grpc | http | httpupgrade | quic
     pub ws_path: String,
     pub ws_host: String,
+    pub ws_early_data: u32,
     pub grpc_service_name: String,
     pub alter_id: u16,
     pub vmess_cipher: String,
     pub ss_method: String,
+    pub ss_plugin: String,
+    pub ss_plugin_opts: String,
     pub allow_insecure: bool,
     // Hysteria / Hysteria2 / TUIC
     pub obfs: String,
     pub obfs_password: String,
+    pub hy2_ports: String,
     pub up_mbps: u32,
     pub down_mbps: u32,
     pub congestion_control: String,
@@ -183,13 +187,17 @@ impl Default for ProxyProfile {
             transport: "tcp".to_string(),
             ws_path: "/".to_string(),
             ws_host: String::new(),
+            ws_early_data: 0,
             grpc_service_name: String::new(),
             alter_id: 0,
             vmess_cipher: "auto".to_string(),
             ss_method: "aes-256-gcm".to_string(),
+            ss_plugin: String::new(),
+            ss_plugin_opts: String::new(),
             allow_insecure: false,
             obfs: String::new(),
             obfs_password: String::new(),
+            hy2_ports: String::new(),
             up_mbps: 0,
             down_mbps: 0,
             congestion_control: "bbr".to_string(),
@@ -446,6 +454,8 @@ pub struct XetunConfig {
     pub profiles: Vec<ProxyProfile>,
     pub rules: Vec<RoutingRule>,
     pub subscriptions: Vec<Subscription>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub missing_target_names: HashMap<String, String>,
 }
 
 impl Default for XetunConfig {
@@ -479,6 +489,7 @@ impl Default for XetunConfig {
             profiles: Vec::new(),
             rules: Vec::new(),
             subscriptions: Vec::new(),
+            missing_target_names: HashMap::new(),
         }
     }
 }
@@ -1298,6 +1309,9 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
         }
     }
 
+    // Snapshot display names of currently-referenced Auto-Switch targets before pruning auto-LBs
+    snapshot_referenced_target_names(cfg);
+
     // Remove auto-generated LBs whose group now has <= 2 configs or was deleted
     cfg.load_balancers
         .retain(|lb| !lb.auto_generated || valid_auto_ids.contains(&lb.id));
@@ -1370,17 +1384,417 @@ pub fn normalize_config(cfg: &mut XetunConfig) {
         }
     }
 
-    let is_known_target = |t: &str| {
-        t == "direct" || t == "reject" || valid_prof_ids.contains(t) || all_lb_ids.contains(t)
-    };
-
-    if !is_known_target(&cfg.auto_fallback_target) {
+    if cfg.auto_fallback_target.trim().is_empty() {
         cfg.auto_fallback_target = "direct".to_string();
     }
 
     for r in &mut cfg.rules {
-        if !is_known_target(&r.target) {
+        if r.target.trim().is_empty() {
             r.target = "direct".to_string();
+        }
+    }
+
+    // Keep `missing_target_names` strictly limited to targets currently referenced in Auto-Switch
+    // that no longer exist in `profiles` or `load_balancers`.
+    let mut referenced_ids: HashSet<&str> = HashSet::new();
+    if cfg.auto_fallback_target != "direct" && cfg.auto_fallback_target != "reject" {
+        referenced_ids.insert(cfg.auto_fallback_target.as_str());
+    }
+    for r in &cfg.rules {
+        if r.target != "direct" && r.target != "reject" {
+            referenced_ids.insert(r.target.as_str());
+        }
+    }
+    cfg.missing_target_names.retain(|tid, _| {
+        referenced_ids.contains(tid.as_str())
+            && !valid_prof_ids.contains(tid)
+            && !all_lb_ids.contains(tid)
+    });
+}
+
+/// Record last-known human-readable names for all targets currently referenced by Auto-Switch
+/// rules or Fallback so if a subscription refresh or deletion removes a config, the UI can display
+/// its exact name in `Active Configs in Rules` with a warning badge and 1-click Replace.
+pub fn snapshot_referenced_target_names(cfg: &mut XetunConfig) {
+    let mut referenced: HashSet<String> = HashSet::new();
+    if cfg.auto_fallback_target != "direct"
+        && cfg.auto_fallback_target != "reject"
+        && !cfg.auto_fallback_target.trim().is_empty()
+    {
+        referenced.insert(cfg.auto_fallback_target.clone());
+    }
+    for r in &cfg.rules {
+        if r.target != "direct" && r.target != "reject" && !r.target.trim().is_empty() {
+            referenced.insert(r.target.clone());
+        }
+    }
+    for tid in referenced {
+        if let Some(p) = cfg.profiles.iter().find(|p| p.id == tid) {
+            cfg.missing_target_names
+                .insert(tid, format!("{} ({})", p.name, p.protocol.label()));
+        } else if let Some(lb) = cfg.load_balancers.iter().find(|lb| lb.id == tid) {
+            cfg.missing_target_names
+                .insert(tid, format!("⚡ {}", lb.name));
+        }
+    }
+}
+
+fn is_dynamic_telemetry_segment(seg: &str) -> bool {
+    let lower = seg.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let has_digit = lower.chars().any(|c| c.is_ascii_digit());
+    if !has_digit {
+        return false;
+    }
+    const TELEMETRY_UNITS: &[&str] = &[
+        "gb", "mb", "tb", "kb", "ms", "day", "days", "left", "rem", "expire", "exp", "traffic",
+        "ping", "%", "گیگ", "مگ", "روز", "حجم", "مانده", "انقضا",
+    ];
+    TELEMETRY_UNITS.iter().any(|u| lower.contains(u))
+}
+
+fn strip_dynamic_telemetry_annotations(raw: &str) -> String {
+    // 1. Remove parenthesized/bracketed dynamic counters like `(45ms)`, `[12.4 GB]`, `{14 days left}`
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let open = chars[i];
+        let close_opt = match open {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '{' => Some('}'),
+            _ => None,
+        };
+        if let Some(close) = close_opt {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close) {
+                let end = i + 1 + rel_end;
+                let inside: String = chars[i + 1..end].iter().collect();
+                if is_dynamic_telemetry_segment(&inside) {
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(open);
+        i += 1;
+    }
+
+    // 2. Strip trailing `| ...`, ` - ...`, ` — ...`, ` • ...` segments containing dynamic traffic/expiry info
+    for sep in ["|", " - ", " — ", " – ", " • ", " / "] {
+        if out.contains(sep) {
+            let parts: Vec<&str> = out.split(sep).collect();
+            let mut kept: Vec<&str> = Vec::with_capacity(parts.len());
+            for (idx, part) in parts.into_iter().enumerate() {
+                if idx > 0 && is_dynamic_telemetry_segment(part) {
+                    continue;
+                }
+                kept.push(part);
+            }
+            if !kept.is_empty() {
+                out = kept.join(" ");
+            }
+        }
+    }
+
+    // 3. Strip inline numeric telemetry measurements like `25.4GB`, `120 ms`, `14 Days`, `85%`, `20 گیگ`
+    let c2: Vec<char> = out.chars().collect();
+    let mut cleaned = String::with_capacity(out.len());
+    let mut idx = 0;
+    while idx < c2.len() {
+        if c2[idx].is_ascii_digit() {
+            let mut j = idx;
+            while j < c2.len() && c2[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j + 1 < c2.len() && c2[j] == '.' && c2[j + 1].is_ascii_digit() {
+                j += 1;
+                while j < c2.len() && c2[j].is_ascii_digit() {
+                    j += 1;
+                }
+            }
+            let mut k = j;
+            while k < c2.len() && (c2[k] == ' ' || c2[k] == '\t' || c2[k] == '\u{200c}') {
+                k += 1;
+            }
+            if k < c2.len() && c2[k] == '%' {
+                cleaned.push(' ');
+                idx = k + 1;
+                continue;
+            }
+            if k < c2.len() && c2[k].is_alphabetic() {
+                let mut m = k;
+                while m < c2.len() && c2[m].is_alphabetic() {
+                    m += 1;
+                }
+                let unit: String = c2[k..m].iter().collect::<String>().to_lowercase();
+                if matches!(
+                    unit.as_str(),
+                    "gb" | "mb" | "tb" | "kb" | "gib" | "mib" | "ms" | "day" | "days" | "گیگ" | "مگ" | "روز"
+                ) {
+                    cleaned.push(' ');
+                    idx = m;
+                    continue;
+                }
+            }
+        }
+        cleaned.push(c2[idx]);
+        idx += 1;
+    }
+
+    cleaned
+}
+
+#[derive(Debug, Clone)]
+struct ParsedNodeTitle {
+    exact_norm: String,
+    canonical: String,
+    flags: Vec<String>,
+    words: Vec<String>,
+    numbers: Vec<u32>,
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+}
+
+fn parse_node_title(raw: &str) -> ParsedNodeTitle {
+    let exact_norm = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+
+    let stripped = strip_dynamic_telemetry_annotations(raw);
+    let chars: Vec<char> = stripped.chars().collect();
+    let mut flags: Vec<String> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut numbers: Vec<u32> = Vec::new();
+    let mut canonical_tokens: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if is_regional_indicator(c) {
+            if i + 1 < chars.len() && is_regional_indicator(chars[i + 1]) {
+                let flag = format!("{}{}", c, chars[i + 1]);
+                if !flags.contains(&flag) {
+                    flags.push(flag.clone());
+                }
+                canonical_tokens.push(flag);
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let num_str: String = chars[start..i].iter().collect();
+            if let Ok(num) = num_str.parse::<u32>() {
+                numbers.push(num);
+                canonical_tokens.push(num.to_string());
+            }
+            continue;
+        }
+        if c.is_alphabetic() {
+            let start = i;
+            while i < chars.len() && chars[i].is_alphabetic() {
+                i += 1;
+            }
+            let w: String = chars[start..i].iter().collect::<String>().to_lowercase();
+            words.push(w.clone());
+            canonical_tokens.push(w);
+            continue;
+        }
+        i += 1;
+    }
+
+    ParsedNodeTitle {
+        exact_norm,
+        canonical: canonical_tokens.join(" "),
+        flags,
+        words,
+        numbers,
+    }
+}
+
+fn char_levenshtein_similarity(a: &str, b: &str) -> f64 {
+    let ca: Vec<char> = a.chars().collect();
+    let cb: Vec<char> = b.chars().collect();
+    let max_len = ca.len().max(cb.len());
+    if max_len == 0 {
+        return 1.0;
+    }
+    let mut prev: Vec<usize> = (0..=cb.len()).collect();
+    let mut curr = vec![0usize; cb.len() + 1];
+    for (i, &ach) in ca.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bch) in cb.iter().enumerate() {
+            let cost = usize::from(ach != bch);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    let dist = prev[cb.len()];
+    1.0 - (dist as f64 / max_len as f64)
+}
+
+fn node_title_similarity(a: &ParsedNodeTitle, b: &ParsedNodeTitle) -> f64 {
+    // Guard 1: Distinguishing node numbers (e.g. "Germany 1" vs "Germany 2") must NEVER cross-match!
+    if (!a.numbers.is_empty() || !b.numbers.is_empty()) && a.numbers != b.numbers {
+        return 0.0;
+    }
+    // Guard 2: If both specify country flags (e.g. "🇩🇪 VIP" vs "🇳🇱 VIP"), flags must overlap!
+    if !a.flags.is_empty()
+        && !b.flags.is_empty()
+        && !a.flags.iter().any(|f| b.flags.contains(f))
+    {
+        return 0.0;
+    }
+    // Require at least one shared meaningful word (>=2 chars) or shared country flag
+    let shared_word = a
+        .words
+        .iter()
+        .any(|w| w.chars().count() >= 2 && b.words.contains(w));
+    let shared_flag = a.flags.iter().any(|f| b.flags.contains(f));
+    if !shared_word && !shared_flag {
+        return 0.0;
+    }
+
+    let mut set_a: HashSet<&str> = HashSet::new();
+    for w in &a.words {
+        set_a.insert(w.as_str());
+    }
+    for f in &a.flags {
+        set_a.insert(f.as_str());
+    }
+    let mut set_b: HashSet<&str> = HashSet::new();
+    for w in &b.words {
+        set_b.insert(w.as_str());
+    }
+    for f in &b.flags {
+        set_b.insert(f.as_str());
+    }
+
+    let inter = set_a.intersection(&set_b).count();
+    let union = set_a.union(&set_b).count();
+    let jaccard = if union > 0 {
+        inter as f64 / union as f64
+    } else {
+        0.0
+    };
+    let overlap_min = if set_a.len().min(set_b.len()) > 0 {
+        inter as f64 / (set_a.len().min(set_b.len()) as f64)
+    } else {
+        0.0
+    };
+    let lev = char_levenshtein_similarity(&a.canonical, &b.canonical);
+
+    jaccard.max(lev).max(overlap_min * 0.85)
+}
+
+/// Reconcile newly fetched subscription configs against previous configs of the same subscription,
+/// preserving `id`, `color`, and `local_port` whenever an exact or similar-named config is returned
+/// so Auto-Switch rules, Fallback, and Load Balancers keep working seamlessly after subscription updates.
+pub fn reconcile_subscription_nodes(
+    old_sub_nodes: &[ProxyProfile],
+    new_nodes: &mut [ProxyProfile],
+) {
+    if old_sub_nodes.is_empty() || new_nodes.is_empty() {
+        return;
+    }
+
+    let old_titles: Vec<ParsedNodeTitle> =
+        old_sub_nodes.iter().map(|p| parse_node_title(&p.name)).collect();
+    let new_titles: Vec<ParsedNodeTitle> =
+        new_nodes.iter().map(|p| parse_node_title(&p.name)).collect();
+
+    let mut used_old: HashSet<usize> = HashSet::new();
+    let mut matched_new: HashSet<usize> = HashSet::new();
+
+    fn assign_match(
+        old_idx: usize,
+        new_idx: usize,
+        old_sub_nodes: &[ProxyProfile],
+        nodes: &mut [ProxyProfile],
+        used_old: &mut HashSet<usize>,
+        matched_new: &mut HashSet<usize>,
+    ) {
+        used_old.insert(old_idx);
+        matched_new.insert(new_idx);
+        let prev = &old_sub_nodes[old_idx];
+        let next = &mut nodes[new_idx];
+        next.id = prev.id.clone();
+        next.color = prev.color.clone();
+        next.local_port_enabled = prev.local_port_enabled;
+        next.local_port = prev.local_port;
+    }
+
+    // Pass 1: Exact name + server + port
+    for ni in 0..new_nodes.len() {
+        if let Some(oi) = (0..old_sub_nodes.len()).find(|&oi| {
+            !used_old.contains(&oi)
+                && old_sub_nodes[oi].name.trim() == new_nodes[ni].name.trim()
+                && old_sub_nodes[oi].server == new_nodes[ni].server
+                && old_sub_nodes[oi].port == new_nodes[ni].port
+        }) {
+            assign_match(oi, ni, old_sub_nodes, new_nodes, &mut used_old, &mut matched_new);
+        }
+    }
+
+    // Pass 2: Exact case-insensitive / whitespace-normalized name (handles server IP/port rotation)
+    for ni in 0..new_nodes.len() {
+        if matched_new.contains(&ni) || new_titles[ni].exact_norm.is_empty() {
+            continue;
+        }
+        if let Some(oi) = (0..old_sub_nodes.len()).find(|&oi| {
+            !used_old.contains(&oi) && old_titles[oi].exact_norm == new_titles[ni].exact_norm
+        }) {
+            assign_match(oi, ni, old_sub_nodes, new_nodes, &mut used_old, &mut matched_new);
+        }
+    }
+
+    // Pass 3: Canonical title match (handles dynamic `| 12.4 GB`, `(48ms)`, `[14 Days]`, `#01` vs `#1`)
+    for ni in 0..new_nodes.len() {
+        if matched_new.contains(&ni) || new_titles[ni].canonical.is_empty() {
+            continue;
+        }
+        if let Some(oi) = (0..old_sub_nodes.len()).find(|&oi| {
+            !used_old.contains(&oi) && old_titles[oi].canonical == new_titles[ni].canonical
+        }) {
+            assign_match(oi, ni, old_sub_nodes, new_nodes, &mut used_old, &mut matched_new);
+        }
+    }
+
+    // Pass 4: Highest-scoring fuzzy similar name (>= 0.72) with strict node-number & flag guards
+    let mut candidates: Vec<(f64, usize, usize)> = Vec::new();
+    for ni in 0..new_nodes.len() {
+        if matched_new.contains(&ni) {
+            continue;
+        }
+        for oi in 0..old_sub_nodes.len() {
+            if used_old.contains(&oi) {
+                continue;
+            }
+            let mut score = node_title_similarity(&old_titles[oi], &new_titles[ni]);
+            if score >= 0.72 {
+                if old_sub_nodes[oi].protocol == new_nodes[ni].protocol {
+                    score += 0.03;
+                }
+                candidates.push((score, oi, ni));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    for (_score, oi, ni) in candidates {
+        if !used_old.contains(&oi) && !matched_new.contains(&ni) {
+            assign_match(oi, ni, old_sub_nodes, new_nodes, &mut used_old, &mut matched_new);
         }
     }
 }
@@ -1486,5 +1900,139 @@ mod tests {
         assert!(third.is_some());
         drop(third);
         let _ = fs::remove_file(&lock_path);
+    }
+
+    #[test]
+    fn subscription_reconcile_preserves_similar_names_and_tracks_missing_targets() {
+        let sub_id = "sub_main".to_string();
+
+        let mut old_de1 = ProxyProfile::default();
+        old_de1.id = "px_de1".into();
+        old_de1.name = "🇩🇪 Germany #01 | 25.4 GB".into();
+        old_de1.server = "de1-old.example.com".into();
+        old_de1.port = 443;
+        old_de1.color = "#2563eb".into();
+        old_de1.subscription_id = Some(sub_id.clone());
+
+        let mut old_vip = ProxyProfile::default();
+        old_vip.id = "px_vip".into();
+        old_vip.name = "Netherlands VIP 19.8GB".into();
+        old_vip.server = "nl-old.example.com".into();
+        old_vip.port = 2053;
+        old_vip.color = "#d97706".into();
+        old_vip.subscription_id = Some(sub_id.clone());
+
+        let mut old_fr = ProxyProfile::default();
+        old_fr.id = "px_fr".into();
+        old_fr.name = "🇫🇷 France Dedicated".into();
+        old_fr.protocol = Protocol::Vless;
+        old_fr.server = "fr.example.com".into();
+        old_fr.port = 443;
+        old_fr.color = "#9333ea".into();
+        old_fr.subscription_id = Some(sub_id.clone());
+
+        let mut cfg = XetunConfig::default();
+        cfg.mode = OperatingMode::AutoSwitch;
+        cfg.subscriptions.push(Subscription {
+            id: sub_id.clone(),
+            name: "Main Sub".into(),
+            url: "https://example.com/sub".into(),
+            ..Default::default()
+        });
+        cfg.profiles = vec![old_de1.clone(), old_vip.clone(), old_fr.clone()];
+        cfg.rules = vec![
+            RoutingRule {
+                id: "r1".into(),
+                enabled: true,
+                match_type: RuleMatchType::DomainSuffix,
+                pattern: "youtube.com".into(),
+                target: "px_de1".into(),
+                note: String::new(),
+            },
+            RoutingRule {
+                id: "r2".into(),
+                enabled: true,
+                match_type: RuleMatchType::DomainSuffix,
+                pattern: "github.com".into(),
+                target: "px_vip".into(),
+                note: String::new(),
+            },
+            RoutingRule {
+                id: "r3".into(),
+                enabled: true,
+                match_type: RuleMatchType::DomainSuffix,
+                pattern: "telegram.org".into(),
+                target: "px_fr".into(),
+                note: String::new(),
+            },
+        ];
+        normalize_config(&mut cfg);
+
+        // Simulate subscription update:
+        // - Germany #01 returned as "🇩🇪 Germany #1 ⚡ 24.1GB (48ms)" on rotated host/port -> MUST keep px_de1
+        // - Germany #02 ALSO returned -> MUST NOT steal px_fr or px_de1
+        // - Netherlands VIP returned as "🇳🇱 Netherlands VIP ⚡ 18.2 GB" -> MUST keep px_vip
+        // - France Dedicated was NOT returned -> MUST remain in r3.target + recorded in missing_target_names
+        let mut new_de1 = ProxyProfile::default();
+        new_de1.id = "new_random_1".into();
+        new_de1.name = "🇩🇪 Germany #1 ⚡ 24.1GB (48ms)".into();
+        new_de1.server = "de1-new.example.com".into();
+        new_de1.port = 8443;
+        new_de1.subscription_id = Some(sub_id.clone());
+
+        let mut new_de2 = ProxyProfile::default();
+        new_de2.id = "new_random_2".into();
+        new_de2.name = "🇩🇪 Germany #2 ⚡ 24.1GB".into();
+        new_de2.server = "de2-new.example.com".into();
+        new_de2.port = 8443;
+        new_de2.subscription_id = Some(sub_id.clone());
+
+        let mut new_vip = ProxyProfile::default();
+        new_vip.id = "new_random_3".into();
+        new_vip.name = "🇳🇱 Netherlands VIP ⚡ 18.2 GB".into();
+        new_vip.server = "nl-new.example.com".into();
+        new_vip.port = 2083;
+        new_vip.subscription_id = Some(sub_id.clone());
+
+        let mut refreshed_nodes = vec![new_de2, new_de1, new_vip];
+
+        snapshot_referenced_target_names(&mut cfg);
+        let old_sub_nodes: Vec<ProxyProfile> = cfg
+            .profiles
+            .iter()
+            .filter(|p| p.subscription_id.as_deref() == Some(sub_id.as_str()))
+            .cloned()
+            .collect();
+        reconcile_subscription_nodes(&old_sub_nodes, &mut refreshed_nodes);
+        cfg.profiles
+            .retain(|p| p.subscription_id.as_deref() != Some(sub_id.as_str()));
+        cfg.profiles.extend(refreshed_nodes);
+        normalize_config(&mut cfg);
+
+        // 1. Similar-named configs preserved their exact IDs & colors so r1 & r2 stay healthy!
+        assert!(cfg.profiles.iter().any(|p| p.id == "px_de1" && p.server == "de1-new.example.com"));
+        assert!(cfg.profiles.iter().any(|p| p.id == "px_vip" && p.server == "nl-new.example.com"));
+        assert!(cfg.profiles.iter().any(|p| p.id == "new_random_2"));
+        assert!(!cfg.profiles.iter().any(|p| p.id == "px_fr"));
+
+        // 2. r3 still points to "px_fr" (not silently reset to "direct") and missing_target_names has only px_fr!
+        assert_eq!(cfg.rules[0].target, "px_de1");
+        assert_eq!(cfg.rules[1].target, "px_vip");
+        assert_eq!(cfg.rules[2].target, "px_fr");
+        assert_eq!(cfg.missing_target_names.len(), 1);
+        assert_eq!(
+            cfg.missing_target_names.get("px_fr").map(|s| s.as_str()),
+            Some("🇫🇷 France Dedicated (VLESS)")
+        );
+
+        // 3. Sing-box config generation remains 100% valid even while a missing target exists in rules!
+        let sb_json = crate::singbox::generate_singbox_config(&cfg).expect("valid sing-box config");
+        assert!(sb_json.get("route").is_some());
+        assert!(!sb_json.to_string().contains("px_fr"));
+
+        // 4. Once the user replaces px_fr with new_random_2 in Auto-Switch, missing_target_names clears automatically!
+        cfg.rules[2].target = "new_random_2".into();
+        normalize_config(&mut cfg);
+        assert!(cfg.missing_target_names.is_empty());
     }
 }

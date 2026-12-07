@@ -244,11 +244,11 @@ async fn handle_lb_socks5_client(
         let member = &pool[idx];
         let addr = ("127.0.0.1", member.port);
         let Ok(Ok(mut upstream)) =
-            tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(addr)).await
+            tokio::time::timeout(Duration::from_millis(2500), TcpStream::connect(addr)).await
         else {
             member
                 .fail_until_ms
-                .store(now_ms() + 8_000, Ordering::Relaxed);
+                .store(now_ms() + 18_000, Ordering::Relaxed);
             continue;
         };
         let _ = upstream.set_nodelay(true);
@@ -256,39 +256,39 @@ async fn handle_lb_socks5_client(
         if upstream.write_all(&[0x05, 0x01, 0x00]).await.is_err() {
             member
                 .fail_until_ms
-                .store(now_ms() + 8_000, Ordering::Relaxed);
+                .store(now_ms() + 18_000, Ordering::Relaxed);
             continue;
         }
         let mut up_auth = [0u8; 2];
         if upstream.read_exact(&mut up_auth).await.is_err() || up_auth != [0x05, 0x00] {
             member
                 .fail_until_ms
-                .store(now_ms() + 8_000, Ordering::Relaxed);
+                .store(now_ms() + 18_000, Ordering::Relaxed);
             continue;
         }
         if upstream.write_all(&connect_req).await.is_err() {
             member
                 .fail_until_ms
-                .store(now_ms() + 8_000, Ordering::Relaxed);
+                .store(now_ms() + 18_000, Ordering::Relaxed);
             continue;
         }
 
         let Ok(Ok(reply_pkt)) = tokio::time::timeout(
-            Duration::from_secs(8),
+            Duration::from_millis(4000),
             read_socks5_packet_head(&mut upstream),
         )
         .await
         else {
             member
                 .fail_until_ms
-                .store(now_ms() + 6_000, Ordering::Relaxed);
+                .store(now_ms() + 18_000, Ordering::Relaxed);
             continue;
         };
 
         if reply_pkt[1] != 0x00 {
             member
                 .fail_until_ms
-                .store(now_ms() + 6_000, Ordering::Relaxed);
+                .store(now_ms() + 18_000, Ordering::Relaxed);
             continue;
         }
 

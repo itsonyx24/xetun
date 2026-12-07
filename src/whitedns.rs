@@ -17,7 +17,7 @@ use crate::config::{
 const EMBEDDED_MASTERDNS_GZ: &[u8] = include_bytes!("../bundled/masterdns-client.gz");
 #[cfg(target_os = "windows")]
 const EMBEDDED_MASTERDNS_GZ: &[u8] = include_bytes!("../bundled/masterdns-client-windows.exe.gz");
-const MASTERDNS_BUNDLED_VERSION: &str = "1.0.0-whitedns";
+const MASTERDNS_BUNDLED_VERSION: &str = "2026.11.18-7198b45";
 
 pub const DEFAULT_WHITEDNS_RESOLVERS: &[&str] = &[
     "217.218.127.127",
@@ -119,14 +119,21 @@ fn allocate_ephemeral_port() -> Result<u16, String> {
 
 fn system_ipv4_resolvers() -> Vec<String> {
     let mut out = Vec::new();
-    if let Ok(raw) = fs::read_to_string("/etc/resolv.conf") {
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("nameserver") {
-                let ip = rest.trim();
-                // Include non-loopback IPv4 resolvers (e.g. router / ISP recursive DNS)
-                if ip.contains('.') && !ip.starts_with("127.") && !ip.starts_with("172.19.") {
-                    out.push(ip.to_string());
+    for resolv_path in ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"] {
+        if let Ok(raw) = fs::read_to_string(resolv_path) {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("nameserver") {
+                    let ip = rest.trim();
+                    // Include non-loopback IPv4 resolvers (e.g. router / ISP recursive DNS)
+                    if ip.contains('.')
+                        && !ip.starts_with("127.")
+                        && !ip.starts_with("172.19.")
+                        && !ip.starts_with("10.10.34.")
+                        && !out.iter().any(|x| x == ip)
+                    {
+                        out.push(ip.to_string());
+                    }
                 }
             }
         }
@@ -270,7 +277,7 @@ impl WhiteDnsManager {
                  ENCRYPTION_KEY = \"{secret_key}\"\n\
                  SAVE_MTU_SERVERS_TO_FILE = false\n\
                  AUTO_REMOVE_LOW_MTU_SERVERS = true\n\
-                 RESOLVER_BALANCING_STRATEGY = 3\n",
+                 RESOLVER_BALANCING_STRATEGY = 9\n",
                 domain_items.join(", ")
             );
 

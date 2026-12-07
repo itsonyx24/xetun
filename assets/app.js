@@ -772,6 +772,10 @@ function updateLiveTelemetryDom() {
 async function refreshState() {
   appState = await api('/api/state');
   if (appState.telemetry) liveTelemetry = appState.telemetry;
+  const validProfileIds = new Set((appState.config?.profiles || []).map((p) => p.id));
+  for (const pid of [...latencyMap.keys()]) {
+    if (!validProfileIds.has(pid)) latencyMap.delete(pid);
+  }
   if (appState.latencies) {
     for (const [pid, ms] of Object.entries(appState.latencies)) {
       if (!latencyMap.has(pid) || latencyMap.get(pid)?.ok) {
@@ -792,7 +796,7 @@ function renderAll() {
   $('cnt-proxies').textContent = String(config.profiles.length);
   $('cnt-rules').textContent = String(config.rules.length);
   $('cnt-logs').textContent = String(logs.length);
-  const appVer = appState.app_version || '2.2.2';
+  const appVer = appState.app_version || '2.3.0';
   const verStr = `v${appVer}`;
   document.title = `Xetun - ${appVer}`;
   if ($('about-version')) $('about-version').textContent = verStr;
@@ -868,6 +872,24 @@ function openWinAdminModal(payload) {
   $('win-admin-modal').classList.remove('hidden');
 }
 
+function isAutoSwitchTargetBroken(config, targetId) {
+  if (!config || !targetId || targetId === 'direct' || targetId === 'reject') {
+    return { broken: false };
+  }
+  const lb = (config.load_balancers || []).find((x) => x.id === targetId);
+  if (lb) {
+    if (!lb.proxy_ids || lb.proxy_ids.length === 0) {
+      return { broken: true, kind: 'empty_lb', lb };
+    }
+    return { broken: false };
+  }
+  const p = (config.profiles || []).find((x) => x.id === targetId);
+  if (p) {
+    return { broken: false };
+  }
+  return { broken: true, kind: 'missing' };
+}
+
 function getTargetDisplayMeta(targetId) {
   const cfg = appState?.config;
   if (!cfg || !targetId || targetId === 'direct') {
@@ -878,13 +900,22 @@ function getTargetDisplayMeta(targetId) {
   }
   const lb = (cfg.load_balancers || []).find((x) => x.id === targetId);
   if (lb) {
+    if (!lb.proxy_ids || lb.proxy_ids.length === 0) {
+      return { label: `⚠ ${lb.name} (Empty)`, color: '#ef4444', broken: true };
+    }
     return { label: `⚡ ${lb.name}`, color: lb.color || '#8b5cf6' };
   }
   const p = (cfg.profiles || []).find((x) => x.id === targetId);
   if (p) {
     return { label: `${p.name} (${protoLabel(p.protocol)})`, color: p.color || 'var(--accent)' };
   }
-  return { label: 'Select Config...', color: '#6b7280' };
+  const saved = cfg.missing_target_names?.[targetId];
+  return {
+    label: saved ? `⚠ ${saved} (Removed)` : '⚠ Removed Config',
+    color: '#ef4444',
+    broken: true,
+    missing: true
+  };
 }
 
 function renderPickerTrigger(btnEl, labelEl, targetId) {
@@ -1031,6 +1062,10 @@ function renderGroupedConfigTree(containerEl, opts) {
   // 2. Config Groups (Default + Subscriptions + Custom Groups)
   const orderedGroups = getOrderedGroups();
   let totalRendered = enabledLbs.length;
+  const anyMatchInTree =
+    enabledLbs.some((lb) => lb.id === selectedId) ||
+    (config.profiles || []).some((p) => p.id === selectedId);
+  let autoExpandedFirstGroup = false;
 
   for (const g of orderedGroups) {
     const members = (config.profiles || [])
@@ -1039,7 +1074,9 @@ function renderGroupedConfigTree(containerEl, opts) {
     if (members.length === 0) continue;
     totalRendered += members.length;
 
-    const hasActive = members.some((p) => p.id === selectedId);
+    const hasActive =
+      members.some((p) => p.id === selectedId) ||
+      (!anyMatchInTree && !autoExpandedFirstGroup && (autoExpandedFirstGroup = true));
     makeCollapsibleGroup(
       g.id,
       g.name,
@@ -1271,8 +1308,15 @@ function renderGroupTabs() {
           onClick: async () => {
             showToast(`Updating "${g.name}"...`);
             const res = await api(`/api/subscriptions/${g.id}/refresh`, { method: 'POST' });
-            showToast(res.ok ? `Updated (${res.nodes_count} nodes)` : res.error);
             await refreshState();
+            if (res.ok) {
+              const warn = lastSeenAutoSwitchIssueCount > 0
+                ? ` · ⚠ ${lastSeenAutoSwitchIssueCount} Auto-Switch config(s) missing`
+                : '';
+              showToast(`Updated (${res.nodes_count} nodes)${warn}`);
+            } else {
+              showToast(res.error || 'Update failed');
+            }
           }
         });
       }
@@ -1401,8 +1445,15 @@ function renderStandardGroupInfoStrip() {
       $('sub-strip-refresh').disabled = true;
       const res = await api(`/api/subscriptions/${sub.id}/refresh`, { method: 'POST' });
       $('sub-strip-refresh').disabled = false;
-      showToast(res.ok ? `Updated (${res.nodes_count} nodes)` : res.error || 'Update failed');
       await refreshState();
+      if (res.ok) {
+        const warn = lastSeenAutoSwitchIssueCount > 0
+          ? ` · ⚠ ${lastSeenAutoSwitchIssueCount} Auto-Switch config(s) missing`
+          : '';
+        showToast(`Updated (${res.nodes_count} nodes)${warn}`);
+      } else {
+        showToast(res.error || 'Update failed');
+      }
     };
   } else {
     subMeta.classList.add('hidden');
@@ -1435,14 +1486,11 @@ function getLbBestLatency(lb) {
   return { best, anyPending };
 }
 
-async function testLoadBalancerMembers(lb) {
-  const targetId = $('test-target-select').value;
-  for (const pid of lb.proxy_ids) {
-    latencyMap.set(pid, { pending: true });
-  }
-  renderCurrentProxiesView();
-  await Promise.all(
-    lb.proxy_ids.map(async (pid) => {
+async function runBoundedBatchPing(ids, targetId, onEachDone) {
+  const queue = [...ids];
+  const workers = Array.from({ length: Math.min(8, queue.length) }, async () => {
+    while (queue.length > 0) {
+      const pid = queue.shift();
       try {
         const res = await api(`/api/profiles/${pid}/test`, {
           method: 'POST',
@@ -1452,9 +1500,21 @@ async function testLoadBalancerMembers(lb) {
       } catch (e) {
         latencyMap.set(pid, { ok: false, error: e.message });
       }
-      renderCurrentProxiesView();
-    })
-  );
+      if (onEachDone) onEachDone();
+    }
+  });
+  await Promise.all(workers);
+}
+
+async function testLoadBalancerMembers(lb) {
+  const targetId = $('test-target-select').value;
+  for (const pid of lb.proxy_ids) {
+    latencyMap.set(pid, { pending: true });
+  }
+  renderCurrentProxiesView();
+  await runBoundedBatchPing(lb.proxy_ids, targetId, () => {
+    renderCurrentProxiesView();
+  });
 }
 
 async function toggleDedicatedProxyMode(entity, apiUrl, entityLabel) {
@@ -2315,6 +2375,15 @@ function getTargetLatencyStatus(targetId) {
   if (!cfg || !targetId || targetId === 'direct' || targetId === 'reject') return null;
   const lb = (cfg.load_balancers || []).find((x) => x.id === targetId);
   if (lb) {
+    if (!lb.proxy_ids || lb.proxy_ids.length === 0) {
+      return {
+        text: 'Empty',
+        cls: 'lat-bad',
+        failed: true,
+        broken: true,
+        title: 'All configs in this Load Balancer were removed — click to replace'
+      };
+    }
     let best = null;
     let anyPending = false;
     let anyTested = false;
@@ -2331,7 +2400,15 @@ function getTargetLatencyStatus(targetId) {
     return { text: 'Test', cls: 'lat-idle', failed: false };
   }
   const p = (cfg.profiles || []).find((x) => x.id === targetId);
-  if (!p) return { text: 'Missing', cls: 'lat-bad', failed: true };
+  if (!p) {
+    return {
+      text: 'Removed',
+      cls: 'lat-bad',
+      failed: true,
+      broken: true,
+      title: 'This config was removed — click to replace'
+    };
+  }
   const lat = latencyMap.get(p.id);
   if (!lat) return { text: 'Test', cls: 'lat-idle', failed: false };
   if (lat.pending) return { text: '...', cls: 'lat-idle', failed: false };
@@ -2377,11 +2454,20 @@ async function bulkReplaceAutoSwitchTarget(oldTargetId, newTargetId) {
   showToast(`✓ Replaced "${oldMeta.label}" → "${newMeta.label}" in ${parts.join(' + ')}`);
 }
 
+let lastSeenAutoSwitchIssueCount = 0;
+
 function collectUsedAutoSwitchTargets(config) {
   const usageMap = new Map();
   const ensureSlot = (tid) => {
     if (!tid || tid === 'direct' || tid === 'reject') return null;
-    if (!usageMap.has(tid)) usageMap.set(tid, { id: tid, ruleCount: 0, isFallback: false });
+    if (!usageMap.has(tid)) {
+      usageMap.set(tid, {
+        id: tid,
+        ruleCount: 0,
+        isFallback: false,
+        broken: isAutoSwitchTargetBroken(config, tid).broken
+      });
+    }
     return usageMap.get(tid);
   };
   for (const r of config.rules || []) {
@@ -2390,16 +2476,66 @@ function collectUsedAutoSwitchTargets(config) {
   }
   const fbSlot = ensureSlot(config.auto_fallback_target);
   if (fbSlot) fbSlot.isFallback = true;
-  return [...usageMap.values()].sort((a, b) => b.ruleCount - a.ruleCount);
+  return [...usageMap.values()].sort((a, b) => {
+    const brokenDiff = Number(b.broken) - Number(a.broken);
+    if (brokenDiff !== 0) return brokenDiff;
+    return b.ruleCount - a.ruleCount;
+  });
+}
+
+function updateAutoSwitchIssueBadges(issueCount) {
+  const topTile = $('nav-tile-autoswitch');
+  const topBadge = $('badge-autoswitch-issues');
+  if (topBadge) {
+    topBadge.textContent = String(issueCount);
+    topBadge.classList.toggle('hidden', issueCount === 0);
+    topBadge.title =
+      issueCount > 0
+        ? `${issueCount} config(s) used in Auto-Switch rules were removed and need editing`
+        : '';
+  }
+  if (topTile) {
+    topTile.classList.toggle('has-alert', issueCount > 0);
+  }
+
+  const panel = $('as-used-targets-panel');
+  const secBadge = $('as-used-issue-badge');
+  const subtitle = $('as-used-subtitle');
+  if (secBadge) {
+    secBadge.textContent = String(issueCount);
+    secBadge.classList.toggle('hidden', issueCount === 0);
+    secBadge.title =
+      issueCount > 0
+        ? `${issueCount} config(s) in Active Configs in Rules were removed`
+        : '';
+  }
+  if (panel) {
+    panel.classList.toggle('has-issues', issueCount > 0);
+  }
+  if (subtitle) {
+    subtitle.classList.toggle('has-issues', issueCount > 0);
+    subtitle.textContent =
+      issueCount > 0
+        ? `${issueCount} config(s) removed — click Replace to update rules`
+        : 'Test health or replace a config across all its rules in 1 click';
+  }
+
+  if (issueCount > lastSeenAutoSwitchIssueCount && typeof setUsedTargetsExpanded === 'function') {
+    setUsedTargetsExpanded(true);
+  }
+  lastSeenAutoSwitchIssueCount = issueCount;
 }
 
 function renderAutoSwitchUsedTargets(config) {
   const panel = $('as-used-targets-panel');
   const listEl = $('as-used-targets-list');
   const cntEl = $('as-used-count');
-  if (!panel || !listEl) return;
 
   const used = collectUsedAutoSwitchTargets(config);
+  const issueCount = used.filter((u) => u.broken).length;
+  updateAutoSwitchIssueBadges(issueCount);
+
+  if (!panel || !listEl) return;
   if (used.length === 0) {
     panel.classList.add('hidden');
     return;
@@ -2412,7 +2548,7 @@ function renderAutoSwitchUsedTargets(config) {
     const meta = getTargetDisplayMeta(u.id);
     const lat = getTargetLatencyStatus(u.id);
     const card = document.createElement('div');
-    card.className = `as-used-card${lat?.failed ? ' as-used-bad' : ''}`;
+    card.className = `as-used-card${lat?.failed ? ' as-used-bad' : ''}${u.broken ? ' as-used-missing' : ''}`;
     card.style.borderLeft = `3px solid ${meta.color}`;
 
     const dot = document.createElement('span');
@@ -2434,17 +2570,14 @@ function renderAutoSwitchUsedTargets(config) {
     cntBadge.title = `Click to filter rules using "${meta.label}"`;
     cntBadge.onclick = () => {
       const cur = $('rules-filter').value.trim();
-      const targetName = meta.label.replace(/^⚡\s*/, '').replace(/\s*\([^)]*\)$/, '').trim();
+      const targetName = meta.label
+        .replace(/^(?:⚡|⚠)\s*/, '')
+        .replace(/\s*\((?:Removed|Empty)\)$/i, '')
+        .replace(/\s*\([^)]*\)$/, '')
+        .trim();
       $('rules-filter').value = cur.toLowerCase() === targetName.toLowerCase() ? '' : targetName;
       renderRules();
     };
-
-    const pingBtn = document.createElement('button');
-    pingBtn.type = 'button';
-    pingBtn.className = `rule-ping-btn mono ${lat?.cls || 'lat-idle'}`;
-    pingBtn.textContent = lat?.text || 'Test';
-    pingBtn.title = lat?.title ? `${lat.title} (click to re-test)` : `Click to test "${meta.label}"`;
-    pingBtn.onclick = () => testAutoSwitchTarget(u.id);
 
     const swapBtn = document.createElement('button');
     swapBtn.type = 'button';
@@ -2462,6 +2595,21 @@ function renderAutoSwitchUsedTargets(config) {
       );
     };
 
+    const pingBtn = document.createElement('button');
+    pingBtn.type = 'button';
+    pingBtn.className = `rule-ping-btn mono ${lat?.cls || 'lat-idle'}`;
+    pingBtn.textContent = lat?.text || 'Test';
+    if (u.broken) {
+      pingBtn.title = lat?.title || 'This config was removed — click to replace';
+      pingBtn.onclick = (ev) => {
+        ev.stopPropagation();
+        swapBtn.click();
+      };
+    } else {
+      pingBtn.title = lat?.title ? `${lat.title} (click to re-test)` : `Click to test "${meta.label}"`;
+      pingBtn.onclick = () => testAutoSwitchTarget(u.id);
+    }
+
     card.append(dot, name, cntBadge, pingBtn, swapBtn);
     listEl.appendChild(card);
   }
@@ -2470,17 +2618,18 @@ function renderAutoSwitchUsedTargets(config) {
 function renderRules() {
   const { config } = appState;
   const lbs = config.load_balancers || [];
+  const validLbs = lbs.filter((lb) => lb.enabled && (lb.proxy_ids || []).length > 0);
   const validTargets = new Set([
     'direct',
     'reject',
-    ...lbs.map((lb) => lb.id),
+    ...validLbs.map((lb) => lb.id),
     ...config.profiles.map((p) => p.id)
   ]);
 
   renderPickerTrigger($('fallback-picker-btn'), $('fallback-picker-label'), config.auto_fallback_target || 'direct');
 
   if (!nrSelectedTarget || !validTargets.has(nrSelectedTarget)) {
-    nrSelectedTarget = config.profiles[0]?.id || lbs[0]?.id || 'direct';
+    nrSelectedTarget = config.profiles[0]?.id || validLbs[0]?.id || 'direct';
   }
   renderPickerTrigger($('nr-target-picker-btn'), $('nr-target-picker-label'), nrSelectedTarget);
   updateRuleBuilderHints();
@@ -2518,8 +2667,9 @@ function renderRules() {
   }
 
   for (const { r, i } of rows) {
+    const rowBroken = isAutoSwitchTargetBroken(config, r.target).broken;
     const row = document.createElement('div');
-    row.className = `rule-row${r.enabled ? '' : ' disabled'}`;
+    row.className = `rule-row${r.enabled ? '' : ' disabled'}${rowBroken ? ' rule-row-missing' : ''}`;
 
     const order = document.createElement('div');
     order.className = 'order-btns';
@@ -2595,11 +2745,19 @@ function renderRules() {
       tping.type = 'button';
       tping.className = `rule-ping-btn mono ${tlat.cls}`;
       tping.textContent = tlat.text;
-      tping.title = tlat.title ? `${tlat.title} (click to test)` : 'Click to test this config';
-      tping.onclick = (ev) => {
-        ev.stopPropagation();
-        testAutoSwitchTarget(r.target);
-      };
+      if (tlat.broken) {
+        tping.title = tlat.title || 'This config was removed — click to choose another config';
+        tping.onclick = (ev) => {
+          ev.stopPropagation();
+          tbtn.click();
+        };
+      } else {
+        tping.title = tlat.title ? `${tlat.title} (click to test)` : 'Click to test this config';
+        tping.onclick = (ev) => {
+          ev.stopPropagation();
+          testAutoSwitchTarget(r.target);
+        };
+      }
       targetWrap.appendChild(tping);
     }
 
@@ -2894,7 +3052,14 @@ function openProxyModal(p = null) {
   $('pm-fp').value = p?.fingerprint || 'chrome';
   $('pm-pbk').value = p?.reality_public_key || '';
   $('pm-sid').value = p?.reality_short_id || '';
-  $('pm-ws-path').value = p?.ws_path || '/';
+  if (p?.transport === 'grpc') {
+    $('pm-ws-path').value = p.grpc_service_name || (p.ws_path && p.ws_path !== '/' ? p.ws_path.replace(/^\//, '') : '') || '';
+  } else if (p?.transport === 'ws' && p?.ws_early_data > 0 && !(p?.ws_path || '').includes('ed=')) {
+    const baseP = p.ws_path || '/';
+    $('pm-ws-path').value = `${baseP}${baseP.includes('?') ? '&' : '?'}ed=${p.ws_early_data}`;
+  } else {
+    $('pm-ws-path').value = p?.ws_path || '/';
+  }
   $('pm-ws-host').value = p?.ws_host || '';
   $('pm-obfs').value = p?.obfs || '';
   $('pm-obfs-pw').value = p?.obfs_password || '';
@@ -2934,6 +3099,9 @@ function switchPage(page) {
   ['proxies', 'autoswitch', 'activity'].forEach((p) =>
     $(`page-${p}`).classList.toggle('hidden', p !== page)
   );
+  if (page === 'autoswitch' && lastSeenAutoSwitchIssueCount > 0 && !usedTargetsExpanded) {
+    setUsedTargetsExpanded(true);
+  }
 }
 
 document.querySelectorAll('.top-tile[data-page]').forEach((btn) => {
@@ -3487,19 +3655,10 @@ $('btn-test-all').onclick = async () => {
   const targetId = $('test-target-select').value;
   for (const p of toTest) latencyMap.set(p.id, { pending: true });
   renderCurrentProxiesView();
-  await Promise.all(
-    toTest.map(async (p) => {
-      try {
-        const res = await api(`/api/profiles/${p.id}/test`, {
-          method: 'POST',
-          body: { target_id: targetId }
-        });
-        latencyMap.set(p.id, res);
-      } catch (e) {
-        latencyMap.set(p.id, { ok: false, error: e.message });
-      }
-      renderCurrentProxiesView();
-    })
+  await runBoundedBatchPing(
+    toTest.map((p) => p.id),
+    targetId,
+    () => renderCurrentProxiesView()
   );
 };
 
@@ -4034,7 +4193,7 @@ $('pm-save').onclick = async () => {
     fingerprint: $('pm-fp').value.trim(),
     reality_public_key: $('pm-pbk').value.trim(),
     reality_short_id: $('pm-sid').value.trim(),
-    ws_path: $('pm-ws-path').value.trim(),
+    ws_path: $('pm-transport').value === 'grpc' ? '/' : ($('pm-ws-path').value.trim() || '/'),
     ws_host: $('pm-ws-host').value.trim(),
     grpc_service_name: $('pm-transport').value === 'grpc' ? $('pm-ws-path').value.trim().replace(/^\//, '') : '',
     obfs: $('pm-obfs').value.trim(),

@@ -23,7 +23,7 @@ const EMBEDDED_SINGBOX_GZ: &[u8] = include_bytes!("../bundled/sing-box.gz");
 const EMBEDDED_SINGBOX_GZ: &[u8] = include_bytes!("../bundled/sing-box-windows.exe.gz");
 #[cfg(target_os = "windows")]
 const EMBEDDED_WINTUN_GZ: &[u8] = include_bytes!("../bundled/wintun.dll.gz");
-const SINGBOX_BUNDLED_VERSION: &str = "1.14.4";
+const SINGBOX_BUNDLED_VERSION: &str = "1.14.8";
 
 #[derive(Debug, Default, Clone)]
 pub struct SingBoxRuntimePorts {
@@ -141,8 +141,43 @@ fn parse_alpn_vec(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn sanitize_utls_fingerprint(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "chrome" | "chrome_auto" | "chrome_psk" => Some("chrome"),
+        "firefox" => Some("firefox"),
+        "edge" => Some("edge"),
+        "safari" => Some("safari"),
+        "360" => Some("360"),
+        "qq" => Some("qq"),
+        "ios" => Some("ios"),
+        "android" => Some("android"),
+        "random" => Some("random"),
+        "randomized" => Some("randomized"),
+        _ => None,
+    }
+}
+
+fn sanitize_reality_short_id(raw: &str) -> String {
+    let hex_only: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(16)
+        .collect();
+    hex_only.to_ascii_lowercase()
+}
+
+fn first_clean_host(raw: &str) -> &str {
+    raw.split(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+}
+
 fn build_tls_block(p: &ProxyProfile, force_enabled: bool, allow_utls: bool) -> Option<Value> {
-    if !force_enabled && (p.security == "none" || p.security.is_empty()) {
+    let sec = p.security.trim().to_ascii_lowercase();
+    if !force_enabled && (sec == "none" || sec.is_empty()) {
         return None;
     }
 
@@ -151,10 +186,13 @@ fn build_tls_block(p: &ProxyProfile, force_enabled: bool, allow_utls: bool) -> O
         "insecure": p.allow_insecure
     });
 
+    // Prefer explicit SNI -> transport Host header (crucial for CDN/Cloudflare configs) -> server host
     let server_name = if !p.sni.trim().is_empty() {
-        p.sni.trim()
+        first_clean_host(&p.sni)
+    } else if !p.ws_host.trim().is_empty() {
+        first_clean_host(&p.ws_host)
     } else {
-        p.server.trim()
+        first_clean_host(&p.server)
     };
     if !server_name.is_empty() {
         tls["server_name"] = json!(server_name);
@@ -165,37 +203,100 @@ fn build_tls_block(p: &ProxyProfile, force_enabled: bool, allow_utls: bool) -> O
         tls["alpn"] = json!(alpn);
     }
 
-    if allow_utls && !p.fingerprint.trim().is_empty() {
+    let is_reality = sec == "reality";
+    if is_reality {
+        // Reality in sing-box strictly requires uTLS enabled
+        let fp = sanitize_utls_fingerprint(&p.fingerprint).unwrap_or("chrome");
         tls["utls"] = json!({
             "enabled": true,
-            "fingerprint": p.fingerprint.trim()
+            "fingerprint": fp
         });
-    }
-
-    if p.security == "reality" {
         tls["reality"] = json!({
             "enabled": true,
             "public_key": p.reality_public_key.trim(),
-            "short_id": p.reality_short_id.trim()
+            "short_id": sanitize_reality_short_id(&p.reality_short_id)
         });
+    } else if allow_utls {
+        if let Some(fp) = sanitize_utls_fingerprint(&p.fingerprint) {
+            tls["utls"] = json!({
+                "enabled": true,
+                "fingerprint": fp
+            });
+        }
     }
 
     Some(tls)
 }
 
+fn ensure_leading_slash(path: &str) -> String {
+    let t = path.trim();
+    if t.is_empty() {
+        "/".to_string()
+    } else if t.starts_with('/') {
+        t.to_string()
+    } else {
+        format!("/{t}")
+    }
+}
+
+fn effective_transport_host(p: &ProxyProfile) -> &str {
+    if !p.ws_host.trim().is_empty() {
+        p.ws_host.trim()
+    } else if !p.sni.trim().is_empty() {
+        p.sni.trim()
+    } else {
+        ""
+    }
+}
+
+fn parse_hy2_server_ports(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let t = part.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = t.split_once(['-', ':']) {
+            if let (Ok(p1), Ok(p2)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+                if p1 > 0 && p2 > 0 {
+                    let (lo, hi) = if p1 <= p2 { (p1, p2) } else { (p2, p1) };
+                    out.push(format!("{lo}:{hi}"));
+                }
+            }
+        } else if let Ok(single) = t.parse::<u16>() {
+            if single > 0 {
+                out.push(format!("{single}:{single}"));
+            }
+        }
+    }
+    out
+}
+
 fn build_transport_block(p: &ProxyProfile) -> Option<Value> {
-    match p.transport.as_str() {
-        "ws" => {
+    match p.transport.trim().to_ascii_lowercase().as_str() {
+        "ws" | "websocket" => {
+            let (clean_path, ed_from_path) =
+                crate::uri_parser::split_ws_path_early_data(&p.ws_path);
+            let early_data = if p.ws_early_data > 0 {
+                p.ws_early_data
+            } else {
+                ed_from_path
+            };
             let mut ws = json!({
                 "type": "ws",
-                "path": if p.ws_path.is_empty() { "/" } else { &p.ws_path }
+                "path": clean_path
             });
-            if !p.ws_host.trim().is_empty() {
-                ws["headers"] = json!({ "Host": p.ws_host.trim() });
+            let host = first_clean_host(effective_transport_host(p));
+            if !host.is_empty() {
+                ws["headers"] = json!({ "Host": host });
+            }
+            if early_data > 0 {
+                ws["max_early_data"] = json!(early_data);
+                ws["early_data_header_name"] = json!("Sec-WebSocket-Protocol");
             }
             Some(ws)
         }
-        "grpc" => Some(json!({
+        "grpc" | "gun" => Some(json!({
             "type": "grpc",
             "service_name": if !p.grpc_service_name.trim().is_empty() {
                 p.grpc_service_name.trim()
@@ -206,23 +307,24 @@ fn build_transport_block(p: &ProxyProfile) -> Option<Value> {
         "httpupgrade" => {
             let mut hu = json!({
                 "type": "httpupgrade",
-                "path": if p.ws_path.is_empty() { "/" } else { &p.ws_path }
+                "path": ensure_leading_slash(&p.ws_path)
             });
-            if !p.ws_host.trim().is_empty() {
-                hu["host"] = json!(p.ws_host.trim());
+            let host = first_clean_host(effective_transport_host(p));
+            if !host.is_empty() {
+                hu["host"] = json!(host);
             }
             Some(hu)
         }
-        "http" => {
+        "http" | "h2" => {
             let mut h2 = json!({
                 "type": "http",
-                "path": if p.ws_path.is_empty() { "/" } else { &p.ws_path }
+                "path": ensure_leading_slash(&p.ws_path)
             });
-            if !p.ws_host.trim().is_empty() {
-                let hosts: Vec<String> = p
-                    .ws_host
+            let raw_hosts = effective_transport_host(p);
+            if !raw_hosts.is_empty() {
+                let hosts: Vec<String> = raw_hosts
                     .split(',')
-                    .map(|s| s.trim().to_string())
+                    .map(|s| s.trim().trim_matches(|c| c == '[' || c == ']').to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
                 if !hosts.is_empty() {
@@ -231,11 +333,18 @@ fn build_transport_block(p: &ProxyProfile) -> Option<Value> {
             }
             Some(h2)
         }
+        "quic" => Some(json!({ "type": "quic" })),
         _ => None,
     }
 }
 
-pub fn profile_to_wireguard_endpoint(p: &ProxyProfile) -> Value {
+pub fn profile_to_wireguard_endpoint(p: &ProxyProfile) -> Option<Value> {
+    if p.server.trim().is_empty()
+        || p.private_key.trim().is_empty()
+        || p.wg_public_key.trim().is_empty()
+    {
+        return None;
+    }
     let mut addresses: Vec<String> = p
         .wg_local_address
         .split(',')
@@ -275,17 +384,24 @@ pub fn profile_to_wireguard_endpoint(p: &ProxyProfile) -> Value {
         peer["reserved"] = json!(res_bytes);
     }
 
-    json!({
+    Some(json!({
         "type": "wireguard",
         "tag": p.id,
         "address": addresses,
         "private_key": p.private_key.trim(),
         "mtu": if p.mtu < 1200 { 1280 } else { p.mtu },
         "peers": [peer]
-    })
+    }))
 }
 
 pub fn profile_to_outbound(p: &ProxyProfile, wdns_ports: &HashMap<String, u16>) -> Option<Value> {
+    if p.protocol != Protocol::WhiteDns
+        && p.protocol != Protocol::Wireguard
+        && (p.server.trim().is_empty() || p.port == 0)
+    {
+        return None;
+    }
+
     match p.protocol {
         Protocol::Wireguard => None, // Handled via endpoints[]
         Protocol::WhiteDns => {
@@ -299,15 +415,31 @@ pub fn profile_to_outbound(p: &ProxyProfile, wdns_ports: &HashMap<String, u16>) 
             }))
         }
         Protocol::Vless => {
+            if p.uuid.trim().is_empty() {
+                return None;
+            }
+            if p.security.trim().eq_ignore_ascii_case("reality")
+                && p.reality_public_key.trim().is_empty()
+            {
+                return None;
+            }
             let mut out = json!({
                 "type": "vless",
                 "tag": p.id,
                 "server": p.server.trim(),
                 "server_port": p.port,
-                "uuid": p.uuid.trim()
+                "uuid": p.uuid.trim(),
+                "packet_encoding": "xudp"
             });
-            if !p.flow.trim().is_empty() {
-                out["flow"] = json!(p.flow.trim());
+            let norm_flow = crate::uri_parser::normalize_vless_flow(&p.flow);
+            let is_tcp = p.transport.trim().is_empty()
+                || p.transport.trim().eq_ignore_ascii_case("tcp");
+            let has_tls = matches!(
+                p.security.trim().to_ascii_lowercase().as_str(),
+                "tls" | "reality"
+            );
+            if norm_flow == "xtls-rprx-vision" && is_tcp && has_tls {
+                out["flow"] = json!("xtls-rprx-vision");
             }
             if let Some(tls) = build_tls_block(p, false, true) {
                 out["tls"] = tls;
@@ -318,14 +450,18 @@ pub fn profile_to_outbound(p: &ProxyProfile, wdns_ports: &HashMap<String, u16>) 
             Some(out)
         }
         Protocol::Vmess => {
+            if p.uuid.trim().is_empty() {
+                return None;
+            }
             let mut out = json!({
                 "type": "vmess",
                 "tag": p.id,
                 "server": p.server.trim(),
                 "server_port": p.port,
                 "uuid": p.uuid.trim(),
-                "security": if p.vmess_cipher.is_empty() { "auto" } else { &p.vmess_cipher },
-                "alter_id": p.alter_id
+                "security": crate::uri_parser::normalize_vmess_cipher(&p.vmess_cipher),
+                "alter_id": p.alter_id,
+                "packet_encoding": "xudp"
             });
             if let Some(tls) = build_tls_block(p, false, true) {
                 out["tls"] = tls;
@@ -336,6 +472,11 @@ pub fn profile_to_outbound(p: &ProxyProfile, wdns_ports: &HashMap<String, u16>) 
             Some(out)
         }
         Protocol::Trojan => {
+            if p.security.trim().eq_ignore_ascii_case("reality")
+                && p.reality_public_key.trim().is_empty()
+            {
+                return None;
+            }
             let mut out = json!({
                 "type": "trojan",
                 "tag": p.id,
@@ -343,7 +484,9 @@ pub fn profile_to_outbound(p: &ProxyProfile, wdns_ports: &HashMap<String, u16>) 
                 "server_port": p.port,
                 "password": p.password
             });
-            if let Some(tls) = build_tls_block(p, false, true) {
+            // Trojan defaults to TLS unless explicitly set to "none"
+            let force_tls = !p.security.trim().eq_ignore_ascii_case("none");
+            if let Some(tls) = build_tls_block(p, force_tls, true) {
                 out["tls"] = tls;
             }
             if let Some(tr) = build_transport_block(p) {
@@ -351,14 +494,25 @@ pub fn profile_to_outbound(p: &ProxyProfile, wdns_ports: &HashMap<String, u16>) 
             }
             Some(out)
         }
-        Protocol::Shadowsocks => Some(json!({
-            "type": "shadowsocks",
-            "tag": p.id,
-            "server": p.server.trim(),
-            "server_port": p.port,
-            "method": if p.ss_method.trim().is_empty() { "aes-256-gcm" } else { p.ss_method.trim() },
-            "password": p.password
-        })),
+        Protocol::Shadowsocks => {
+            let method = crate::uri_parser::normalize_ss_method_checked(&p.ss_method).ok()?;
+            let mut out = json!({
+                "type": "shadowsocks",
+                "tag": p.id,
+                "server": p.server.trim(),
+                "server_port": p.port,
+                "method": method,
+                "password": p.password
+            });
+            let plug = p.ss_plugin.trim().to_ascii_lowercase();
+            if matches!(plug.as_str(), "obfs-local" | "v2ray-plugin") {
+                out["plugin"] = json!(plug);
+                if !p.ss_plugin_opts.trim().is_empty() {
+                    out["plugin_opts"] = json!(p.ss_plugin_opts.trim());
+                }
+            }
+            Some(out)
+        }
         Protocol::Hysteria2 => {
             let mut out = json!({
                 "type": "hysteria2",
@@ -367,6 +521,10 @@ pub fn profile_to_outbound(p: &ProxyProfile, wdns_ports: &HashMap<String, u16>) 
                 "server_port": p.port,
                 "password": p.password
             });
+            let hop_ports = parse_hy2_server_ports(&p.hy2_ports);
+            if !hop_ports.is_empty() {
+                out["server_ports"] = json!(hop_ports);
+            }
             if !p.obfs.trim().is_empty() && p.obfs.trim() != "none" {
                 out["obfs"] = json!({
                     "type": "salamander",
@@ -723,6 +881,7 @@ fn build_process_match_rule(pat: &str) -> Value {
                     "process_name": [
                         "chrome",
                         "chrome.exe",
+                        "Chrome.exe",
                         "google-chrome",
                         "google-chrome-stable",
                         "google-chrome-beta",
@@ -731,9 +890,9 @@ fn build_process_match_rule(pat: &str) -> Value {
                 },
                 {
                     "process_path_regex": [
-                        "^/opt/google/chrome(-beta|-unstable)?/chrome(\\s+\\(deleted\\))?$",
-                        "^/app/extra/chrome(\\s+\\(deleted\\))?$",
-                        "(^|/)google-chrome(-stable|-beta|-unstable)?(\\s+\\(deleted\\))?$"
+                        r"(?i)^/opt/google/chrome(-beta|-unstable)?/chrome(\s+\(deleted\))?$",
+                        r"(?i)^/app/extra/chrome(\s+\(deleted\))?$",
+                        r"(?i)(^|[\\/])(google-)?chrome(-stable|-beta|-unstable)?(\.exe)?(\s+\(deleted\))?$"
                     ]
                 }
             ]
@@ -751,6 +910,7 @@ fn build_process_match_rule(pat: &str) -> Value {
                     "process_name": [
                         "firefox",
                         "firefox.exe",
+                        "Firefox.exe",
                         "firefox-bin",
                         "firefox-esr",
                         "firefox-developer-edition",
@@ -759,9 +919,9 @@ fn build_process_match_rule(pat: &str) -> Value {
                 },
                 {
                     "process_path_regex": [
-                        "^/usr/lib/firefox(-esr|-developer-edition|-nightly)?/firefox(-bin)?(\\s+\\(deleted\\))?$",
-                        "^/app/lib/firefox/firefox(-bin)?(\\s+\\(deleted\\))?$",
-                        "(^|/)firefox(-bin|-esr|-developer-edition|-nightly)?(\\s+\\(deleted\\))?$"
+                        r"(?i)^/usr/lib/firefox(-esr|-developer-edition|-nightly)?/firefox(-bin)?(\s+\(deleted\))?$",
+                        r"(?i)^/app/lib/firefox/firefox(-bin)?(\s+\(deleted\))?$",
+                        r"(?i)(^|[\\/])firefox(-bin|-esr|-developer-edition|-nightly)?(\.exe)?(\s+\(deleted\))?$"
                     ]
                 }
             ]
@@ -771,11 +931,12 @@ fn build_process_match_rule(pat: &str) -> Value {
             "mode": "or",
             "rules": [
                 {
-                    "process_name": ["antigravity", "antigravity.exe", "Antigravity"]
+                    "process_name": ["antigravity", "antigravity.exe", "Antigravity", "Antigravity.exe"]
                 },
                 {
                     "process_path_regex": [
-                        "(?i)/\\.?antigravity[^/]*/"
+                        r"(?i)[\\/]\.?antigravity[^\\/]*[\\/]",
+                        r"(?i)(^|[\\/])antigravity(\.exe)?(\s+\(deleted\))?$"
                     ]
                 }
             ]
@@ -785,12 +946,12 @@ fn build_process_match_rule(pat: &str) -> Value {
             "mode": "or",
             "rules": [
                 {
-                    "process_name": ["brave", "brave.exe", "brave-browser", "brave-browser-stable"]
+                    "process_name": ["brave", "brave.exe", "Brave.exe", "brave-browser", "brave-browser-stable"]
                 },
                 {
                     "process_path_regex": [
-                        "^/opt/brave\\.com/brave(-beta|-nightly)?/brave(\\s+\\(deleted\\))?$",
-                        "(^|/)brave(-browser|-browser-stable)?(\\s+\\(deleted\\))?$"
+                        r"(?i)^/opt/brave\.com/brave(-beta|-nightly)?/brave(\s+\(deleted\))?$",
+                        r"(?i)(^|[\\/])brave(-browser|-browser-stable)?(\.exe)?(\s+\(deleted\))?$"
                     ]
                 }
             ]
@@ -816,7 +977,8 @@ fn build_process_match_rule(pat: &str) -> Value {
                 },
                 {
                     "process_path_regex": [
-                        "^/opt/microsoft/msedge(-beta|-dev)?/msedge(\\s+\\(deleted\\))?$"
+                        r"(?i)^/opt/microsoft/msedge(-beta|-dev)?/msedge(\s+\(deleted\))?$",
+                        r"(?i)(^|[\\/])(msedge|microsoft-edge(-stable|-beta|-dev)?)(\.exe)?(\s+\(deleted\))?$"
                     ]
                 }
             ]
@@ -826,12 +988,13 @@ fn build_process_match_rule(pat: &str) -> Value {
             "mode": "or",
             "rules": [
                 {
-                    "process_name": ["chromium", "chromium-browser", "chromium.exe"]
+                    "process_name": ["chromium", "chromium-browser", "chromium.exe", "Chromium.exe"]
                 },
                 {
                     "process_path_regex": [
-                        "^/usr/lib/chromium(-browser)?/chromium(-browser)?(\\s+\\(deleted\\))?$",
-                        "^/snap/chromium/.*"
+                        r"(?i)^/usr/lib/chromium(-browser)?/chromium(-browser)?(\s+\(deleted\))?$",
+                        r"^/snap/chromium/.*",
+                        r"(?i)(^|[\\/])chromium(-browser)?(\.exe)?(\s+\(deleted\))?$"
                     ]
                 }
             ]
@@ -841,23 +1004,33 @@ fn build_process_match_rule(pat: &str) -> Value {
             "mode": "or",
             "rules": [
                 {
-                    "process_name": ["Telegram", "telegram-desktop", "Telegram.exe"]
+                    "process_name": ["Telegram", "telegram", "telegram-desktop", "Telegram.exe", "telegram.exe"]
                 },
                 {
                     "process_path_regex": [
-                        "(?i)(^|/)telegram(-desktop)?(\\s+\\(deleted\\))?$"
+                        r"(?i)(^|[\\/])telegram(-desktop)?(\.exe)?(\s+\(deleted\))?$"
                     ]
                 }
             ]
         }),
         _ => {
-            let escaped = escape_regex_literal(trimmed);
+            let stem = trimmed
+                .strip_suffix(".exe")
+                .or_else(|| trimmed.strip_suffix(".EXE"))
+                .unwrap_or(trimmed);
+            let escaped_stem = escape_regex_literal(stem);
+            let mut names = vec![trimmed.to_string()];
+            if stem != trimmed {
+                names.push(stem.to_string());
+            } else {
+                names.push(format!("{stem}.exe"));
+            }
             json!({
                 "type": "logical",
                 "mode": "or",
                 "rules": [
-                    { "process_name": [trimmed] },
-                    { "process_path_regex": [format!(r"(^|/){escaped}(\s+\(deleted\))?$")] }
+                    { "process_name": names },
+                    { "process_path_regex": [format!(r"(?i)(^|[\\/]){escaped_stem}(\.exe)?(\s+\(deleted\))?$")] }
                 ]
             })
         }
@@ -882,6 +1055,91 @@ fn combine_rule_condition(base_rule: &Value, extra_cond: Value) -> Value {
     }
 }
 
+fn is_usable_upstream_dns_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
+        return false;
+    }
+    // Exclude Xetun TUN subnet (172.19.0.0/30) and censorship sinkhole (10.10.34.0/24)
+    if o[0] == 172 && o[1] == 19 && o[2] == 0 && o[3] <= 3 {
+        return false;
+    }
+    if o[0] == 10 && o[1] == 10 && o[2] == 34 {
+        return false;
+    }
+    true
+}
+
+/// Detect the active physical upstream IPv4 DNS server on Linux and Windows so `dns-direct`
+/// can dial UDP directly through `sing-box`'s interface-bound `direct` dialer without ever
+/// looping back into `tun-in` via `systemd-resolved` (`127.0.0.53`) or Windows `Dnscache` (`svchost.exe`).
+fn detect_system_ipv4_dns() -> Option<String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        for path in ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"] {
+            if let Ok(raw) = fs::read_to_string(path) {
+                for line in raw.lines() {
+                    let trimmed = line.split('#').next().unwrap_or("").trim();
+                    if let Some(rest) = trimmed.strip_prefix("nameserver") {
+                        if let Ok(ip) = rest.trim().parse::<std::net::Ipv4Addr>() {
+                            if is_usable_upstream_dns_ipv4(ip) {
+                                return Some(ip.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "dnsapi")]
+        extern "system" {
+            fn DnsQueryConfig(
+                config: i32,
+                flag: u32,
+                adapter_name: *const u16,
+                reserved: *mut std::ffi::c_void,
+                buffer: *mut u32,
+                buffer_len: *mut u32,
+            ) -> i32;
+        }
+        const DNS_CONFIG_DNS_SERVER_LIST: i32 = 6;
+        let mut buf = [0u32; 34];
+        let mut byte_len = (buf.len() * std::mem::size_of::<u32>()) as u32;
+        let rc = unsafe {
+            DnsQueryConfig(
+                DNS_CONFIG_DNS_SERVER_LIST,
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                &mut byte_len,
+            )
+        };
+        if rc == 0 {
+            let count = (buf[0] as usize).min(buf.len() - 1);
+            for &raw_addr in &buf[1..=count] {
+                let ip = std::net::Ipv4Addr::from(raw_addr.to_ne_bytes());
+                if is_usable_upstream_dns_ipv4(ip) {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+        None
+    }
+}
+
+fn is_profile_usable_in_singbox(p: &ProxyProfile, wdns_ports: &HashMap<String, u16>) -> bool {
+    if p.protocol == Protocol::Wireguard {
+        profile_to_wireguard_endpoint(p).is_some()
+    } else {
+        profile_to_outbound(p, wdns_ports).is_some()
+    }
+}
+
 pub fn generate_singbox_config(cfg: &XetunConfig) -> Result<Value, String> {
     generate_singbox_config_with_runtime(cfg, &SingBoxRuntimePorts::default())
 }
@@ -892,19 +1150,35 @@ pub fn generate_singbox_config_with_runtime(
 ) -> Result<Value, String> {
     let mut outbounds = vec![json!({ "type": "direct", "tag": "direct" })];
     let mut endpoints: Vec<Value> = Vec::new();
+    let mut emitted_profile_ids: HashSet<String> = HashSet::new();
 
     for p in &cfg.profiles {
         if p.protocol == Protocol::Wireguard {
-            endpoints.push(profile_to_wireguard_endpoint(p));
+            if let Some(ep) = profile_to_wireguard_endpoint(p) {
+                endpoints.push(ep);
+                emitted_profile_ids.insert(p.id.clone());
+            }
         } else if let Some(out) = profile_to_outbound(p, &rt.whitedns_ports) {
             outbounds.push(out);
+            emitted_profile_ids.insert(p.id.clone());
         }
     }
 
-    let active_lbs = cfg.referenced_load_balancers();
+    let raw_active_lbs = cfg.referenced_load_balancers();
     let test_url = cfg.active_test_target().url;
+    let mut emitted_lb_ids: HashSet<String> = HashSet::new();
 
-    for lb in &active_lbs {
+    for lb in &raw_active_lbs {
+        let valid_members: Vec<String> = lb
+            .proxy_ids
+            .iter()
+            .filter(|id| emitted_profile_ids.contains(*id))
+            .cloned()
+            .collect();
+        if valid_members.is_empty() {
+            continue;
+        }
+        emitted_lb_ids.insert(lb.id.clone());
         if lb.strategy != "urltest" {
             if let Some(&lb_port) = rt.lb_listen_ports.get(&lb.id) {
                 outbounds.push(json!({
@@ -917,7 +1191,7 @@ pub fn generate_singbox_config_with_runtime(
                 outbounds.push(json!({
                     "type": "urltest",
                     "tag": format!("{}-urltest", lb.id),
-                    "outbounds": lb.proxy_ids,
+                    "outbounds": valid_members,
                     "url": test_url,
                     "interval": "2m"
                 }));
@@ -925,7 +1199,7 @@ pub fn generate_singbox_config_with_runtime(
                 outbounds.push(json!({
                     "type": "urltest",
                     "tag": lb.id,
-                    "outbounds": lb.proxy_ids,
+                    "outbounds": valid_members,
                     "url": test_url,
                     "interval": "2m"
                 }));
@@ -934,7 +1208,7 @@ pub fn generate_singbox_config_with_runtime(
             outbounds.push(json!({
                 "type": "urltest",
                 "tag": lb.id,
-                "outbounds": lb.proxy_ids,
+                "outbounds": valid_members,
                 "url": test_url,
                 "interval": "2m"
             }));
@@ -945,6 +1219,9 @@ pub fn generate_singbox_config_with_runtime(
     let mut lb_internal_rules: Vec<Value> = Vec::new();
 
     for (pid, &mport) in &rt.lb_member_ports {
+        if !emitted_profile_ids.contains(pid) {
+            continue;
+        }
         let tag = format!("lb-in-{pid}");
         inbounds.push(json!({
             "type": "socks",
@@ -958,6 +1235,10 @@ pub fn generate_singbox_config_with_runtime(
         }));
     }
 
+    let uses_tun = !rt.probe_only
+        && (cfg.mode == OperatingMode::Fixed
+            || (cfg.mode == OperatingMode::AutoSwitch && cfg.auto_switch_tun));
+
     if !rt.probe_only {
         if cfg.mode != OperatingMode::Direct {
             inbounds.push(json!({
@@ -967,9 +1248,6 @@ pub fn generate_singbox_config_with_runtime(
                 "listen_port": cfg.mixed_port
             }));
         }
-
-        let uses_tun = cfg.mode == OperatingMode::Fixed
-            || (cfg.mode == OperatingMode::AutoSwitch && cfg.auto_switch_tun);
 
         if uses_tun {
             // Use `mixed` (native OS TCP + gVisor UDP) on Linux for rock-solid HTTP/2 & gRPC
@@ -997,9 +1275,13 @@ pub fn generate_singbox_config_with_runtime(
 
     let mut probe_route_rules: Vec<Value> = Vec::new();
     if let Some(pport) = rt.probe_http_port {
-        if !cfg.profiles.is_empty() {
-            let users: Vec<Value> = cfg
-                .profiles
+        let usable_profiles: Vec<&ProxyProfile> = cfg
+            .profiles
+            .iter()
+            .filter(|p| emitted_profile_ids.contains(&p.id))
+            .collect();
+        if !usable_profiles.is_empty() {
+            let users: Vec<Value> = usable_profiles
                 .iter()
                 .map(|p| json!({ "username": p.id, "password": "xetun-probe" }))
                 .collect();
@@ -1010,7 +1292,7 @@ pub fn generate_singbox_config_with_runtime(
                 "listen_port": pport,
                 "users": users
             }));
-            for p in &cfg.profiles {
+            for p in usable_profiles {
                 probe_route_rules.push(json!({
                     "inbound": ["probe-in"],
                     "auth_user": [p.id],
@@ -1023,7 +1305,7 @@ pub fn generate_singbox_config_with_runtime(
     let mut dedicated_route_rules: Vec<Value> = Vec::new();
     if !rt.probe_only && cfg.mode != OperatingMode::Direct {
         for p in &cfg.profiles {
-            if p.local_port_enabled {
+            if p.local_port_enabled && emitted_profile_ids.contains(&p.id) {
                 if let Some(port) = p.local_port {
                     let tag = format!("port-in-{}", p.id);
                     inbounds.push(json!({
@@ -1039,8 +1321,8 @@ pub fn generate_singbox_config_with_runtime(
                 }
             }
         }
-        for lb in &active_lbs {
-            if lb.local_port_enabled {
+        for lb in &raw_active_lbs {
+            if lb.local_port_enabled && emitted_lb_ids.contains(&lb.id) {
                 if let Some(port) = lb.local_port {
                     let tag = format!("port-in-{}", lb.id);
                     inbounds.push(json!({
@@ -1059,47 +1341,95 @@ pub fn generate_singbox_config_with_runtime(
     }
 
     let valid_target = |t: &str| -> bool {
-        active_lbs.iter().any(|lb| lb.id == t) || cfg.profiles.iter().any(|p| p.id == t)
+        emitted_lb_ids.contains(t) || emitted_profile_ids.contains(t)
     };
 
     let is_socks_lb = |t: &str| -> bool {
-        active_lbs
-            .iter()
-            .any(|lb| lb.id == t && lb.strategy != "urltest" && rt.lb_listen_ports.contains_key(t))
+        emitted_lb_ids.contains(t)
+            && raw_active_lbs
+                .iter()
+                .any(|lb| lb.id == t && lb.strategy != "urltest" && rt.lb_listen_ports.contains_key(t))
     };
 
-    let first_rule_target = cfg
-        .rules
-        .iter()
-        .filter(|r| r.enabled)
-        .map(|r| r.target.as_str())
-        .find(|t| valid_target(t))
-        .map(|s| s.to_string());
+    let mut rule_targets_ordered: Vec<String> = Vec::new();
+    for r in &cfg.rules {
+        if r.enabled && valid_target(&r.target) && !rule_targets_ordered.contains(&r.target) {
+            rule_targets_ordered.push(r.target.clone());
+        }
+    }
 
-    // DNS setup — prefer active working proxy target for dns-remote
+    // DNS setup:
+    // 1. `dns-direct` uses direct UDP to the active upstream IPv4 DNS server (bound directly to
+    //    the physical NIC via `auto_detect_interface`), eliminating TUN `hijack-dns` infinite loops
+    //    on Linux (`strict_route` / `systemd-resolved`) and Windows (`Dnscache` / `svchost.exe`).
+    let dns_direct_entry = if let Some(dns_ip) = detect_system_ipv4_dns() {
+        json!({
+            "tag": "dns-direct",
+            "type": "udp",
+            "server": dns_ip
+        })
+    } else if uses_tun {
+        json!({
+            "tag": "dns-direct",
+            "type": "udp",
+            "server": "8.8.8.8"
+        })
+    } else {
+        json!({
+            "tag": "dns-direct",
+            "type": "local"
+        })
+    };
+
+    let mut dns_servers = vec![dns_direct_entry];
+    let mut created_dns_tags: HashSet<String> = HashSet::new();
+
+    // 2. `dns-remote`: in Auto-Switch with multiple rule proxies, automatically build a failover
+    //    `dns-auto-urltest` outbound so `dns-remote` stays alive even if one proxy goes offline.
     let remote_detour = if cfg.mode == OperatingMode::Fixed && valid_target(&cfg.active_proxy_id) {
         Some(cfg.active_proxy_id.clone())
     } else if valid_target(&cfg.auto_fallback_target) {
         Some(cfg.auto_fallback_target.clone())
-    } else if let Some(rt_target) = first_rule_target {
-        Some(rt_target)
-    } else if let Some(first_lb) = active_lbs.first() {
+    } else if cfg.mode == OperatingMode::AutoSwitch && rule_targets_ordered.len() > 1 {
+        let mut leaf_outbounds: Vec<String> = Vec::new();
+        for t in &rule_targets_ordered {
+            if emitted_profile_ids.contains(t) && !leaf_outbounds.contains(t) {
+                leaf_outbounds.push(t.clone());
+            } else if let Some(lb) = raw_active_lbs.iter().find(|x| &x.id == t) {
+                for pid in &lb.proxy_ids {
+                    if emitted_profile_ids.contains(pid) && !leaf_outbounds.contains(pid) {
+                        leaf_outbounds.push(pid.clone());
+                    }
+                }
+            }
+        }
+        if leaf_outbounds.len() > 1 {
+            outbounds.push(json!({
+                "type": "urltest",
+                "tag": "dns-auto-urltest",
+                "outbounds": leaf_outbounds,
+                "url": test_url,
+                "interval": "2m"
+            }));
+            Some("dns-auto-urltest".to_string())
+        } else {
+            rule_targets_ordered.first().cloned()
+        }
+    } else if let Some(rt_target) = rule_targets_ordered.first() {
+        Some(rt_target.clone())
+    } else if let Some(first_lb) = raw_active_lbs.iter().find(|lb| emitted_lb_ids.contains(&lb.id)) {
         Some(first_lb.id.clone())
     } else if valid_target(&cfg.active_proxy_id) {
         Some(cfg.active_proxy_id.clone())
     } else {
-        cfg.profiles.first().map(|p| p.id.clone())
+        cfg.profiles
+            .iter()
+            .find(|p| emitted_profile_ids.contains(&p.id))
+            .map(|p| p.id.clone())
     };
-
-    let mut dns_servers = vec![json!({
-        "tag": "dns-direct",
-        "type": "local"
-    })];
-    let mut dns_server_tags: HashSet<String> = HashSet::new();
 
     if let Some(detour) = remote_detour {
         let dns_type = dns_transport_for_target(cfg, &detour);
-        dns_server_tags.insert(detour.clone());
         dns_servers.push(json!({
             "tag": "dns-remote",
             "type": dns_type,
@@ -1112,6 +1442,7 @@ pub fn generate_singbox_config_with_runtime(
     let dns_final = if !rt.probe_only
         && has_remote_dns
         && (cfg.mode == OperatingMode::Fixed
+            || cfg.mode == OperatingMode::ProxyOnly
             || (cfg.mode == OperatingMode::AutoSwitch && valid_target(&cfg.auto_fallback_target)))
     {
         "dns-remote"
@@ -1125,7 +1456,7 @@ pub fn generate_singbox_config_with_runtime(
         "server": "dns-direct"
     })];
     let mut route_rule_sets: Vec<Value> = Vec::new();
-    let mut route_rules = vec![json!({ "action": "sniff" })];
+    let mut route_rules = vec![json!({ "action": "sniff", "timeout": "150ms" })];
     // Internal Load-Balancer and Probe sockets jump straight to their assigned proxy outbound
     route_rules.extend(lb_internal_rules);
     route_rules.extend(probe_route_rules);
@@ -1284,7 +1615,7 @@ pub fn generate_singbox_config_with_runtime(
                     if pat.is_empty() {
                         continue;
                     }
-                    // Skip rules referencing a temporarily disabled LB group without erasing the rule
+                    // Skip rules referencing a temporarily disabled LB group or invalid node without erasing the rule
                     if r.target != "direct" && r.target != "reject" && !valid_target(&r.target) {
                         continue;
                     }
@@ -1334,7 +1665,9 @@ pub fn generate_singbox_config_with_runtime(
                         }
                     };
 
-                    if r.target == "direct" && dns_final != "dns-direct" {
+                    if r.target == "direct" {
+                        // Always emit explicit dns-direct rule so top-level direct domain rules are
+                        // never shadowed by lower-priority app/domain proxy DNS rules below them.
                         match r.match_type {
                             RuleMatchType::ProcessName
                             | RuleMatchType::ProcessPath
@@ -1348,40 +1681,28 @@ pub fn generate_singbox_config_with_runtime(
                             }
                             _ => {}
                         }
-                    } else if r.target != "direct" && r.target != "reject" && valid_target(&r.target) {
-                        if !dns_server_tags.contains(&r.target) {
-                            dns_server_tags.insert(r.target.clone());
+                    } else if r.target != "reject" && valid_target(&r.target) {
+                        let target_dns_tag = format!("dns-{}", r.target);
+                        if created_dns_tags.insert(target_dns_tag.clone()) {
                             dns_servers.push(json!({
-                                "tag": format!("dns-{}", r.target),
+                                "tag": target_dns_tag,
                                 "type": dns_transport_for_target(cfg, &r.target),
                                 "server": cfg.remote_dns.trim(),
                                 "detour": r.target
                             }));
                         }
-                        let target_dns_tag = if dns_servers
-                            .iter()
-                            .any(|s| s["tag"] == format!("dns-{}", r.target))
-                        {
-                            format!("dns-{}", r.target)
-                        } else if has_remote_dns {
-                            "dns-remote".to_string()
-                        } else {
-                            "dns-direct".to_string()
-                        };
-                        if target_dns_tag != "dns-direct" {
-                            match r.match_type {
-                                RuleMatchType::ProcessName
-                                | RuleMatchType::ProcessPath
-                                | RuleMatchType::DomainSuffix
-                                | RuleMatchType::DomainExact
-                                | RuleMatchType::DomainKeyword
-                                | RuleMatchType::DomainRegex => {
-                                    let mut dns_rule = rule_obj.clone();
-                                    dns_rule["server"] = json!(target_dns_tag);
-                                    dns_rules.push(dns_rule);
-                                }
-                                _ => {}
+                        match r.match_type {
+                            RuleMatchType::ProcessName
+                            | RuleMatchType::ProcessPath
+                            | RuleMatchType::DomainSuffix
+                            | RuleMatchType::DomainExact
+                            | RuleMatchType::DomainKeyword
+                            | RuleMatchType::DomainRegex => {
+                                let mut dns_rule = rule_obj.clone();
+                                dns_rule["server"] = json!(target_dns_tag);
+                                dns_rules.push(dns_rule);
                             }
+                            _ => {}
                         }
                     }
 
@@ -1410,38 +1731,28 @@ pub fn generate_singbox_config_with_runtime(
                     route_rules.push(rule_obj);
                 }
 
-                // Keep Proxy mode (Mixed port) active alongside Auto-Switch TUN:
-                // Any app explicitly pointed at Mixed port (127.0.0.1:mixed_port) routes through
-                // the active proxy/LB even when unmatched system TUN traffic defaults to Direct!
-                if cfg.auto_switch_tun {
-                    let mixed_target = if valid_target(&cfg.active_proxy_id) {
-                        Some(cfg.active_proxy_id.clone())
-                    } else if let Some(first_lb) = active_lbs.first() {
-                        Some(first_lb.id.clone())
-                    } else {
-                        cfg.profiles.first().map(|p| p.id.clone())
-                    };
-                    if let Some(t) = mixed_target {
-                        if is_socks_lb(&t) {
-                            route_rules.push(json!({
-                                "inbound": ["mixed-in"],
-                                "network": "udp",
-                                "outbound": format!("{t}-urltest")
-                            }));
-                        }
-                        route_rules.push(json!({
-                            "inbound": ["mixed-in"],
-                            "outbound": t
-                        }));
-                    }
-                }
-
+                // IMPORTANT: In Auto-Switch mode (both TUN and System Proxy), unmatched traffic on BOTH
+                // `tun-in` and `mixed-in` MUST honor `auto_fallback_target` (`direct` by default)!
+                // Never override `mixed-in` to `active_proxy_id` here.
                 if cfg.auto_fallback_target == "reject" {
                     route_rules.push(json!({ "action": "reject" }));
-                } else if valid_target(&cfg.auto_fallback_target)
-                    || cfg.auto_fallback_target == "direct"
-                {
+                } else if valid_target(&cfg.auto_fallback_target) {
+                    if !target_supports_udp_reliable(cfg, &cfg.auto_fallback_target) {
+                        route_rules.push(json!({
+                            "network": "udp",
+                            "port": [443],
+                            "action": "reject"
+                        }));
+                    }
+                    if is_socks_lb(&cfg.auto_fallback_target) {
+                        route_rules.push(json!({
+                            "network": "udp",
+                            "outbound": format!("{}-urltest", cfg.auto_fallback_target)
+                        }));
+                    }
                     final_outbound = cfg.auto_fallback_target.clone();
+                } else {
+                    final_outbound = "direct".to_string();
                 }
             }
             OperatingMode::ProxyOnly => {
@@ -1449,10 +1760,15 @@ pub fn generate_singbox_config_with_runtime(
                 // while each dedicated local port routes strictly to its own profile via dedicated_route_rules.
                 let mixed_target = if valid_target(&cfg.active_proxy_id) {
                     Some(cfg.active_proxy_id.clone())
-                } else if let Some(first_lb) = active_lbs.first() {
+                } else if let Some(first_lb) =
+                    raw_active_lbs.iter().find(|lb| emitted_lb_ids.contains(&lb.id))
+                {
                     Some(first_lb.id.clone())
                 } else {
-                    cfg.profiles.first().map(|p| p.id.clone())
+                    cfg.profiles
+                        .iter()
+                        .find(|p| emitted_profile_ids.contains(&p.id))
+                        .map(|p| p.id.clone())
                 };
                 if let Some(t) = mixed_target {
                     if !target_supports_udp_reliable(cfg, &t) {
@@ -1497,7 +1813,10 @@ pub fn generate_singbox_config_with_runtime(
     let mut route_obj = json!({
         "auto_detect_interface": true,
         "find_process": true,
-        "default_domain_resolver": "dns-direct",
+        "default_domain_resolver": {
+            "server": "dns-direct",
+            "strategy": "ipv4_only"
+        },
         "rules": route_rules,
         "final": final_outbound
     });
@@ -1721,6 +2040,13 @@ impl SingBoxProcess {
             self.whitedns
                 .start_profiles(&cfg.profiles, &self.core_logs, &self.log_tx)?;
 
+        let usable_set: HashSet<String> = cfg
+            .profiles
+            .iter()
+            .filter(|p| is_profile_usable_in_singbox(p, &wdns_ports))
+            .map(|p| p.id.clone())
+            .collect();
+
         let mut lb_member_ports: HashMap<String, u16> = HashMap::new();
         let mut lb_listen_ports: HashMap<String, u16> = HashMap::new();
 
@@ -1728,6 +2054,9 @@ impl SingBoxProcess {
             if lb.strategy != "urltest" {
                 let mut group_members = Vec::new();
                 for pid in &lb.proxy_ids {
+                    if !usable_set.contains(pid) {
+                        continue;
+                    }
                     let mport = if let Some(&existing_p) = lb_member_ports.get(pid) {
                         existing_p
                     } else {
@@ -1737,12 +2066,14 @@ impl SingBoxProcess {
                     };
                     group_members.push((pid.clone(), mport));
                 }
-                let lport = self.load_balancer.start_group(group_members, &lb.strategy)?;
-                lb_listen_ports.insert(lb.id.clone(), lport);
+                if !group_members.is_empty() {
+                    let lport = self.load_balancer.start_group(group_members, &lb.strategy)?;
+                    lb_listen_ports.insert(lb.id.clone(), lport);
+                }
             }
         }
 
-        let probe_port = if cfg.profiles.is_empty() {
+        let probe_port = if usable_set.is_empty() {
             None
         } else {
             allocate_ephemeral_port().ok()
@@ -1858,10 +2189,42 @@ impl SingBoxProcess {
             });
         }
 
-        // Catch immediate sing-box startup crashes (e.g. Wintun/port bind error on Windows)
-        std::thread::sleep(std::time::Duration::from_millis(160));
+        // Deterministically wait until sing-box finishes binding its local listeners (or exits on error)
+        let mut required_ports: Vec<u16> = vec![clash_port];
+        if let Some(pp) = probe_port {
+            required_ports.push(pp);
+        }
+        if !probe_only && cfg.mode != OperatingMode::Direct {
+            required_ports.push(cfg.mixed_port);
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3000);
+        let mut all_bound = false;
+        while std::time::Instant::now() < deadline {
+            if !self.is_running() {
+                break;
+            }
+            let ready = required_ports.iter().all(|&p| {
+                std::net::TcpStream::connect_timeout(
+                    &std::net::SocketAddr::from(([127, 0, 0, 1], p)),
+                    std::time::Duration::from_millis(20),
+                )
+                .is_ok()
+            });
+            if ready {
+                all_bound = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        if all_bound {
+            // Brief settle check to catch immediate post-bind TUN/Wintun error
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+
         if !self.is_running() {
-            std::thread::sleep(std::time::Duration::from_millis(80));
+            std::thread::sleep(std::time::Duration::from_millis(60));
             let detail = self
                 .core_logs
                 .lock()
@@ -1885,22 +2248,6 @@ impl SingBoxProcess {
             self.stop();
             self.last_error = Some(clean_detail.clone());
             return Err(clean_detail);
-        }
-
-        std::thread::sleep(std::time::Duration::from_millis(240));
-        if let Some(c) = &mut self.child {
-            if let Ok(Some(status)) = c.try_wait() {
-                let last_line = self
-                    .core_logs
-                    .lock()
-                    .unwrap()
-                    .back()
-                    .cloned()
-                    .unwrap_or_else(|| format!("sing-box stopped immediately ({status})"));
-                self.stop();
-                self.last_error = Some(last_line.clone());
-                return Err(last_line);
-            }
         }
 
         Ok(())
@@ -1976,7 +2323,11 @@ fn detect_and_pulse_outbound(
         if !msg.starts_with("outbound ") {
             return;
         }
-        if raw_tag == "direct" || raw_tag == "reject" || raw_tag == "dns-out" || raw_tag.is_empty()
+        if raw_tag == "direct"
+            || raw_tag == "reject"
+            || raw_tag == "dns-out"
+            || raw_tag == "dns-auto-urltest"
+            || raw_tag.is_empty()
         {
             return;
         }
@@ -2298,5 +2649,129 @@ mod tests {
 
         let r5 = build_domain_match_rule("google.*").unwrap();
         assert!(r5["domain_regex"][0].as_str().unwrap().contains("google"));
+    }
+
+    #[test]
+    fn autoswitch_direct_fallback_never_hijacks_mixed_in_and_isolates_invalid_nodes() {
+        let sb_bin = ensure_singbox_binary().unwrap();
+        for tun_on in [true, false] {
+            let mut cfg = XetunConfig::default();
+            cfg.mode = OperatingMode::AutoSwitch;
+            cfg.auto_switch_tun = tun_on;
+            cfg.auto_fallback_target = "direct".to_string();
+            cfg.active_proxy_id = "p_dead_first".to_string();
+
+            // Simulate a broken/empty node at index 0 + two working CDN/Reality nodes
+            let mut p_bad = ProxyProfile::default();
+            p_bad.id = "p_bad".into();
+            p_bad.protocol = Protocol::Shadowsocks;
+            p_bad.server = "198.51.100.99".into();
+            p_bad.port = 8388;
+            p_bad.ss_method = "rc4-md5".into(); // unsupported legacy cipher must be isolated, not crash sing-box
+
+            let mut p_cdn = ProxyProfile::default();
+            p_cdn.id = "p_cdn".into();
+            p_cdn.protocol = Protocol::Vless;
+            p_cdn.server = "104.16.1.1".into();
+            p_cdn.port = 443;
+            p_cdn.uuid = "11111111-1111-1111-1111-111111111111".into();
+            p_cdn.security = "tls".into();
+            p_cdn.transport = "ws".into();
+            p_cdn.ws_host = "worker.example.dev".into();
+            p_cdn.ws_path = "/?ed=2048".into(); // legacy saved ?ed=2048 path
+
+            let mut p_tr = ProxyProfile::default();
+            p_tr.id = "p_tr".into();
+            p_tr.protocol = Protocol::Trojan;
+            p_tr.server = "198.51.100.25".into();
+            p_tr.port = 443;
+            p_tr.password = "trojanpw".into();
+            p_tr.security = "".into(); // empty security on Trojan must self-heal to TLS
+
+            cfg.profiles = vec![p_bad, p_cdn, p_tr];
+            cfg.rules = vec![
+                RoutingRule {
+                    id: "r_dir_top".into(),
+                    enabled: true,
+                    match_type: RuleMatchType::DomainSuffix,
+                    pattern: "shaparak.ir*".into(),
+                    target: "direct".into(),
+                    note: "".into(),
+                },
+                RoutingRule {
+                    id: "r_yt".into(),
+                    enabled: true,
+                    match_type: RuleMatchType::DomainSuffix,
+                    pattern: "youtube.com*".into(),
+                    target: "p_cdn".into(),
+                    note: "".into(),
+                },
+                RoutingRule {
+                    id: "r_win_app".into(),
+                    enabled: true,
+                    match_type: RuleMatchType::ProcessName,
+                    pattern: "Discord.exe".into(),
+                    target: "p_tr".into(),
+                    note: "".into(),
+                },
+            ];
+
+            let val = generate_singbox_config(&cfg).unwrap();
+            assert_eq!(val["route"]["final"], "direct");
+            assert_eq!(val["route"]["default_domain_resolver"]["server"], "dns-direct");
+            assert_eq!(val["route"]["default_domain_resolver"]["strategy"], "ipv4_only");
+
+            // Verify mixed-in is NEVER overridden away from direct fallback in Auto-Switch!
+            let rules = val["route"]["rules"].as_array().unwrap();
+            let has_mixed_hijack = rules.iter().any(|r| {
+                r.get("inbound")
+                    .and_then(|i| i.as_array())
+                    .map(|arr| arr.iter().any(|v| v.as_str() == Some("mixed-in")))
+                    .unwrap_or(false)
+            });
+            assert!(
+                !has_mixed_hijack,
+                "Auto-Switch must never hijack unmatched mixed-in traffic away from direct fallback!"
+            );
+
+            // Verify CDN WS outbound auto-extracted early data and fell back TLS SNI to ws_host
+            let cdn_out = val["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["tag"] == "p_cdn")
+                .unwrap();
+            assert_eq!(cdn_out["tls"]["server_name"], "worker.example.dev");
+            assert_eq!(cdn_out["transport"]["path"], "/");
+            assert_eq!(cdn_out["transport"]["max_early_data"], 2048);
+            assert_eq!(
+                cdn_out["transport"]["early_data_header_name"],
+                "Sec-WebSocket-Protocol"
+            );
+
+            // Verify Trojan with empty security self-healed to TLS enabled
+            let tr_out = val["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["tag"] == "p_tr")
+                .unwrap();
+            assert_eq!(tr_out["tls"]["enabled"], true);
+
+            // Validate against sing-box 1.14.8 check
+            let tmp = std::env::temp_dir().join(format!("xetun_direct_fb_test_{tun_on}.json"));
+            fs::write(&tmp, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+            let out = Command::new(&sb_bin)
+                .args(["check", "-c"])
+                .arg(&tmp)
+                .output()
+                .expect("sing-box check must run");
+            let _ = fs::remove_file(&tmp);
+            assert!(
+                out.status.success(),
+                "sing-box 1.14.8 check failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
