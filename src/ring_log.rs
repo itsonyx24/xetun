@@ -526,7 +526,7 @@ fn parse_clash_connection(c: &Value) -> Option<RequestLogEntry> {
 
     let raw_proc_path = meta["processPath"].as_str().unwrap_or("");
     let process_path = strip_process_user_suffix(raw_proc_path).to_string();
-    let process_name = if !process_path.is_empty() {
+    let raw_process_name = if !process_path.is_empty() {
         Path::new(&process_path)
             .file_name()
             .and_then(|s| s.to_str())
@@ -534,6 +534,17 @@ fn parse_clash_connection(c: &Value) -> Option<RequestLogEntry> {
             .to_string()
     } else {
         strip_process_user_suffix(meta["process"].as_str().unwrap_or("")).to_string()
+    };
+    let process_name = match resolve_canonical_app(
+        &raw_process_name,
+        if process_path.is_empty() {
+            None
+        } else {
+            Some(process_path.as_str())
+        },
+    ) {
+        Some((canon_id, Some(_))) => canon_id,
+        _ => raw_process_name,
     };
 
     let host = meta["host"]
@@ -574,45 +585,548 @@ fn parse_clash_connection(c: &Value) -> Option<RequestLogEntry> {
     })
 }
 
-fn canonicalize_app_id(raw_bin: &str) -> Option<(String, Option<&'static str>)> {
-    let lower = raw_bin.trim().to_ascii_lowercase();
-    if lower.is_empty()
-        || lower.starts_with("kworker")
-        || lower.starts_with("irq/")
-        || lower == "chrome_crashpad"
-        || lower == "chrome-sandbox"
-        || lower == "crashhelper"
+/// Strip `.AppImage` / `.appimage`, AppImageLauncher hex hashes (`_<16..64 hex>`),
+/// architecture tags (`-linux-x86_64`, `-amd64`, `-arm64`), and trailing version numbers (`-2.4.1`)
+/// so AppImage desktop entries collapse into clean, stable canonical app names.
+pub fn normalize_appimage_stem(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    let lower_check = trimmed.to_ascii_lowercase();
+    if !lower_check.ends_with(".appimage") {
+        return None;
+    }
+    let mut s = &trimmed[..trimmed.len() - ".appimage".len()];
+
+    loop {
+        let mut changed = false;
+
+        // 1. Strip trailing `_<16..64 hex chars>` added by AppImageLauncher / appimagekit
+        if let Some(pos) = s.rfind('_') {
+            let tail = &s[pos + 1..];
+            if (16..=64).contains(&tail.len()) && tail.chars().all(|c| c.is_ascii_hexdigit()) && pos > 0 {
+                s = &s[..pos];
+                continue;
+            }
+        }
+
+        // 2. Strip trailing arch / OS / packaging suffixes
+        let sl = s.to_ascii_lowercase();
+        for suf in [
+            "-x86_64",
+            "_x86_64",
+            "-x86-64",
+            "-amd64",
+            "_amd64",
+            "-aarch64",
+            "_aarch64",
+            "-arm64",
+            "_arm64",
+            "-x64",
+            "_x64",
+            "-linux",
+            "_linux",
+            "-gnu",
+            "-musl",
+            "-appimage",
+            "_appimage",
+        ] {
+            if sl.ends_with(suf) && s.len() > suf.len() {
+                s = &s[..s.len() - suf.len()];
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            continue;
+        }
+
+        // 3. Strip trailing version token like `-0.1.1` or `_v2.4.1`
+        if let Some(pos) = s.rfind(['-', '_']) {
+            let tail = &s[pos + 1..];
+            let ver = tail.strip_prefix('v').or_else(|| tail.strip_prefix('V')).unwrap_or(tail);
+            if pos > 0
+                && !ver.is_empty()
+                && ver.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+                && ver
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | 'a'..='z' | 'A'..='Z'))
+                && ver.chars().any(|c| c == '.' || ver.chars().all(|d| d.is_ascii_digit()))
+            {
+                s = &s[..pos];
+                changed = true;
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+
+    let cleaned = s.trim_matches(['-', '_', ' ']).to_ascii_lowercase();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn is_ignored_background_or_helper_process(lower_name: &str) -> bool {
+    if lower_name.is_empty() {
+        return true;
+    }
+    for prefix in [
+        "kworker",
+        "ksoftirqd",
+        "kthreadd",
+        "khugepaged",
+        "kswapd",
+        "kauditd",
+        "migration/",
+        "rcu_",
+        "watchdog/",
+        "cpuhp/",
+        "irq/",
+        "scsi_",
+        "jbd2/",
+        "ext4-",
+        "systemd",
+        "dbus-broker",
+        "xdg-desktop-portal",
+        "xdg-document-portal",
+        "xdg-permission-",
+        "at-spi",
+        "pipewire",
+        "plasmashell",
+        "startplasma",
+        "kwin_",
+        "kded",
+        "kglobalaccel",
+        "kactivitymanage",
+        "org_kde_",
+        "gsd-",
+        "gvfs",
+        "memfd:runtime",
+        "xetun-linux",
+        "xetun-windows",
+    ] {
+        if lower_name.starts_with(prefix) {
+            return true;
+        }
+    }
+
+    matches!(
+        lower_name,
+        "xetun"
+            | "xetun.exe"
+            | "sing-box"
+            | "sing-box.exe"
+            | "masterdns-client"
+            | "masterdns-client.exe"
+            | "binfmt-bypass"
+            | "appimagelauncherd"
+            | "appimagelauncher"
+            | "appimagelaunche"
+            | "flatpak-session-helper"
+            | "flatpak-session"
+            | "bwrap"
+            | "chrome_crashpad"
+            | "chrome_crashpad_handler"
+            | "chrome_crashpad_handler.exe"
+            | "crashpad_handler"
+            | "crashpad_handler.exe"
+            | "chrome-sandbox"
+            | "crashhelper"
+            | "crashhelper.exe"
+            | "nacl_helper"
+            | "fsnotifier"
+            | "fsnotifier64"
+            | "fsnotifier.exe"
+            | "jetbrainsd"
+            | "jetbrainsd.exe"
+            | "dbus-daemon"
+            | "dconf-service"
+            | "wireplumber"
+            | "pulseaudio"
+            | "p11-kit-server"
+            | "keyboxd"
+            | "gpg-agent"
+            | "ssh-agent"
+            | "xorg"
+            | "xwayland"
+            | "gmenudbusmenuproxy"
+            | "gmenudbusmenupr"
+            | "xembedsniproxy"
+            | "xsettingsd"
+            | "knighttimed"
+            | "gnome-shell"
+            | "mutter"
+            | "polkitd"
+            | "rtkit-daemon"
+            | "upowerd"
+            | "udisksd"
+            | "accounts-daemon"
+            | "avahi-daemon"
+            | "bluetoothd"
+            | "colord"
+            | "cupsd"
+            | "networkmanager"
+            | "wpa_supplicant"
+            | "modemmanager"
+    )
+}
+
+fn infer_suite_from_exe_path(exe_path: &str) -> Option<(&'static str, &'static str)> {
+    let lp = exe_path.to_ascii_lowercase();
+
+    // OpenCode (Desktop AppImage `/tmp/.mount_openco*`, `~/.config/ai.opencode.desktop/cli/...`, `~/.cache/opencode/...`)
+    if lp.contains("ai.opencode")
+        || lp.contains("/.mount_openco")
+        || lp.contains("/opencode/bin/opencode-")
+        || lp.contains("\\opencode\\")
+    {
+        return Some(("opencode", "OpenCode"));
+    }
+    // Antigravity (`~/.Antigravity-x64/resources/bin/language_server`, `Antigravity/antigravity-app`)
+    if lp.contains("/.antigravity")
+        || lp.contains("/antigravity/")
+        || lp.contains("/antigravity-x64/")
+        || lp.contains("\\antigravity\\")
+        || lp.contains("/.mount_antigr")
+    {
+        return Some(("antigravity", "Antigravity"));
+    }
+    // Cursor AI IDE
+    if lp.contains("/.cursor/")
+        || lp.contains("/cursor/")
+        || lp.contains("\\cursor\\")
+        || lp.contains("/.mount_cursor")
+    {
+        return Some(("cursor", "Cursor"));
+    }
+    // Windsurf AI IDE
+    if lp.contains("/.windsurf")
+        || lp.contains("/windsurf/")
+        || lp.contains("\\windsurf\\")
+        || lp.contains("/.mount_windsu")
+    {
+        return Some(("windsurf", "Windsurf"));
+    }
+    // Visual Studio Code & VSCodium
+    if lp.contains("/microsoft vs code")
+        || lp.contains("\\microsoft vs code")
+        || lp.contains("/usr/share/code/")
+        || lp.contains("/usr/share/code-insiders/")
+        || lp.contains("/usr/share/code-oss/")
+        || lp.contains("/visual-studio-code")
+        || lp.contains("/.vscode/")
+        || lp.contains("/.vscode-insiders/")
+        || lp.contains("\\.vscode\\")
+    {
+        return Some(("code", "Visual Studio Code"));
+    }
+    if lp.contains("/vscodium/")
+        || lp.contains("\\vscodium\\")
+        || lp.contains("/usr/share/codium/")
+    {
+        return Some(("codium", "VSCodium"));
+    }
+    // Claude Desktop
+    if lp.contains("/claude-desktop/")
+        || lp.contains("/.claude-desktop/")
+        || lp.contains("\\anthropicclaude\\")
+        || lp.contains("/.mount_claude")
+    {
+        return Some(("claude", "Claude"));
+    }
+    // JetBrains IDEs & Android Studio (bundled `jbr/bin/java` & helpers!)
+    for (needle, id, label) in [
+        ("phpstorm", "phpstorm", "JetBrains PhpStorm"),
+        ("pycharm", "pycharm", "JetBrains PyCharm"),
+        ("webstorm", "webstorm", "JetBrains WebStorm"),
+        ("goland", "goland", "JetBrains GoLand"),
+        ("clion", "clion", "JetBrains CLion"),
+        ("rustrover", "rustrover", "JetBrains RustRover"),
+        ("datagrip", "datagrip", "JetBrains DataGrip"),
+        ("rider", "rider", "JetBrains Rider"),
+        ("intellij", "idea", "IntelliJ IDEA"),
+        ("idea-iu", "idea", "IntelliJ IDEA"),
+        ("idea-ic", "idea", "IntelliJ IDEA"),
+        ("android-studio", "android-studio", "Android Studio"),
+        ("android studio", "android-studio", "Android Studio"),
+    ] {
+        if lp.contains(needle) {
+            return Some((id, label));
+        }
+    }
+    // DBeaver (bundled `jre/bin/java` inside `.dbeaver` / `DBeaver`)
+    if lp.contains("/.dbeaver/")
+        || lp.contains("/dbeaver/")
+        || lp.contains("\\dbeaver\\")
+    {
+        return Some(("dbeaver", "DBeaver"));
+    }
+    // Telegram helpers (`TelegramHelpers/TelegramWidgetHelper`)
+    if lp.contains("/telegram/")
+        || lp.contains("/telegramhelpers/")
+        || lp.contains("\\telegram desktop\\")
+    {
+        return Some(("telegram-desktop", "Telegram Desktop"));
+    }
+    // Discord / Vesktop
+    if lp.contains("/discord/")
+        || lp.contains("/discordptb/")
+        || lp.contains("/discordcanary/")
+        || lp.contains("\\discord\\")
+        || lp.contains("/vesktop/")
+        || lp.contains("\\vesktop\\")
+    {
+        return Some(("discord", "Discord"));
+    }
+    // Obsidian AppImage / install dir
+    if lp.contains("/obsidian/")
+        || lp.contains("\\obsidian\\")
+        || lp.contains("/.mount_obsidi")
+    {
+        return Some(("obsidian", "Obsidian"));
+    }
+
+    None
+}
+
+pub fn resolve_canonical_app(
+    raw_bin: &str,
+    exe_path: Option<&str>,
+) -> Option<(String, Option<&'static str>)> {
+    let trimmed = raw_bin
+        .trim()
+        .trim_end_matches(" (deleted)")
+        .trim_matches('"')
+        .trim_matches('\'');
+
+    let base_token = normalize_appimage_stem(trimmed).unwrap_or_else(|| trimmed.to_string());
+    let lower = base_token.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+
+    // First check path-scoped multi-process suites (e.g. bundled `jbr/bin/java`, `language_server`,
+    // `TelegramWidgetHelper`, or AppImage `/tmp/.mount_openco*/ai.opencode`) before generic checks,
+    // while still ignoring crashpad/fsnotifier noise.
+    if is_ignored_background_or_helper_process(&lower)
+        || is_ignored_background_or_helper_process(stem)
     {
         return None;
     }
 
-    match lower.as_str() {
+    if let Some(ep) = exe_path {
+        let ep_clean = ep.trim_end_matches(" (deleted)");
+        if let Some((suite_id, suite_disp)) = infer_suite_from_exe_path(ep_clean) {
+            return Some((suite_id.to_string(), Some(suite_disp)));
+        }
+    }
+
+    match stem {
+        // Browsers
         "chrome"
         | "google-chrome"
         | "google-chrome-stable"
         | "google-chrome-beta"
-        | "google-chrome-unstable" => Some(("chrome".to_string(), Some("Google Chrome (All Variants)"))),
+        | "google-chrome-unstable" => {
+            Some(("chrome".to_string(), Some("Google Chrome (All Variants)")))
+        }
         "firefox"
         | "firefox-bin"
         | "firefox-esr"
         | "firefox-developer-edition"
-        | "firefox-nightly" => Some(("firefox".to_string(), Some("Mozilla Firefox (All Variants)"))),
-        "brave" | "brave-browser" | "brave-browser-stable" => {
+        | "firefox-nightly" => Some((
+            "firefox".to_string(),
+            Some("Mozilla Firefox (All Variants)"),
+        )),
+        "brave" | "brave-browser" | "brave-browser-stable" | "brave-browser-beta" => {
             Some(("brave".to_string(), Some("Brave Browser (All Variants)")))
         }
         "msedge"
         | "microsoft-edge"
         | "microsoft-edge-stable"
         | "microsoft-edge-beta"
-        | "microsoft-edge-dev" => Some(("msedge".to_string(), Some("Microsoft Edge (All Variants)"))),
+        | "microsoft-edge-dev" => Some((
+            "msedge".to_string(),
+            Some("Microsoft Edge (All Variants)"),
+        )),
         "chromium" | "chromium-browser" => {
             Some(("chromium".to_string(), Some("Chromium Browser")))
         }
-        "telegram" | "telegram-desktop" => {
-            Some(("telegram-desktop".to_string(), Some("Telegram Desktop")))
+        "opera" | "opera-beta" | "opera-developer" => {
+            Some(("opera".to_string(), Some("Opera Browser")))
         }
-        _ => Some((raw_bin.trim().to_string(), None)),
+        "vivaldi" | "vivaldi-bin" | "vivaldi-stable" | "vivaldi-snapshot" => {
+            Some(("vivaldi".to_string(), Some("Vivaldi Browser")))
+        }
+
+        // AI Coding Agents, Editors & IDEs
+        "opencode"
+        | "opencode-cli"
+        | "opencode-pty"
+        | "opencode-desktop"
+        | "ai.opencode"
+        | "ai.opencode.desktop" => Some(("opencode".to_string(), Some("OpenCode"))),
+        "antigravity" | "antigravity-app" | "agy" => {
+            Some(("antigravity".to_string(), Some("Antigravity")))
+        }
+        "cursor" | "cursor-tunnel" => Some(("cursor".to_string(), Some("Cursor"))),
+        "windsurf" => Some(("windsurf".to_string(), Some("Windsurf"))),
+        "code" | "code-oss" | "code-insiders" | "code-tunnel" | "code - insiders" => {
+            Some(("code".to_string(), Some("Visual Studio Code")))
+        }
+        "codium" | "vscodium" => Some(("codium".to_string(), Some("VSCodium"))),
+        "zed" | "zed-editor" => Some(("zed".to_string(), Some("Zed"))),
+        "claude" | "claude-desktop" | "claude-native" => {
+            Some(("claude".to_string(), Some("Claude")))
+        }
+        "phpstorm" | "phpstorm64" | "phpstorm.sh" => {
+            Some(("phpstorm".to_string(), Some("JetBrains PhpStorm")))
+        }
+        "pycharm" | "pycharm64" | "pycharm.sh" => {
+            Some(("pycharm".to_string(), Some("JetBrains PyCharm")))
+        }
+        "idea" | "idea64" | "idea.sh" | "intellij-idea-ultimate" | "intellij-idea-community" => {
+            Some(("idea".to_string(), Some("IntelliJ IDEA")))
+        }
+        "webstorm" | "webstorm64" | "webstorm.sh" => {
+            Some(("webstorm".to_string(), Some("JetBrains WebStorm")))
+        }
+        "goland" | "goland64" | "goland.sh" => {
+            Some(("goland".to_string(), Some("JetBrains GoLand")))
+        }
+        "clion" | "clion64" | "clion.sh" => Some(("clion".to_string(), Some("JetBrains CLion"))),
+        "rustrover" | "rustrover64" | "rustrover.sh" => {
+            Some(("rustrover".to_string(), Some("JetBrains RustRover")))
+        }
+        "rider" | "rider64" | "rider.sh" => Some(("rider".to_string(), Some("JetBrains Rider"))),
+        "datagrip" | "datagrip64" | "datagrip.sh" => {
+            Some(("datagrip".to_string(), Some("JetBrains DataGrip")))
+        }
+        "android-studio" | "studio64" | "studio.sh" => {
+            Some(("android-studio".to_string(), Some("Android Studio")))
+        }
+        "dbeaver" | "dbeaver-ce" | "dbeaver-ue" | "dbeaver-ee" => {
+            Some(("dbeaver".to_string(), Some("DBeaver")))
+        }
+
+        // Messengers, Collaboration, Media & Gaming
+        "telegram"
+        | "telegram-desktop"
+        | "org.telegram.desktop"
+        | "telegramwidgethelper"
+        | "telegramwidgeth"
+        | "telegramupdater" => Some(("telegram-desktop".to_string(), Some("Telegram Desktop"))),
+        "discord"
+        | "discord-ptb"
+        | "discord-canary"
+        | "discordptb"
+        | "discordcanary"
+        | "com.discordapp.discord"
+        | "vesktop" => Some(("discord".to_string(), Some("Discord"))),
+        "slack" | "com.slack.slack" => Some(("slack".to_string(), Some("Slack"))),
+        "steam" | "steamwebhelper" | "steamservice" | "com.valvesoftware.steam" => {
+            Some(("steam".to_string(), Some("Steam")))
+        }
+        "spotify" | "com.spotify.client" => Some(("spotify".to_string(), Some("Spotify"))),
+        "obsidian" | "md.obsidian.obsidian" => Some(("obsidian".to_string(), Some("Obsidian"))),
+        "zoom" | "zoomlauncher" | "zoomwebviewhost" | "cpthost" | "us.zoom.zoom" => {
+            Some(("zoom".to_string(), Some("Zoom")))
+        }
+
+        _ => Some((base_token, None)),
     }
+}
+
+fn tokenize_desktop_exec(raw_exec: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut chars = raw_exec.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if let Some(q) = in_quote {
+            if c == '\\' {
+                if let Some(next_c) = chars.next() {
+                    cur.push(next_c);
+                }
+            } else if c == q {
+                in_quote = None;
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' || c == '\'' {
+            in_quote = Some(c);
+        } else if c.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+pub fn extract_exec_target_from_desktop_line(raw_exec: &str) -> Option<(String, Option<String>)> {
+    let tokens = tokenize_desktop_exec(raw_exec.trim());
+    let mut idx = 0;
+
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        let base = Path::new(tok)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(tok);
+
+        // Skip `env` and leading `VAR=VAL` environment assignments
+        if base == "env" || (!tok.starts_with('/') && tok.contains('=')) {
+            idx += 1;
+            continue;
+        }
+
+        // Handle `flatpak run [--flags ...] org.example.App`
+        if base == "flatpak" {
+            let mut j = idx + 1;
+            let mut saw_run = false;
+            while j < tokens.len() {
+                let t = tokens[j].as_str();
+                if !saw_run {
+                    if t == "run" {
+                        saw_run = true;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if t.starts_with('-') || t.starts_with('%') {
+                    // `--command=foo` may exist, skip flags
+                    j += 1;
+                    continue;
+                }
+                return Some((t.to_string(), None));
+            }
+            return None;
+        }
+
+        if tok.starts_with('%') {
+            return None;
+        }
+
+        if !base.is_empty() {
+            let full_path = if tok.contains('/') || tok.contains('\\') {
+                Some(tok.to_string())
+            } else {
+                None
+            };
+            return Some((base.to_string(), full_path));
+        }
+        idx += 1;
+    }
+
+    None
 }
 
 pub fn discover_linux_apps() -> Vec<AppEntry> {
@@ -632,10 +1146,34 @@ pub fn discover_linux_apps() -> Vec<AppEntry> {
             if !s.chars().all(|c| c.is_ascii_digit()) {
                 continue;
             }
-            let comm_path = entry.path().join("comm");
-            if let Ok(comm) = fs::read_to_string(comm_path) {
-                if let Some((canon_id, canon_disp)) = canonicalize_app_id(&comm) {
-                    map.entry(canon_id.clone())
+            let pid_dir = entry.path();
+            let exe_full = fs::read_link(pid_dir.join("exe"))
+                .ok()
+                .map(|p| {
+                    p.to_string_lossy()
+                        .trim_end_matches(" (deleted)")
+                        .to_string()
+                })
+                .filter(|p| !p.is_empty());
+
+            let exe_bin = exe_full.as_deref().and_then(|p| {
+                Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.to_string())
+            });
+
+            let comm_str = fs::read_to_string(pid_dir.join("comm")).ok();
+            let raw_bin = exe_bin
+                .as_deref()
+                .or_else(|| comm_str.as_deref().map(|c| c.trim()));
+
+            if let Some(bin_name) = raw_bin {
+                if let Some((canon_id, canon_disp)) =
+                    resolve_canonical_app(bin_name, exe_full.as_deref())
+                {
+                    let key = canon_id.to_ascii_lowercase();
+                    map.entry(key)
                         .and_modify(|e| {
                             e.running = true;
                             if let Some(d) = canon_disp {
@@ -652,9 +1190,13 @@ pub fn discover_linux_apps() -> Vec<AppEntry> {
         }
     }
 
-    let mut dirs_to_scan = vec![Path::new("/usr/share/applications").to_path_buf()];
+    let mut dirs_to_scan = vec![
+        Path::new("/usr/share/applications").to_path_buf(),
+        Path::new("/var/lib/flatpak/exports/share/applications").to_path_buf(),
+    ];
     if let Some(data_dir) = dirs::data_dir() {
         dirs_to_scan.push(data_dir.join("applications"));
+        dirs_to_scan.push(data_dir.join("flatpak/exports/share/applications"));
     }
 
     for dir in dirs_to_scan {
@@ -665,34 +1207,43 @@ pub fn discover_linux_apps() -> Vec<AppEntry> {
                     continue;
                 }
                 if let Ok(content) = fs::read_to_string(&path) {
+                    let mut in_main_entry = false;
                     let mut app_name = None;
-                    let mut exec_bin = None;
+                    let mut exec_target: Option<(String, Option<String>)> = None;
                     let mut no_display = false;
-                    for line in content.lines() {
-                        if line.starts_with("NoDisplay=true") {
+                    for raw_line in content.lines() {
+                        let line = raw_line.trim();
+                        if line.starts_with('[') && line.ends_with(']') {
+                            in_main_entry = line == "[Desktop Entry]";
+                            continue;
+                        }
+                        if !in_main_entry {
+                            continue;
+                        }
+                        if line == "NoDisplay=true" || line == "Hidden=true" {
                             no_display = true;
                         } else if app_name.is_none() && line.starts_with("Name=") {
                             app_name = Some(line.trim_start_matches("Name=").trim().to_string());
-                        } else if exec_bin.is_none() && line.starts_with("Exec=") {
+                        } else if exec_target.is_none() && line.starts_with("Exec=") {
                             let raw_exec = line.trim_start_matches("Exec=").trim();
-                            let first_tok = raw_exec.split_whitespace().next().unwrap_or("");
-                            if let Some(bin) = Path::new(first_tok).file_name().and_then(|x| x.to_str())
-                            {
-                                let clean = bin.trim_matches('"');
-                                if !clean.is_empty() && clean != "env" {
-                                    exec_bin = Some(clean.to_string());
-                                }
-                            }
+                            exec_target = extract_exec_target_from_desktop_line(raw_exec);
                         }
                     }
                     if !no_display {
-                        if let (Some(disp), Some(bin)) = (app_name, exec_bin) {
-                            if let Some((canon_id, canon_disp)) = canonicalize_app_id(&bin) {
+                        if let (Some(disp), Some((bin, full_path))) = (app_name, exec_target) {
+                            if let Some((canon_id, canon_disp)) =
+                                resolve_canonical_app(&bin, full_path.as_deref())
+                            {
                                 let final_disp = canon_disp
                                     .map(|s| s.to_string())
                                     .unwrap_or(disp);
-                                map.entry(canon_id.clone())
-                                    .and_modify(|e| e.display_name = final_disp.clone())
+                                let key = canon_id.to_ascii_lowercase();
+                                map.entry(key)
+                                    .and_modify(|e| {
+                                        if canon_disp.is_some() || e.display_name == e.process_name {
+                                            e.display_name = final_disp.clone();
+                                        }
+                                    })
                                     .or_insert(AppEntry {
                                         process_name: canon_id,
                                         display_name: final_disp,
@@ -722,27 +1273,34 @@ fn discover_windows_apps() -> Vec<AppEntry> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut map: BTreeMap<String, AppEntry> = BTreeMap::new();
 
-    // Pre-populate well-known Windows desktop apps so users can pick them even when closed
-    for (exe, disp) in [
-        ("chrome.exe", "Google Chrome"),
-        ("msedge.exe", "Microsoft Edge"),
-        ("firefox.exe", "Mozilla Firefox"),
-        ("brave.exe", "Brave Browser"),
-        ("opera.exe", "Opera Browser"),
-        ("vivaldi.exe", "Vivaldi Browser"),
-        ("Telegram.exe", "Telegram Desktop"),
-        ("Discord.exe", "Discord"),
-        ("Code.exe", "Visual Studio Code"),
-        ("Antigravity.exe", "Antigravity"),
-        ("Spotify.exe", "Spotify"),
-        ("steam.exe", "Steam"),
+    // Pre-populate well-known Windows desktop apps using canonical IDs so multi-process suites unify cleanly
+    for (canon, disp) in [
+        ("chrome", "Google Chrome (All Variants)"),
+        ("msedge", "Microsoft Edge (All Variants)"),
+        ("firefox", "Mozilla Firefox (All Variants)"),
+        ("brave", "Brave Browser (All Variants)"),
+        ("opera", "Opera Browser"),
+        ("vivaldi", "Vivaldi Browser"),
+        ("telegram-desktop", "Telegram Desktop"),
+        ("discord", "Discord"),
+        ("code", "Visual Studio Code"),
+        ("cursor", "Cursor"),
+        ("windsurf", "Windsurf"),
+        ("antigravity", "Antigravity"),
+        ("opencode", "OpenCode"),
+        ("claude", "Claude"),
+        ("spotify", "Spotify"),
+        ("steam", "Steam"),
+        ("obsidian", "Obsidian"),
+        ("slack", "Slack"),
+        ("zoom", "Zoom"),
         ("curl.exe", "cURL"),
         ("git.exe", "Git"),
     ] {
         map.insert(
-            exe.to_ascii_lowercase(),
+            canon.to_ascii_lowercase(),
             AppEntry {
-                process_name: exe.to_string(),
+                process_name: canon.to_string(),
                 display_name: disp.to_string(),
                 running: false,
             },
@@ -777,24 +1335,46 @@ fn discover_windows_apps() -> Vec<AppEntry> {
                         | "conhost.exe"
                         | "tasklist.exe"
                         | "explorer.exe"
-                        | "xetun.exe"
-                        | "sing-box.exe"
-                        | "masterdns-client.exe"
+                        | "sihost.exe"
+                        | "fontdrvhost.exe"
+                        | "ctfmon.exe"
+                        | "dllhost.exe"
+                        | "runtimebroker.exe"
+                        | "searchhost.exe"
+                        | "startmenuexperiencehost.exe"
+                        | "shellexperiencehost.exe"
+                        | "textinputhost.exe"
+                        | "widgetservice.exe"
+                        | "widgets.exe"
                 ) {
                     continue;
                 }
-                let clean_disp = first_col
-                    .strip_suffix(".exe")
-                    .or_else(|| first_col.strip_suffix(".EXE"))
-                    .unwrap_or(first_col)
-                    .to_string();
-                map.entry(lower)
-                    .and_modify(|e| e.running = true)
-                    .or_insert(AppEntry {
-                        process_name: first_col.to_string(),
-                        display_name: clean_disp,
-                        running: true,
+                if let Some((canon_id, canon_disp)) = resolve_canonical_app(first_col, None) {
+                    let key = canon_id.to_ascii_lowercase();
+                    let clean_disp = canon_disp.map(|s| s.to_string()).unwrap_or_else(|| {
+                        first_col
+                            .strip_suffix(".exe")
+                            .or_else(|| first_col.strip_suffix(".EXE"))
+                            .unwrap_or(first_col)
+                            .to_string()
                     });
+                    map.entry(key)
+                        .and_modify(|e| {
+                            e.running = true;
+                            if canon_disp.is_some() {
+                                e.display_name = clean_disp.clone();
+                            }
+                        })
+                        .or_insert(AppEntry {
+                            process_name: if canon_disp.is_some() {
+                                canon_id
+                            } else {
+                                first_col.to_string()
+                            },
+                            display_name: clean_disp,
+                            running: true,
+                        });
+                }
             }
         }
     }
@@ -837,5 +1417,86 @@ mod tests {
         assert_eq!(snap.len(), MAX_REQUEST_LOGS);
         assert_eq!(snap.first().unwrap().id, "conn_1249");
         assert_eq!(snap.last().unwrap().id, "conn_250");
+    }
+
+    #[test]
+    fn canonical_app_unifies_opencode_antigravity_jetbrains_appimages_and_filters_noise() {
+        // 1. OpenCode components (CLI, PTY, Electron UI, AppImage with MD5 hash) all unify to "opencode"
+        assert_eq!(
+            resolve_canonical_app(
+                "opencode-desktop-linux-x86_64_89f5d16ce73fca0ea55e132ee05e606f.AppImage",
+                Some("/home/user/Applications/opencode-desktop-linux-x86_64_89f5d16ce73fca0ea55e132ee05e606f.AppImage")
+            ),
+            Some(("opencode".into(), Some("OpenCode")))
+        );
+        assert_eq!(
+            resolve_canonical_app(
+                "opencode-cli",
+                Some("/home/user/.config/ai.opencode.desktop/cli/2.4.1-x64/opencode-cli")
+            ),
+            Some(("opencode".into(), Some("OpenCode")))
+        );
+        assert_eq!(
+            resolve_canonical_app("ai.opencode", Some("/tmp/.mount_opencoO5Hbmv/ai.opencode")),
+            Some(("opencode".into(), Some("OpenCode")))
+        );
+        assert_eq!(
+            resolve_canonical_app(
+                "opencode-pty",
+                Some("/home/user/.cache/opencode/bin/opencode-pty/0.6.0/opencode-pty")
+            ),
+            Some(("opencode".into(), Some("OpenCode")))
+        );
+
+        // 2. Antigravity & bundled language_server unify to "antigravity"
+        assert_eq!(
+            resolve_canonical_app("antigravity-app", Some("/home/user/.Antigravity-x64/antigravity-app")),
+            Some(("antigravity".into(), Some("Antigravity")))
+        );
+        assert_eq!(
+            resolve_canonical_app(
+                "language_server",
+                Some("/home/user/.Antigravity-x64/resources/bin/language_server")
+            ),
+            Some(("antigravity".into(), Some("Antigravity")))
+        );
+
+        // 3. Bundled JBR/JRE java inside PhpStorm / DBeaver maps to the IDE, while system java stays "java"
+        assert_eq!(
+            resolve_canonical_app("java", Some("/home/user/.PhpStorm-262.10968/jbr/bin/java")),
+            Some(("phpstorm".into(), Some("JetBrains PhpStorm")))
+        );
+        assert_eq!(
+            resolve_canonical_app("java", Some("/home/user/.dbeaver/jre/bin/java")),
+            Some(("dbeaver".into(), Some("DBeaver")))
+        );
+        assert_eq!(
+            resolve_canonical_app("java", Some("/usr/bin/java")),
+            Some(("java".into(), None))
+        );
+
+        // 4. Generic AppImage stem normalization strips hashes, arch, and version
+        assert_eq!(
+            normalize_appimage_stem(
+                "artcraft-launcher-0.1.1-linux-x86_64_66e8bd2ea827156e6553ea881a18c9d5_011a254d01e8e00f6c84e7d8a84ed9f1.appimage"
+            ),
+            Some("artcraft-launcher".into())
+        );
+
+        // 5. Desktop Exec line parsing handles `env VAR=1`, quoted paths, and `flatpak run`
+        assert_eq!(
+            extract_exec_target_from_desktop_line("env NO_AT_BRIDGE=1 /home/user/.dbeaver/dbeaver %U"),
+            Some(("dbeaver".into(), Some("/home/user/.dbeaver/dbeaver".into())))
+        );
+        assert_eq!(
+            extract_exec_target_from_desktop_line("/usr/bin/flatpak run --branch=stable org.telegram.desktop -- %u"),
+            Some(("org.telegram.desktop".into(), None))
+        );
+
+        // 6. Noise / internal helpers are ignored
+        assert_eq!(resolve_canonical_app("memfd:runtime", Some("/memfd:runtime")), None);
+        assert_eq!(resolve_canonical_app("binfmt-bypass", None), None);
+        assert_eq!(resolve_canonical_app("chrome_crashpad_handler.exe", None), None);
+        assert_eq!(resolve_canonical_app("xetun-linux-x86_64", None), None);
     }
 }

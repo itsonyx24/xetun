@@ -796,7 +796,7 @@ function renderAll() {
   $('cnt-proxies').textContent = String(config.profiles.length);
   $('cnt-rules').textContent = String(config.rules.length);
   $('cnt-logs').textContent = String(logs.length);
-  const appVer = appState.app_version || '2.3.0';
+  const appVer = appState.app_version || '2.3.1';
   const verStr = `v${appVer}`;
   document.title = `Xetun - ${appVer}`;
   if ($('about-version')) $('about-version').textContent = verStr;
@@ -2941,6 +2941,7 @@ function renderConnections() {
     const tdApp = document.createElement('td');
     tdApp.className = 'mono';
     tdApp.textContent = item.process_name || '—';
+    if (item.process_path) tdApp.title = item.process_path;
 
     const tdHost = document.createElement('td');
     tdHost.className = 'mono';

@@ -23,7 +23,7 @@ const EMBEDDED_SINGBOX_GZ: &[u8] = include_bytes!("../bundled/sing-box.gz");
 const EMBEDDED_SINGBOX_GZ: &[u8] = include_bytes!("../bundled/sing-box-windows.exe.gz");
 #[cfg(target_os = "windows")]
 const EMBEDDED_WINTUN_GZ: &[u8] = include_bytes!("../bundled/wintun.dll.gz");
-const SINGBOX_BUNDLED_VERSION: &str = "1.14.8";
+const SINGBOX_BUNDLED_VERSION: &str = "1.14.11";
 
 #[derive(Debug, Default, Clone)]
 pub struct SingBoxRuntimePorts {
@@ -866,7 +866,10 @@ pub fn build_domain_match_rule(raw_pat: &str) -> Option<Value> {
 }
 
 fn build_process_match_rule(pat: &str) -> Value {
-    let trimmed = pat.trim();
+    let raw_trimmed = pat.trim();
+    let appimage_norm = crate::ring_log::normalize_appimage_stem(raw_trimmed);
+    let trimmed = appimage_norm.as_deref().unwrap_or(raw_trimmed);
+
     match trimmed.to_ascii_lowercase().as_str() {
         "google-chrome-stable"
         | "google-chrome"
@@ -926,32 +929,17 @@ fn build_process_match_rule(pat: &str) -> Value {
                 }
             ]
         }),
-        "antigravity" | "antigravity.exe" | "agy" => json!({
+        "brave-browser" | "brave-browser-stable" | "brave-browser-beta" | "brave" | "brave.exe" => json!({
             "type": "logical",
             "mode": "or",
             "rules": [
                 {
-                    "process_name": ["antigravity", "antigravity.exe", "Antigravity", "Antigravity.exe"]
-                },
-                {
-                    "process_path_regex": [
-                        r"(?i)[\\/]\.?antigravity[^\\/]*[\\/]",
-                        r"(?i)(^|[\\/])antigravity(\.exe)?(\s+\(deleted\))?$"
-                    ]
-                }
-            ]
-        }),
-        "brave-browser" | "brave-browser-stable" | "brave" | "brave.exe" => json!({
-            "type": "logical",
-            "mode": "or",
-            "rules": [
-                {
-                    "process_name": ["brave", "brave.exe", "Brave.exe", "brave-browser", "brave-browser-stable"]
+                    "process_name": ["brave", "brave.exe", "Brave.exe", "brave-browser", "brave-browser-stable", "brave-browser-beta"]
                 },
                 {
                     "process_path_regex": [
                         r"(?i)^/opt/brave\.com/brave(-beta|-nightly)?/brave(\s+\(deleted\))?$",
-                        r"(?i)(^|[\\/])brave(-browser|-browser-stable)?(\.exe)?(\s+\(deleted\))?$"
+                        r"(?i)(^|[\\/])brave(-browser|-browser-stable|-browser-beta)?(\.exe)?(\s+\(deleted\))?$"
                     ]
                 }
             ]
@@ -999,16 +987,431 @@ fn build_process_match_rule(pat: &str) -> Value {
                 }
             ]
         }),
-        "telegram" | "telegram-desktop" | "telegram.exe" => json!({
+        "opera" | "opera-beta" | "opera-developer" | "opera.exe" => json!({
             "type": "logical",
             "mode": "or",
             "rules": [
                 {
-                    "process_name": ["Telegram", "telegram", "telegram-desktop", "Telegram.exe", "telegram.exe"]
+                    "process_name": ["opera", "opera-beta", "opera-developer", "opera.exe", "Opera.exe"]
                 },
                 {
                     "process_path_regex": [
-                        r"(?i)(^|[\\/])telegram(-desktop)?(\.exe)?(\s+\(deleted\))?$"
+                        r"(?i)(^|[\\/])opera(-beta|-developer)?(\.exe)?(\s+\(deleted\))?$"
+                    ]
+                }
+            ]
+        }),
+        "vivaldi" | "vivaldi-bin" | "vivaldi-stable" | "vivaldi-snapshot" | "vivaldi.exe" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": ["vivaldi", "vivaldi-bin", "vivaldi-stable", "vivaldi-snapshot", "vivaldi.exe", "Vivaldi.exe"]
+                },
+                {
+                    "process_path_regex": [
+                        r"(?i)^/opt/vivaldi(-snapshot)?/vivaldi(-bin)?(\s+\(deleted\))?$",
+                        r"(?i)(^|[\\/])vivaldi(-bin|-stable|-snapshot)?(\.exe)?(\s+\(deleted\))?$"
+                    ]
+                }
+            ]
+        }),
+        "opencode"
+        | "opencode-cli"
+        | "opencode-pty"
+        | "opencode-desktop"
+        | "ai.opencode"
+        | "ai.opencode.desktop"
+        | "opencode.exe"
+        | "opencode-cli.exe"
+        | "ai.opencode.exe" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": [
+                        "opencode",
+                        "opencode-cli",
+                        "opencode-pty",
+                        "opencode-desktop",
+                        "ai.opencode",
+                        "opencode.exe",
+                        "OpenCode.exe",
+                        "opencode-cli.exe",
+                        "opencode-pty.exe",
+                        "ai.opencode.exe"
+                    ]
+                },
+                {
+                    "process_path_regex": [
+                        r"(?i)[\\/](ai\.opencode(\.desktop)?|\.opencode)[\\/]",
+                        r"(?i)[\\/]\.cache[\\/]opencode[\\/]",
+                        r"(?i)^/tmp/\.mount_openco[^/]*/",
+                        r"(?i)(^|[\\/])(ai\.opencode|opencode(-cli|-pty|-desktop)?)(\.exe)?(\s+\(deleted\))?$"
+                    ]
+                }
+            ]
+        }),
+        "antigravity" | "antigravity-app" | "antigravity.exe" | "agy" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": [
+                        "antigravity",
+                        "antigravity-app",
+                        "antigravity.exe",
+                        "Antigravity",
+                        "Antigravity.exe"
+                    ]
+                },
+                {
+                    "process_path_regex": [
+                        r"(?i)[\\/]\.?antigravity[^\\/]*[\\/]",
+                        r"(?i)^/tmp/\.mount_antigr[^/]*/",
+                        r"(?i)(^|[\\/])antigravity(-app)?(\.exe)?(\s+\(deleted\))?$"
+                    ]
+                }
+            ]
+        }),
+        "cursor" | "cursor-tunnel" | "cursor.exe" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": ["cursor", "Cursor", "cursor.exe", "Cursor.exe", "cursor-tunnel", "cursor-tunnel.exe"]
+                },
+                {
+                    "process_path_regex": [
+                        r"(?i)[\\/]\.?cursor[^\\/]*[\\/]",
+                        r"(?i)^/tmp/\.mount_cursor[^/]*/",
+                        r"(?i)(^|[\\/])cursor(-tunnel)?(\.exe)?(\s+\(deleted\))?$"
+                    ]
+                }
+            ]
+        }),
+        "windsurf" | "windsurf.exe" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": ["windsurf", "Windsurf", "windsurf.exe", "Windsurf.exe"]
+                },
+                {
+                    "process_path_regex": [
+                        r"(?i)[\\/]\.?windsurf[^\\/]*[\\/]",
+                        r"(?i)^/tmp/\.mount_windsu[^/]*/",
+                        r"(?i)(^|[\\/])windsurf(\.exe)?(\s+\(deleted\))?$"
+                    ]
+                }
+            ]
+        }),
+        "code" | "code.exe" | "code-oss" | "code-insiders" | "code-tunnel" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": [
+                        "code",
+                        "Code",
+                        "code.exe",
+                        "Code.exe",
+                        "code-oss",
+                        "code-insiders",
+                        "Code - Insiders.exe",
+                        "code-tunnel",
+                        "code-tunnel.exe"
+                    ]
+                },
+                {
+                    "process_path_regex": [
+                        r"(?i)^/usr/share/code(-insiders|-oss)?/",
+                        r"(?i)^/opt/visual-studio-code(-insiders)?/",
+                        r"(?i)[\\/]Microsoft VS Code( Insiders)?[\\/]",
+                        r"(?i)[\\/]\.vscode(-insiders|-server|-oss)?[\\/]",
+                        r"(?i)(^|[\\/])(code|code-oss|code-insiders|code-tunnel)(\.exe)?(\s+\(deleted\))?$"
+                    ]
+                }
+            ]
+        }),
+        "codium" | "vscodium" | "codium.exe" | "vscodium.exe" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": ["codium", "vscodium", "codium.exe", "VSCodium.exe"]
+                },
+                {
+                    "process_path_regex": [
+                        r"(?i)^/usr/share/codium/",
+                        r"(?i)[\\/]VSCodium[\\/]",
+                        r"(?i)[\\/]\.vscode-oss[\\/]",
+                        r"(?i)(^|[\\/])(codium|vscodium)(\.exe)?(\s+\(deleted\))?$"
+                    ]
+                }
+            ]
+        }),
+        "zed" | "zed-editor" | "zed.exe" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": ["zed", "zed-editor", "zed.exe", "Zed.exe"]
+                },
+                {
+                    "process_path_regex": [
+                        r"(?i)^/usr/lib/zed/",
+                        r"(?i)[\\/]\.config[\\/]zed[\\/]",
+                        r"(?i)(^|[\\/])zed(-editor)?(\.exe)?(\s+\(deleted\))?$"
+                    ]
+                }
+            ]
+        }),
+        "claude" | "claude-desktop" | "claude-native" | "claude.exe" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": ["claude", "claude-desktop", "claude-native", "claude.exe", "Claude.exe"]
+                },
+                {
+                    "process_path_regex": [
+                        r"(?i)[\\/](AnthropicClaude|\.claude(-desktop)?|claude-desktop)[\\/]",
+                        r"(?i)^/tmp/\.mount_claude[^/]*/",
+                        r"(?i)(^|[\\/])claude(-desktop|-native)?(\.exe)?(\s+\(deleted\))?$"
+                    ]
+                }
+            ]
+        }),
+        "phpstorm" | "phpstorm64" | "phpstorm64.exe" | "phpstorm.sh" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                { "process_name": ["phpstorm", "phpstorm64.exe", "phpstorm.exe"] },
+                { "process_path_regex": [r"(?i)[\\/]\.?phpstorm[^\\/]*[\\/]", r"(?i)(^|[\\/])phpstorm(64)?(\.sh|\.exe)?(\s+\(deleted\))?$"] }
+            ]
+        }),
+        "pycharm" | "pycharm64" | "pycharm64.exe" | "pycharm.sh" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                { "process_name": ["pycharm", "pycharm64.exe", "pycharm.exe"] },
+                { "process_path_regex": [r"(?i)[\\/]\.?pycharm[^\\/]*[\\/]", r"(?i)(^|[\\/])pycharm(64)?(\.sh|\.exe)?(\s+\(deleted\))?$"] }
+            ]
+        }),
+        "idea" | "idea64" | "idea64.exe" | "idea.sh" | "intellij-idea-ultimate" | "intellij-idea-community" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                { "process_name": ["idea", "idea64.exe", "idea.exe"] },
+                {
+                    "process_path_regex": [
+                        r"(?i)[\\/]\.?(intellij[-_ ]?idea|idea-IU|idea-IC)[^\\/]*[\\/]",
+                        r"(?i)(^|[\\/])idea(64)?(\.sh|\.exe)?(\s+\(deleted\))?$"
+                    ]
+                }
+            ]
+        }),
+        "webstorm" | "webstorm64" | "webstorm64.exe" | "webstorm.sh" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                { "process_name": ["webstorm", "webstorm64.exe", "webstorm.exe"] },
+                { "process_path_regex": [r"(?i)[\\/]\.?webstorm[^\\/]*[\\/]", r"(?i)(^|[\\/])webstorm(64)?(\.sh|\.exe)?(\s+\(deleted\))?$"] }
+            ]
+        }),
+        "goland" | "goland64" | "goland64.exe" | "goland.sh" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                { "process_name": ["goland", "goland64.exe", "goland.exe"] },
+                { "process_path_regex": [r"(?i)[\\/]\.?goland[^\\/]*[\\/]", r"(?i)(^|[\\/])goland(64)?(\.sh|\.exe)?(\s+\(deleted\))?$"] }
+            ]
+        }),
+        "clion" | "clion64" | "clion64.exe" | "clion.sh" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                { "process_name": ["clion", "clion64.exe", "clion.exe"] },
+                { "process_path_regex": [r"(?i)[\\/]\.?clion[^\\/]*[\\/]", r"(?i)(^|[\\/])clion(64)?(\.sh|\.exe)?(\s+\(deleted\))?$"] }
+            ]
+        }),
+        "rustrover" | "rustrover64" | "rustrover64.exe" | "rustrover.sh" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                { "process_name": ["rustrover", "rustrover64.exe", "rustrover.exe"] },
+                { "process_path_regex": [r"(?i)[\\/]\.?rustrover[^\\/]*[\\/]", r"(?i)(^|[\\/])rustrover(64)?(\.sh|\.exe)?(\s+\(deleted\))?$"] }
+            ]
+        }),
+        "rider" | "rider64" | "rider64.exe" | "rider.sh" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                { "process_name": ["rider", "rider64.exe", "rider.exe"] },
+                { "process_path_regex": [r"(?i)[\\/]\.?rider[^\\/]*[\\/]", r"(?i)(^|[\\/])rider(64)?(\.sh|\.exe)?(\s+\(deleted\))?$"] }
+            ]
+        }),
+        "datagrip" | "datagrip64" | "datagrip64.exe" | "datagrip.sh" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                { "process_name": ["datagrip", "datagrip64.exe", "datagrip.exe"] },
+                { "process_path_regex": [r"(?i)[\\/]\.?datagrip[^\\/]*[\\/]", r"(?i)(^|[\\/])datagrip(64)?(\.sh|\.exe)?(\s+\(deleted\))?$"] }
+            ]
+        }),
+        "android-studio" | "studio64" | "studio64.exe" | "studio.sh" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                { "process_name": ["android-studio", "studio", "studio64.exe", "studio.exe"] },
+                {
+                    "process_path_regex": [
+                        r"(?i)[\\/]\.?android[-_ ]?studio[^\\/]*[\\/]",
+                        r"(?i)(^|[\\/])(android-studio|studio64)(\.sh|\.exe)?(\s+\(deleted\))?$"
+                    ]
+                }
+            ]
+        }),
+        "dbeaver" | "dbeaver-ce" | "dbeaver-ue" | "dbeaver-ee" | "dbeaver.exe" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                { "process_name": ["dbeaver", "dbeaver-ce", "dbeaver-ue", "dbeaver-ee", "dbeaver.exe"] },
+                {
+                    "process_path_regex": [
+                        r"(?i)[\\/]\.?dbeaver[^\\/]*[\\/]",
+                        r"(?i)(^|[\\/])dbeaver(-ce|-ue|-ee)?(\.exe)?(\s+\(deleted\))?$"
+                    ]
+                }
+            ]
+        }),
+        "telegram" | "telegram-desktop" | "telegram.exe" | "org.telegram.desktop" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": [
+                        "Telegram",
+                        "telegram",
+                        "telegram-desktop",
+                        "Telegram.exe",
+                        "telegram.exe",
+                        "TelegramWidgetHelper",
+                        "TelegramUpdater.exe"
+                    ]
+                },
+                {
+                    "process_path_regex": [
+                        r"(?i)[\\/]telegram( desktop|helpers|-desktop)?[\\/]",
+                        r"(?i)(^|[\\/])telegram(-desktop|widgethelper|updater)?(\.exe)?(\s+\(deleted\))?$"
+                    ]
+                }
+            ]
+        }),
+        "discord"
+        | "discord.exe"
+        | "discord-ptb"
+        | "discord-canary"
+        | "discordptb.exe"
+        | "discordcanary.exe"
+        | "vesktop"
+        | "vesktop.exe" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": [
+                        "discord",
+                        "Discord",
+                        "Discord.exe",
+                        "discord.exe",
+                        "discord-ptb",
+                        "discord-canary",
+                        "DiscordPTB.exe",
+                        "DiscordCanary.exe",
+                        "vesktop",
+                        "vesktop.exe"
+                    ]
+                },
+                {
+                    "process_path_regex": [
+                        r"(?i)[\\/](discord(ptb|canary|-ptb|-canary)?|vesktop)[\\/]",
+                        r"(?i)(^|[\\/])(discord(-ptb|-canary|ptb|canary)?|vesktop)(\.exe)?(\s+\(deleted\))?$"
+                    ]
+                }
+            ]
+        }),
+        "slack" | "slack.exe" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                { "process_name": ["slack", "Slack", "slack.exe", "Slack.exe"] },
+                { "process_path_regex": [r"(?i)[\\/]slack[\\/]", r"(?i)(^|[\\/])slack(\.exe)?(\s+\(deleted\))?$"] }
+            ]
+        }),
+        "steam" | "steam.exe" | "steamwebhelper" | "steamwebhelper.exe" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": [
+                        "steam",
+                        "steam.exe",
+                        "Steam.exe",
+                        "steamwebhelper",
+                        "steamwebhelper.exe",
+                        "steamservice",
+                        "steamservice.exe"
+                    ]
+                },
+                {
+                    "process_path_regex": [
+                        r"(?i)(^|[\\/])(steam|steamwebhelper|steamservice)(\.exe)?(\s+\(deleted\))?$"
+                    ]
+                }
+            ]
+        }),
+        "spotify" | "spotify.exe" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                { "process_name": ["spotify", "Spotify", "spotify.exe", "Spotify.exe"] },
+                { "process_path_regex": [r"(?i)[\\/]spotify[\\/]", r"(?i)(^|[\\/])spotify(\.exe)?(\s+\(deleted\))?$"] }
+            ]
+        }),
+        "obsidian" | "obsidian.exe" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                { "process_name": ["obsidian", "Obsidian", "obsidian.exe", "Obsidian.exe"] },
+                {
+                    "process_path_regex": [
+                        r"(?i)[\\/]obsidian[\\/]",
+                        r"(?i)^/tmp/\.mount_obsidi[^/]*/",
+                        r"(?i)(^|[\\/])obsidian(\.exe)?(\s+\(deleted\))?$"
+                    ]
+                }
+            ]
+        }),
+        "zoom" | "zoom.exe" | "zoomlauncher" => json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                {
+                    "process_name": [
+                        "zoom",
+                        "ZoomLauncher",
+                        "Zoom.exe",
+                        "zoom.exe",
+                        "ZoomWebviewHost.exe",
+                        "CptHost.exe"
+                    ]
+                },
+                {
+                    "process_path_regex": [
+                        r"(?i)[\\/]zoom(us)?[\\/]",
+                        r"(?i)(^|[\\/])(zoom|zoomlauncher|zoomwebviewhost|cpthost)(\.exe)?(\s+\(deleted\))?$"
                     ]
                 }
             ]
@@ -1025,12 +1428,25 @@ fn build_process_match_rule(pat: &str) -> Value {
             } else {
                 names.push(format!("{stem}.exe"));
             }
+            let mut path_regexes = vec![format!(
+                r"(?i)(^|[\\/]){escaped_stem}(\.exe)?(\s+\(deleted\))?$"
+            )];
+            // Generic Linux AppImage FUSE mount support: AppImage mounts at `/tmp/.mount_<First6Chars><Random>/`
+            let mount_prefix: String = stem.chars().take(6).collect();
+            if mount_prefix.len() >= 5
+                && mount_prefix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                let esc_mount = escape_regex_literal(&mount_prefix);
+                path_regexes.push(format!(r"(?i)^/tmp/\.mount_{esc_mount}[^/]*/"));
+            }
             json!({
                 "type": "logical",
                 "mode": "or",
                 "rules": [
                     { "process_name": names },
-                    { "process_path_regex": [format!(r"(?i)(^|[\\/]){escaped_stem}(\.exe)?(\s+\(deleted\))?$")] }
+                    { "process_path_regex": path_regexes }
                 ]
             })
         }
@@ -2769,9 +3185,96 @@ mod tests {
             let _ = fs::remove_file(&tmp);
             assert!(
                 out.status.success(),
-                "sing-box 1.14.8 check failed: {}",
+                "sing-box 1.14.11 check failed: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn all_unified_multiprocess_app_rules_pass_singbox_check() {
+        let sb_bin = ensure_singbox_binary().unwrap();
+        let mut cfg = XetunConfig::default();
+        cfg.mode = OperatingMode::AutoSwitch;
+        cfg.auto_switch_tun = true;
+
+        let mut p = ProxyProfile::default();
+        p.id = "p_main".into();
+        p.protocol = Protocol::Socks5;
+        p.server = "198.51.100.10".into();
+        p.port = 1080;
+        cfg.profiles = vec![p];
+
+        let app_patterns = [
+            "opencode",
+            "antigravity",
+            "cursor",
+            "windsurf",
+            "code",
+            "codium",
+            "zed",
+            "claude",
+            "phpstorm",
+            "pycharm",
+            "idea",
+            "webstorm",
+            "goland",
+            "clion",
+            "rustrover",
+            "rider",
+            "datagrip",
+            "android-studio",
+            "dbeaver",
+            "chrome",
+            "firefox",
+            "brave",
+            "msedge",
+            "chromium",
+            "opera",
+            "vivaldi",
+            "telegram-desktop",
+            "discord",
+            "slack",
+            "steam",
+            "spotify",
+            "obsidian",
+            "zoom",
+            "artcraft-launcher",
+            "opencode-desktop-linux-x86_64_89f5d16ce73fca0ea55e132ee05e606f.AppImage",
+        ];
+
+        cfg.rules = app_patterns
+            .iter()
+            .enumerate()
+            .map(|(idx, pat)| RoutingRule {
+                id: format!("r_app_{idx}"),
+                enabled: true,
+                match_type: RuleMatchType::ProcessName,
+                pattern: (*pat).to_string(),
+                target: "p_main".into(),
+                note: String::new(),
+            })
+            .collect();
+
+        let val = generate_singbox_config(&cfg).unwrap();
+        let raw = serde_json::to_string_pretty(&val).unwrap();
+        assert!(raw.contains("opencode-cli"));
+        assert!(raw.contains("ai.opencode"));
+        assert!(raw.contains("steamwebhelper"));
+        assert!(raw.contains(".mount_artcra"));
+
+        let tmp = std::env::temp_dir().join("xetun_all_app_suites_check.json");
+        fs::write(&tmp, &raw).unwrap();
+        let out = Command::new(&sb_bin)
+            .args(["check", "-c"])
+            .arg(&tmp)
+            .output()
+            .expect("sing-box check must run");
+        let _ = fs::remove_file(&tmp);
+        assert!(
+            out.status.success(),
+            "sing-box 1.14.11 check failed on multi-process app rules: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
